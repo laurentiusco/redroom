@@ -1,0 +1,64 @@
+namespace loupe
+
+@derive(Copy, Eq)
+priv enum Quality { Empty, Preview, Full }
+
+@derive(Copy)
+priv struct Display {
+    ticket: i64 = 0
+    quality: Quality = .Empty
+}
+
+priv fn neighbor(album: Album, offset: i64) -> str {
+    let i = album.index.to_i64() + offset
+    if i < 0 || i.to_u64() >= album.items.len() { return "" }
+    album.items[i.to_u64()].path.clone()
+}
+
+priv fn prefetch(album: Album) needs { Mac } {
+    for offset in [1i64, -1] {
+        let path = neighbor(album, offset)
+        if !path.is_empty() { Mac.request(path, true, 0) }
+    }
+}
+
+// A ticket represents one selection, including its current file revision.
+// Navigating away and back or rotating in place both invalidate old work.
+priv fn load_image(mut v: Viewer) needs { Mac } {
+    let path = v.album.current()
+    v.display.ticket += 1
+    v.display.quality = .Empty
+    Mac.keep(path, neighbor(v.album, -1), neighbor(v.album, 1))
+    if path.is_empty() { return }
+    if Mac.present(path, true, v.playing) {
+        v.display.quality = .Full
+        prefetch(v.album)
+        return
+    }
+    if Mac.present(path, false, v.playing) { v.display.quality = .Preview }
+    else { Mac.request(path, false, v.display.ticket) }
+    // Holding an arrow key should not queue a full decode for each thumbnail.
+    Mac.after(15, v.display.ticket)
+}
+
+priv fn accepts(display: Display, ticket: i64, full: bool) -> bool {
+    ticket == display.ticket && display.quality != .Full && (full || display.quality == .Empty)
+}
+
+priv fn image_ready(mut v: Viewer, command: str, path: str, ticket: i64) needs { Mac } {
+    let full = command == "decoded"
+    if !accepts(v.display, ticket, full) || path != v.album.current() { return }
+    if Mac.present(path, full, v.playing) {
+        v.display.quality = if full { .Full } else { .Preview }
+    } else if full && v.display.quality == .Empty {
+        Mac.clear_canvas()
+        Mac.toast("Couldn’t display this photo")
+    }
+    if full { prefetch(v.album) }
+}
+
+priv fn decode_selected(v: Viewer, ticket: i64) needs { Mac } {
+    if accepts(v.display, ticket, true) {
+        Mac.request(v.album.current(), true, ticket)
+    }
+}

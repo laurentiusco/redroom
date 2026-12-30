@@ -1,0 +1,101 @@
+namespace loupe
+
+// Empty command creates a separator. A leading > names a submenu, and
+// shortcuts use AppKit's modifier glyphs. System actions use selectors.
+priv fn menu_bar() needs { Mac } {
+    Mac.menu("", ">app", "Loupe", "")
+    Mac.menu("app", "orderFrontStandardAboutPanel:", "About Loupe", "")
+    Mac.menu("app", "", "", "")
+    Mac.menu("app", ">services", "Services", "")
+    Mac.menu("app", "", "", "")
+    Mac.menu("app", "hide:", "Hide Loupe", "⌘h")
+    Mac.menu("app", "hideOtherApplications:", "Hide Others", "⌥⌘h")
+    Mac.menu("app", "unhideAllApplications:", "Show All", "")
+    Mac.menu("app", "", "", "")
+    Mac.menu("app", "terminate:", "Quit Loupe", "⌘q")
+
+    Mac.menu("", ">file", "File", "")
+    Mac.menu("file", "openPanel", "Open…", "⌘o")
+    Mac.menu("file", ">recent", "Open Recent", "")
+    Mac.menu("file", "", "", "")
+    Mac.menu("file", "reveal", "Show in Finder", "⇧⌘r")
+    Mac.menu("file", "trash", "Move to Trash", "⌘⌫")
+    Mac.menu("file", "", "", "")
+    Mac.menu("file", "performClose:", "Close Window", "⌘w")
+    Mac.menu("", ">edit", "Edit", "")
+    Mac.menu("edit", "undo", "Undo", "⌘z")
+    Mac.menu("edit", "copy", "Copy", "⌘c")
+
+    Mac.menu("", ">view", "View", "")
+    Mac.menu("view", "sidebar", "Toggle Sidebar", "⌃⌘s")
+    Mac.menu("view", "info", "Show Info", "⌘i")
+    Mac.menu("view", "", "", "")
+    Mac.menu("view", "zoomIn", "Zoom In", "⌘=")
+    Mac.menu("view", "zoomOut", "Zoom Out", "⌘-")
+    Mac.menu("view", "fit", "Zoom to Fit", "⌘0")
+    Mac.menu("view", "100", "Actual Size", "⌘1")
+    Mac.menu("view", "", "", "")
+    Mac.menu("view", "recursive", "Include Subfolders", "")
+    Mac.menu("view", ">sort", "Sort By", "")
+    Mac.menu("sort", "name", "Name", "")
+    Mac.menu("sort", "dateCreated", "Date Created", "")
+    Mac.menu("sort", "dateModified", "Date Modified", "")
+    Mac.menu("view", "", "", "")
+    Mac.menu("view", "fullscreen", "Toggle Full Screen", "⌃⌘f")
+
+    Mac.menu("", ">image", "Image", "")
+    Mac.menu("image", "left", "Rotate Left", "⌘l")
+    Mac.menu("image", "right", "Rotate Right", "⌘r")
+    Mac.menu("image", "", "", "")
+    Mac.menu("image", "play", "Play Slideshow", "p")
+    Mac.menu("image", ">duration", "Slide Duration", "")
+    for seconds in [2i64, 3, 5, 10] {
+        Mac.menu("duration", "time$seconds", "$seconds seconds", "")
+    }
+    Mac.menu("", ">go", "Go", "")
+    Mac.menu("go", "previous", "Previous Photo", "←")
+    Mac.menu("go", "next", "Next Photo", "→")
+    Mac.menu("go", "", "", "")
+    Mac.menu("go", "first", "First Photo", "↖")
+    Mac.menu("go", "last", "Last Photo", "↘")
+    Mac.menu("", ">window", "Window", "")
+    Mac.menu("window", "performMiniaturize:", "Minimize", "⌘m")
+    Mac.menu("window", "performZoom:", "Zoom", "")
+
+    Mac.tool("sidebar", "Toggle Sidebar", "sidebar.left")
+    Mac.tool("space", "", "")
+    Mac.tool("zoomOut", "Zoom Out (⌘−)", "minus.magnifyingglass")
+    Mac.tool("zoom", "Zoom level", "")
+    Mac.tool("zoomIn", "Zoom In (⌘=)", "plus.magnifyingglass")
+    Mac.tool("play", "Play Slideshow (P)", "play.fill")
+    Mac.tool("share", "Share", "square.and.arrow.up")
+    Mac.tool("info", "Show Info (⌘I)", "info.circle")
+    Mac.menu("zoom", "fit", "Zoom to Fit", "")
+    Mac.menu("zoom", "", "", "")
+    for pct in [25i64, 50, 100, 200, 400] { Mac.menu("zoom", "$pct", "$pct%", "") }
+}
+
+priv fn recent_menu(paths: Vec<str>) needs { Mac } {
+    Mac.action("clearRecentMenu", "")
+    for i in 0..paths.len() {
+        Mac.menu("recent", "recent$i", file_name(paths[i]), "")
+    }
+    if !paths.is_empty() { Mac.menu("recent", "", "", "") }
+    Mac.menu("recent", "clear", "Clear Menu", "")
+}
+
+priv fn shortcut(code: i64, modifiers: str) -> str {
+    if modifiers == "shift" && code == 49 { return "previous" }
+    if modifiers == "plus" && code == 24 { return "zoomIn" }
+    if !modifiers.is_empty() { return "" }
+    match code {
+        123 | 126 | 116 => "previous",
+        124 | 125 | 121 | 49 => "next",
+        115 => "first",
+        119 => "last",
+        3 => "fullscreen",
+        35 => "play",
+        53 => "escape",
+        _ => "",
+    }
+}

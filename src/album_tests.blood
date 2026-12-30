@@ -1,0 +1,67 @@
+namespace loupe
+
+priv fn samples() -> Vec<Photo> {
+    [
+        Photo { path: "/pics/set10/x.png" },
+        Photo { path: "/pics/set2/z10.heic", created: 1.0, modified: 2.0 },
+        Photo { path: "/pics/set2/a.jpg", created: 2.0, modified: 2.0 },
+        Photo { path: "/pics/set2/z2.heic", created: 1.0, modified: 3.0 },
+        Photo { path: "/pics/set2/a.jpg" },
+        Photo { path: "/pics/top.jpg" },
+        Photo { path: "/pics/set2/extra/test.gif" },
+    ]
+}
+
+test "natural order, deduplication and nested folder sections" {
+    provide { Mac } {
+        let a = make_album(samples(), "/pics", .Name, "/pics/set2/z2.heic", 0)
+        assert a.items.len() == 6
+        assert a.sections.len() == 4
+        assert a.sections[0].title == "pics"
+        assert a.sections[1].start == 1
+        assert a.sections[1].count == 3
+        assert a.sections[2].title == "set2 › extra"
+        assert a.sections[3].title == "set10"
+        assert a.index == 2
+        assert a.subtitle() == "3 of 6  ·  set2"
+        assert a.current() == "/pics/set2/z2.heic"
+    }
+}
+
+test "date order breaks ties by natural filename and retains selection" {
+    provide { Mac } {
+        let a = make_album(samples(), "/pics", .Created, "/pics/set2/a.jpg", 0)
+        assert a.index == 3
+        assert a.items[1].path == "/pics/set2/z2.heic"
+        let b = make_album(samples(), "/pics", .Modified, a.current(), 0)
+        assert b.index == 1
+        assert b.items[2].path == "/pics/set2/z10.heic"
+        assert new_count(a,b) == 0
+    }
+}
+
+test "navigation clamps while slideshow wraps, even after removal" {
+    provide { Mac } {
+        let a = make_album(samples(), "/pics", .Name, "missing", 99)
+        assert a.index == 5
+        assert a.step(6, false) == "Last photo"
+        assert a.index == 5
+        assert a.step(6, true) == ""
+        assert a.index == 0
+        assert a.step(-1, false) == "First photo"
+        let empty = Album {}
+        assert empty.step(-1, true) == ""
+        assert empty.current() == ""
+        assert empty.subtitle() == ""
+    }
+}
+
+test "sidebar keeps two upcoming photos visible in the direction of travel" {
+    let a = Album { items: samples(), index: 3 }
+    assert a.lookahead(2) == 5
+    assert a.lookahead(4) == 1
+    a.index = 1
+    assert a.lookahead(2) == 0
+    a.index = 5
+    assert a.lookahead(3) == 6
+}

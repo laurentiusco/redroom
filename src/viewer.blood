@@ -1,0 +1,250 @@
+namespace loupe
+
+priv struct Source {
+    paths: Vec<str> = []
+    root: str = ""
+    folder: bool = false
+    recursive: bool = false
+    select: str = ""
+}
+
+priv enum Undo {
+    Trash { photo: Photo, destination: str }
+    Rotate { path: str, clockwise: bool }
+}
+
+priv struct Viewer {
+    album: Album = Album {}
+    display: Display = Display {}
+    source: Source = Source {}
+    order: Sort = .Name
+    recursive: bool = true
+    info: bool = false
+    ticket: i64 = 0
+    playing: bool = false
+    seconds: i64 = 3
+    recents: Vec<str> = []
+    undo: Vec<Undo> = []
+    generation: i64 = 0
+    scanning: bool = false
+    refreshing: bool = false
+    dirty: bool = false
+}
+
+priv fn make_source(paths: Vec<str>, is_folder: bool, recursive: bool, select: str) -> Source {
+    if paths.is_empty() { return Source {} }
+    let first = paths[0].clone()
+    if paths.len() == 1 {
+        let root = if is_folder { first.clone() } else { parent(first) }
+        return Source {
+            paths: [root.clone()], root, folder: is_folder, recursive: is_folder && recursive,
+            select: if is_folder { select.clone() } else { first.clone() },
+        }
+    }
+    let root = parent(first)
+    for path in paths {
+        if parent(path) != root { root = ""; break }
+    }
+    Source { paths: paths.clone(), root, recursive }
+}
+
+priv fn remember(mut paths: Vec<str>, folder: str) {
+    paths.retain { path => path != folder }
+    paths.insert(0, folder.clone()) ?? ()
+    if paths.len() > 10 { paths.truncate(10) }
+}
+
+priv fn undo_title(stack: Vec<Undo>) -> str {
+    if stack.is_empty() { return "" }
+    match stack[stack.len() - 1] {
+        .Trash { .. } => "Undo Move to Trash",
+        .Rotate { .. } => "Undo Rotate",
+    }
+}
+
+priv fn controls(v: Viewer) needs { Mac } {
+    Mac.controls(undo_title(v.undo), v.playing, v.recursive, sort_key(v.order), v.seconds, v.info)
+}
+
+priv fn render_rows(v: Viewer) needs { Mac } {
+    Mac.begin_rows()
+    for section in v.album.sections {
+        if v.album.sections.len() > 1 { Mac.group(section.title, section.count) }
+        for i in section.start..(section.start + section.count) {
+            Mac.photo(v.album.items[i].path)
+        }
+    }
+    let footer = ""
+    if !v.album.items.is_empty() {
+        if !v.source.root.is_empty() { footer = "${file_name(v.source.root)}  ·  " }
+        footer.push("${v.album.items.len()}")
+    }
+    Mac.end_rows(footer)
+}
+
+priv fn show(mut v: Viewer) needs { Mac } {
+    let path = v.album.current()
+    let i = v.album.index
+    if !path.is_empty() { Mac.save("lastPhoto", path) }
+    Mac.select(i, if path.is_empty() { "Loupe" } else { file_name(path) }, v.album.subtitle())
+    load_image(mut v)
+    update_info(mut v)
+    controls(v)
+}
+
+priv fn play(mut v: Viewer, enabled: bool) needs { Mac } {
+    let active = enabled && v.album.items.len() > 1
+    if v.playing == active { return }
+    v.playing = active
+    Mac.timer(if active { v.seconds } else { 0 })
+    Mac.toast(if active { "Slideshow · ${v.seconds}s" } else { "Slideshow paused" })
+    controls(v)
+}
+
+priv fn navigate(mut v: Viewer, target: i64, automatic: bool) needs { Mac } {
+    let old = v.album.index
+    let message = v.album.step(target, automatic)
+    if !message.is_empty() { Mac.toast(message) }
+    if old != v.album.index {
+        show(mut v)
+        Mac.scroll(v.album.index, v.album.lookahead(old))
+    }
+    if v.playing { Mac.timer(v.seconds) }
+}
+
+// Only the latest open may replace the album. Coalesce FSEvents during a
+// scan into one follow-up pass. A refresh retains the selection and history.
+priv fn scan(mut v: Viewer, refresh: bool) needs { Mac } {
+    v.generation += 1
+    v.refreshing = refresh
+    v.scanning = true
+    v.dirty = false
+    Mac.scanning(true)
+    Mac.scan(std.json.encode(v.source.paths), v.source.recursive, 50000, v.generation)
+}
+
+priv fn open_paths(mut v: Viewer, paths: Vec<str>, select: str) needs { Mac } {
+    if paths.is_empty() { return }
+    let kind = Mac.kind(paths[0])
+    if paths.len() == 1 && kind == 0 {
+        Mac.toast("This item is no longer available")
+        return
+    }
+    play(mut v, false)
+    v.source = make_source(paths, kind == 2, v.recursive, select)
+    v.undo.clear()
+    v.album = Album {}
+    render_rows(v)
+    show(mut v)
+    if paths.len() == 1 {
+        let root = v.source.root.clone()
+        Mac.save("lastFolder", root)
+        Mac.save("lastOpenWasFolder", if v.source.folder { "1" } else { "0" })
+        Mac.save("lastPhoto", "")
+        remember(mut v.recents, root)
+        Mac.save("recents", std.json.encode(v.recents))
+        recent_menu(v.recents)
+        Mac.watch(root)
+    } else {
+        Mac.watch("")
+    }
+    scan(mut v, false)
+}
+
+priv fn refresh_album(mut v: Viewer) needs { Mac } {
+    if v.source.paths.len() != 1 { return }
+    if v.scanning { v.dirty = true } else { scan(mut v, true) }
+}
+
+priv fn accept_scan(mut v: Viewer, generation: i64, data: str) needs { Mac } {
+    if generation != v.generation || !v.scanning { return }
+    v.scanning = false
+    Mac.scanning(false)
+    let .Ok(photos) = try std.json.decode<Vec<Photo>>(data) else {
+        Mac.toast("Couldn’t read the photo list")
+        return
+    }
+    let keep = if v.refreshing { v.album.current() } else { v.source.select.clone() }
+    let full = photos.len() >= 50000
+    // Keep an explicitly opened file even if it is hidden, beyond the scan
+    // limit, or lacks a registered image type. Never resurrect a removed file.
+    if !v.source.folder && v.source.paths.len() == 1 && !v.source.select.is_empty() {
+        let selected = v.source.select.clone()
+        if photos.find_index({ p => p.path == selected }).is_none() && Mac.kind(selected) == 1 {
+            photos.push(Photo { path: selected })
+        }
+    }
+    let next = make_album(move photos, v.source.root, v.order, keep, v.album.index)
+    let added = if v.refreshing { new_count(v.album, next) } else { 0 }
+    v.album = move next
+    if v.album.items.len() < 2 { play(mut v, false) }
+    render_rows(v)
+    show(mut v)
+    if full { Mac.toast("Showing the first 50000 photos") }
+    else if added > 0 { Mac.toast(if added == 1 { "1 new photo" } else { "$added new photos" }) }
+    else if !v.refreshing && v.album.items.is_empty() { Mac.toast("No photos found") }
+    if v.dirty { scan(mut v, true) }
+}
+
+priv fn resort(mut v: Viewer, keep: str, fallback: u64) needs { Mac } {
+    let photos = std.mem.take(mut v.album.items)
+    v.album = make_album(move photos, v.source.root, v.order, keep, fallback)
+    if v.album.items.len() < 2 { play(mut v, false) }
+    render_rows(v)
+    show(mut v)
+}
+
+priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool needs { Mac } {
+    if !Mac.rotate(path, clockwise) {
+        Mac.toast("This file type can’t be rotated")
+        return false
+    }
+    if record { v.undo.push(.Rotate { path: path.clone(), clockwise }) }
+    Mac.invalidate(path)
+    if path == v.album.current() { show(mut v) }
+    controls(v)
+    true
+}
+
+priv fn trash(mut v: Viewer, path: str) needs { Mac } {
+    let .Some(i) = v.album.find(path) else { return }
+    let buffer = Vec.filled<u8>(16384, 0)
+    let size = Mac.trash(path, mut buffer)
+    if size == 0 || size > buffer.len() {
+        Mac.toast("Couldn’t move to Trash")
+        return
+    }
+    let destination = std.bytes.to_str(buffer.view_of()[0..size]) ?? ""
+    let keep = v.album.current()
+    let index = v.album.index
+    let .Ok(photo) = try v.album.items.remove(i) else { return }
+    v.undo.push(.Trash { photo, destination })
+    Mac.invalidate(path)
+    resort(mut v, keep, index)
+    Mac.toast("Moved to Trash  ·  ⌘Z to undo")
+}
+
+priv fn undo(mut v: Viewer) needs { Mac } {
+    if v.undo.is_empty() { return }
+    let last = v.undo.len() - 1
+    match v.undo[last] {
+        .Trash { photo, destination } => {
+            if !Mac.restore(destination, photo.path) {
+                Mac.toast("Couldn’t restore")
+                return
+            }
+            let path = photo.path.clone()
+            v.album.items.push(photo.clone())
+            resort(mut v, path, 0)
+            Mac.toast("Restored")
+        },
+        .Rotate { path, clockwise } => {
+            let target = path.clone()
+            let direction = !clockwise
+            if !rotate(mut v, target, direction, false) { return }
+            if v.album.find(target) is .Some(i) { navigate(mut v, i.to_i64(), false) }
+        },
+    }
+    v.undo.truncate(last)
+    controls(v)
+}

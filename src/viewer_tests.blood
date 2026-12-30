@@ -1,0 +1,52 @@
+namespace loupe
+
+test "single photo, recursive folder, explicit selection" {
+    let one = make_source(["/pics/child/a.jpg"], false, true, "")
+    assert one.root == "/pics/child"
+    assert !one.recursive
+    assert one.select == "/pics/child/a.jpg"
+    let folder = make_source(["/pics"], true, true, one.select)
+    assert folder.recursive && folder.folder
+    assert folder.select == one.select
+    let chosen = make_source(["/pics/b.jpg", "/pics/d.jpg"], false, true, "")
+    assert chosen.root == "/pics"
+    assert chosen.paths.len() == 2
+    let mixed = make_source(["/one", "/two/a.jpg"], true, true, "")
+    assert mixed.root == ""
+    assert !mixed.folder
+}
+
+test "recent folders are unique and bounded" {
+    let recent: Vec<str> = []
+    for n in 0..15 { remember(mut recent, "/set$n") }
+    remember(mut recent, "/set12")
+    assert recent.len() == 10
+    assert recent[0] == "/set12"
+    assert recent[1] == "/set14"
+    assert recent[9] == "/set5"
+}
+
+test "keyboard navigation distinguishes shifted space and leaves unknown keys alone" {
+    assert shortcut(49, "") == "next"
+    assert shortcut(49, "shift") == "previous"
+    assert shortcut(24, "plus") == "zoomIn"
+    assert shortcut(125, "shift") == ""
+    assert shortcut(123, "") == "previous"
+    assert shortcut(35, "") == "play"
+    assert shortcut(99, "") == ""
+}
+
+test "undo titles follow most recent successful action" {
+    let stack: Vec<Undo> = []
+    assert undo_title(stack) == ""
+    stack.push(.Rotate { path: "/a", clockwise: true })
+    assert undo_title(stack) == "Undo Rotate"
+    stack.push(.Trash { photo: Photo { path: "/a" }, destination: "/trash/a" })
+    assert undo_title(stack) == "Undo Move to Trash"
+}
+
+test "scan payload handles unicode, embedded newlines and integral timestamps" {
+    let photos = std.json.decode<Vec<Photo>>(r#"[{"path":"/pics/山\n2.png","created":10,"modified":10.5}]"#)?
+    assert photos[0].path == "/pics/山\n2.png"
+    assert photos[0].modified == 10.5
+}

@@ -1,0 +1,100 @@
+namespace loupe
+
+@derive(std.Json)
+priv struct Metadata {
+    path: str
+    kind: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    size: str = ""
+    created: str = ""
+    modified: str = ""
+    profile: str = ""
+    taken: str = ""
+    make: str = ""
+    model: str = ""
+    lens: str = ""
+    focal: f64 = 0.0
+    aperture: f64 = 0.0
+    seconds: f64 = 0.0
+    iso: u64 = 0
+    gps: bool = false
+    lat: f64 = 0.0
+    lon: f64 = 0.0
+    south: bool = false
+    west: bool = false
+}
+
+priv fn compact(value: f64) -> str {
+    if std.f64.round(value) == value { return "${value.to_i64()}" }
+    std.text.fmt_f64_fixed(value, 1)
+}
+
+priv fn exposure(meta: Metadata) -> str {
+    let parts: Vec<str> = []
+    if meta.focal > 0.0 { parts.push("${compact(meta.focal)} mm") }
+    if meta.aperture > 0.0 { parts.push("ƒ/${compact(meta.aperture)}") }
+    if meta.seconds > 0.0 {
+        if meta.seconds < 1.0 { parts.push("1/${std.f64.round(1.0 / meta.seconds).to_i64()} s") }
+        else { parts.push("${compact(meta.seconds)} s") }
+    }
+    if meta.iso > 0 { parts.push("ISO ${meta.iso}") }
+    std.text.join(parts, "  ·  ")
+}
+
+priv fn camera(meta: Metadata) -> str {
+    let make = meta.make.trim()
+    let model = meta.model.trim()
+    if std.text.lower(model).starts_with(std.text.lower(make)) { return model }
+    "$make $model".trim()
+}
+
+priv fn coordinates(meta: Metadata) -> str {
+    if !meta.gps { return "" }
+    let lat = if meta.south { -meta.lat } else { meta.lat }
+    let lon = if meta.west { -meta.lon } else { meta.lon }
+    "${std.text.fmt_f64_fixed(lat, 5)}, ${std.text.fmt_f64_fixed(lon, 5)}"
+}
+
+priv fn info_row(label: str, text: str) needs { Mac } {
+    if !text.trim().is_empty() { Mac.info(label, text) }
+}
+
+priv fn inspect(v: Viewer, data: str, ticket: i64) needs { Mac } {
+    if !v.info || ticket != v.ticket { return }
+    let .Ok(meta) = try std.json.decode<Metadata>(data) else { return }
+    if meta.path != v.album.current() { return }
+    Mac.info("section", "File")
+    info_row("Name", file_name(meta.path))
+    info_row("Kind", meta.kind)
+    if meta.width > 0 && meta.height > 0 {
+        let size = "${meta.width} × ${meta.height}"
+        let mp = meta.width.to_f64() * meta.height.to_f64() / 1000000.0
+        if mp >= 0.1 { size.push("  (${std.text.fmt_f64_fixed(mp, 1)} MP)") }
+        info_row("Dimensions", size)
+    }
+    info_row("Size", meta.size)
+    info_row("Color Profile", meta.profile)
+    info_row("Created", meta.created)
+    info_row("Modified", meta.modified)
+    let device = camera(meta)
+    let settings = exposure(meta)
+    let location = coordinates(meta)
+    if !meta.taken.is_empty() || !device.is_empty() || !meta.lens.is_empty() || !settings.is_empty() || meta.gps {
+        Mac.info("section", "Capture")
+        info_row("Taken", meta.taken)
+        info_row("Camera", device)
+        info_row("Lens", meta.lens)
+        info_row("Exposure", settings)
+        info_row("Location", location)
+        if meta.gps { Mac.info("maps", "https://maps.apple.com/?ll=${location.replace(" ", "")}&q=Photo") }
+    }
+}
+
+priv fn update_info(mut v: Viewer) needs { Mac } {
+    v.ticket += 1
+    if !v.info { return }
+    let path = v.album.current()
+    Mac.info("clear", if path.is_empty() { "No Photo" } else { "" })
+    if !path.is_empty() { Mac.metadata(path, v.ticket) }
+}

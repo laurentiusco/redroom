@@ -1,0 +1,15 @@
+namespace loupe
+
+test "inspector handles mirrored GPS hemispheres and camera prefixes" {
+    let meta = Metadata {
+        path: "file", make: "Canon", model: "Canon EOS", iso: 100, seconds: 0.004,
+        aperture: 2.8, focal: 50.0, gps: true, south: true, west: true, lat: 32.5, lon: 112.0,
+    }
+    assert camera(meta) == "Canon EOS"
+    assert exposure(meta) == "50 mm  ·  ƒ/2.8  ·  1/250 s  ·  ISO 100"
+    assert coordinates(meta) == "-32.50000, -112.00000"
+    let missing = Metadata { path: "no-exif" }
+    assert camera(missing) == ""
+    assert exposure(missing) == ""
+    assert coordinates(missing) == ""
+}

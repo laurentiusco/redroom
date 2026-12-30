@@ -1,0 +1,44 @@
+namespace loupe
+
+test "Retina fit, actual pixels, gestures and clamping" {
+    let lens = Lens { width: 800.0, height: 600.0, pixels_x: 4000.0, pixels_y: 2000.0, scale: 2.0, current: 1.0 }
+    adjust(mut lens, "fit", 0.0)
+    assert lens.percent == 40
+    assert lens.fitted == 1
+    lens.current = lens.target
+    adjust(mut lens, "toggle", 0.0)
+    assert lens.percent == 100
+    assert lens.fitted == 0
+    lens.current = lens.target
+    adjust(mut lens, "toggle", 0.0)
+    assert lens.percent == 40
+    adjust(mut lens, "percent", 25.0)
+    assert lens.target == lens.minimum
+    lens.current = 0.205
+    adjust(mut lens, "end", 0.0)
+    assert lens.fitted == 1
+}
+
+test "small photos fit at most one point per pixel" {
+    let lens = Lens { width: 800.0, height: 600.0, pixels_x: 200.0, pixels_y: 100.0, scale: 2.0, current: 1.0 }
+    adjust(mut lens, "fit", 0.0)
+    assert lens.target == 1.0
+    assert lens.minimum == 0.5
+    adjust(mut lens, "percent", 100.0)
+    assert lens.target == 0.5
+    adjust(mut lens, "toggle", 0.0)
+    assert lens.target == 2.5
+}
+
+test "rotation and its inverse preserve every EXIF mirror state" {
+    for n in 1..=8 {
+        let i = n.to_i64()
+        assert orientation(orientation(i, true), false) == i
+        let tag = i
+        for _ in 0..4 { tag = orientation(tag, true) }
+        assert tag == i
+    }
+    assert orientation(1, true) == 6
+    assert orientation(2, true) == 7
+    assert orientation(0, false) == 8
+}

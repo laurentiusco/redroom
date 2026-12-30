@@ -1,0 +1,79 @@
+namespace loupe
+
+// Values are points per image pixel. One screen pixel is 1 / backingScale.
+@repr(C)
+pub struct Lens {
+    width: f64
+    height: f64
+    pixels_x: f64
+    pixels_y: f64
+    scale: f64
+    current: f64
+    minimum: f64 = 0.0
+    target: f64 = 0.0
+    percent: i64 = 0
+    fitted: i64 = 0
+}
+
+priv fn fit(lens: Lens) -> f64 {
+    if lens.width <= 0.0 || lens.height <= 0.0 || lens.pixels_x <= 0.0 || lens.pixels_y <= 0.0 { return 1.0 }
+    std.num.min(1.0, std.num.min(lens.width / lens.pixels_x, lens.height / lens.pixels_y))
+}
+
+// Browser controls and gestures share clamping, snapping and Retina rounding.
+priv fn adjust(mut lens: Lens, command: str, amount: f64) {
+    let fitted = fit(lens)
+    let scale = std.num.max(1.0, lens.scale)
+    let actual = 1.0 / scale
+    let current = lens.current
+    lens.minimum = std.num.min(fitted, actual)
+    let target = match command {
+        "initial" | "fit" => fitted,
+        "reset" => if lens.fitted == 1 || current < fitted { fitted } else { current },
+        "zoomIn" => current * 1.4,
+        "zoomOut" => current / 1.4,
+        "toggle" => if current > fitted * 1.01 { fitted } else if actual < fitted * 1.6 { fitted * 2.5 } else { actual },
+        "wheel" => current * std.f64.exp(amount * 0.16),
+        "scroll" => current * std.f64.exp(amount * 0.008),
+        "percent" => actual * amount / 100.0,
+        _ => current,
+    }
+    target = std.num.clamp(target, lens.minimum, 32.0)
+    let threshold = match command {
+        "live" => 0.0001,
+        "end" => 0.04,
+        "percent" => 0.0,
+        _ => 0.03,
+    }
+    if std.f64.abs(target - fitted) / fitted <= threshold { target = fitted }
+    lens.fitted = if target == fitted { 1 } else { 0 }
+    lens.target = target
+    lens.percent = std.f64.round(target * scale * 100.0).to_i64()
+}
+
+@export("loupe_zoom")
+pub fn zoom(mut lens: Lens, command: [u8], amount: f64) {
+    adjust(mut lens, std.bytes.to_str(command) ?? "", amount)
+}
+
+@export("loupe_swipe")
+pub fn swipe(dx: f64, dy: f64) -> i64 {
+    if std.f64.abs(dx) <= 40.0 || std.f64.abs(dx) <= std.f64.abs(dy) * 1.5 { return 0 }
+    if dx < 0.0 { 1 } else { -1 }
+}
+
+// EXIF stores clockwise quarter turns in two cycles, one for each mirror state.
+priv fn orientation(current: i64, clockwise: bool) -> i64 {
+    let plain: [i64; 4] = [1, 6, 3, 8]
+    let mirrored: [i64; 4] = [2, 7, 4, 5]
+    let step: u64 = if clockwise { 1 } else { 3 }
+    for i in 0..4 {
+        let next = (i + step) % 4
+        if plain[i] == current { return plain[next] }
+        if mirrored[i] == current { return mirrored[next] }
+    }
+    plain[step]
+}
+
+@export("loupe_orientation")
+pub fn rotation_tag(current: i64, clockwise: bool) -> i64 { orientation(current, clockwise) }

@@ -1,0 +1,128 @@
+namespace loupe
+
+priv fn configure(mut v: Viewer) needs { Mac } {
+    v.recursive = preference("includeSubfolders") != "0"
+    v.order = sort_order(preference("sortOrder"))
+    let seconds = std.num.parse_i64(preference("slideshowInterval")) ?? 3
+    if seconds == 2 || seconds == 3 || seconds == 5 || seconds == 10 { v.seconds = seconds }
+    let recent = std.json.decode<Vec<str>>(preference("recents")) ?? []
+    for folder in recent {
+        if Mac.kind(folder) == 2 { v.recents.push(folder.clone()) }
+    }
+    menu_bar()
+    recent_menu(v.recents)
+    controls(v)
+}
+
+priv fn restore_session(mut v: Viewer) needs { Mac } {
+    if v.generation != 0 { return }
+    let folder = preference("lastFolder")
+    let photo = preference("lastPhoto")
+    if preference("lastOpenWasFolder") == "1" && Mac.kind(folder) == 2 {
+        open_paths(mut v, [folder.clone()], photo)
+    } else if Mac.kind(photo) == 1 {
+        open_paths(mut v, [photo.clone()], "")
+    } else if Mac.kind(folder) == 2 {
+        open_paths(mut v, [folder.clone()], "")
+    }
+}
+
+priv fn dispatch(mut v: Viewer, cmd: str, value: str, number: i64) -> bool needs { Mac } {
+    let i = v.album.index.to_i64()
+    match cmd {
+        "configure" => configure(mut v),
+        "restore" => restore_session(mut v),
+        "open" => open_paths(mut v, std.json.decode<Vec<str>>(value) ?? [], ""),
+        "scanned" => accept_scan(mut v, number, value),
+        "decode" => decode_selected(v, number),
+        "decoded" | "preview" => image_ready(mut v, cmd, value, number),
+        "changed" => refresh_album(mut v),
+        "metadata" => inspect(v, value, number),
+        "next" => navigate(mut v, i + 1, false),
+        "previous" => navigate(mut v, i - 1, false),
+        "first" => navigate(mut v, 0, false),
+        "last" => navigate(mut v, v.album.items.len().to_i64() - 1, false),
+        "select" => {
+            if number >= 0 && number.to_u64() < v.album.items.len() { navigate(mut v, number, false) }
+        },
+        "tick" => if v.playing { navigate(mut v, i + 1, true) },
+        "play" => play(mut v, !v.playing),
+        "escape" => if v.playing { play(mut v, false) } else { Mac.action("exitFullscreen", "") },
+        "time2" | "time3" | "time5" | "time10" => {
+            v.seconds = std.num.parse_i64(cmd[4..cmd.len()]) ?? 3
+            Mac.save("slideshowInterval", "${v.seconds}")
+            if v.playing { Mac.timer(v.seconds) }
+            controls(v)
+        },
+        "info" => {
+            v.info = !v.info
+            update_info(mut v)
+            controls(v)
+        },
+        "recursive" => {
+            v.recursive = !v.recursive
+            Mac.save("includeSubfolders", if v.recursive { "1" } else { "0" })
+            if v.source.folder {
+                let root = v.source.root.clone()
+                let selected = if v.scanning && !v.refreshing { v.source.select.clone() } else { v.album.current() }
+                open_paths(mut v, [root], selected)
+            }
+            controls(v)
+        },
+        "name" | "dateCreated" | "dateModified" => {
+            v.order = sort_order(cmd)
+            Mac.save("sortOrder", cmd)
+            let keep = v.album.current()
+            resort(mut v, keep, 0)
+        },
+        "clear" => {
+            v.recents.clear()
+            Mac.save("recents", "[]")
+            recent_menu(v.recents)
+        },
+        "undo" => undo(mut v),
+        "left" | "right" | "trash" | "copy" | "reveal" | "share" => {
+            let path = if value.is_empty() { v.album.current() } else { value.clone() }
+            if path.is_empty() || (!value.is_empty() && v.album.find(path).is_none()) { return true }
+            match cmd {
+                "left" | "right" => { let _ = rotate(mut v, path, cmd == "right", true) },
+                "trash" => trash(mut v, path),
+                _ => Mac.action(cmd, path),
+            }
+        },
+        "zoomIn" | "zoomOut" | "fit" | "25" | "50" | "100" | "200" | "400" |
+        "sidebar" | "fullscreen" | "openPanel" => Mac.action(cmd, ""),
+        _ => {
+            if !cmd.starts_with("recent") { return false }
+            let at = std.num.parse_u64(cmd[6..cmd.len()]) ?? v.recents.len()
+            if at < v.recents.len() {
+                let folder = v.recents[at].clone()
+                open_paths(mut v, [folder], "")
+            }
+        },
+    }
+    true
+}
+
+// AppKit serializes callbacks on the main thread. Keep the owning Blood state
+// in a thread-pinned box, never a pointer into the stack of a previous call.
+@export("loupe_event")
+pub fn event(handle: u64, action: [u8], data: [u8], number: i64) -> bool {
+    let .Some(v) = std.hot.try_box_take<Viewer>(handle) else { return false }
+    let command = std.bytes.to_str(action) ?? ""
+    let value = std.bytes.to_str(data) ?? ""
+    let key = command == "key"
+    if key {
+        command = shortcut(number, value)
+        value = ""
+    }
+    let handled = provide { Mac } { dispatch(mut v, command, value, number) }
+    let _ = std.hot.try_box_put(handle, move v)
+    handled
+}
+
+pub fn main() -> u8 {
+    let .Ok(handle) = std.hot.try_box_new(Viewer {}) else { return 1 }
+    defer { let _ = std.hot.try_box_drop<Viewer>(handle) }
+    provide { Mac } { Mac.run(handle) }
+}

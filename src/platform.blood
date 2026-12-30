@@ -1,0 +1,48 @@
+namespace loupe
+
+// All strings cross as borrowed UTF-8 (pointer, length). The host copies them
+// before returning, including paths scheduled for asynchronous image decoding.
+extern service Mac {
+    fn metadata(path: [u8], ticket: i64) = "loupe_metadata"
+    fn info(label: [u8], text: [u8]) = "loupe_info"
+    fn run(viewer: u64) -> u8 = "loupe_run"
+    fn compare(left: [u8], right: [u8]) -> i64 = "loupe_compare"
+    fn kind(path: [u8]) -> i64 = "loupe_kind"
+    fn read(key: [u8], mut buffer: [u8]) -> u64 = "loupe_read"
+    fn save(key: [u8], value: [u8]) = "loupe_save"
+    fn scan(paths: [u8], recursive: bool, limit: u64, generation: i64) = "loupe_scan"
+    fn watch(root: [u8]) = "loupe_watch"
+    fn scanning(active: bool) = "loupe_scanning"
+    fn begin_rows() = "loupe_begin_rows"
+    fn group(title: [u8], count: u64) = "loupe_group"
+    fn photo(path: [u8]) = "loupe_photo"
+    fn end_rows(footer: [u8]) = "loupe_end_rows"
+    fn scroll(index: u64, ahead: u64) = "loupe_scroll"
+    fn select(index: u64, title: [u8], subtitle: [u8]) = "loupe_select"
+    fn keep(path: [u8], previous: [u8], next: [u8]) = "loupe_keep"
+    fn request(path: [u8], full: bool, ticket: i64) = "loupe_request"
+    fn present(path: [u8], full: bool, fade: bool) -> bool = "loupe_present"
+    fn clear_canvas() = "loupe_clear_canvas"
+    fn after(milliseconds: i64, ticket: i64) = "loupe_after"
+    fn invalidate(path: [u8]) = "loupe_invalidate"
+    fn toast(text: [u8]) = "loupe_toast"
+    fn menu(parent: [u8], id: [u8], title: [u8], shortcut: [u8]) = "loupe_menu"
+    fn tool(id: [u8], title: [u8], symbol: [u8]) = "loupe_tool"
+    fn controls(undo: [u8], playing: bool, recursive: bool, order: [u8], seconds: i64, info: bool) = "loupe_controls"
+    fn action(cmd: [u8], path: [u8]) = "loupe_action"
+    fn timer(seconds: i64) = "loupe_timer"
+    fn rotate(path: [u8], clockwise: bool) -> bool = "loupe_rotate"
+    fn trash(path: [u8], mut destination: [u8]) -> u64 = "loupe_trash"
+    fn restore(trashed: [u8], original: [u8]) -> bool = "loupe_restore"
+}
+
+priv fn preference(key: str) -> str needs { Mac } {
+    let buffer = Vec.filled<u8>(1024, 0)
+    let size = Mac.read(key, mut buffer)
+    if size > buffer.len() {
+        buffer.resize_u8(size, 0)
+        size = Mac.read(key, mut buffer)
+    }
+    if size > buffer.len() { return "" }
+    std.bytes.to_str(buffer.view_of()[0..size]) ?? ""
+}
