@@ -12,7 +12,15 @@ The signed `Loupe.app` bundle is 348 KB, including a multi-resolution icon, with
 - Rotates supported files losslessly by updating the EXIF orientation tag atomically, moves files to Trash, and undoes either action with ⌘Z.
 - Restores your last open folder and photo on launch, tracks File -> Open Recent, and reloads automatically when files are added or removed on disk.
 
-## Building and installing
+## Installing
+
+Download the latest Apple silicon build (`Loupe-*-macos-arm64.zip`) from [GitHub Releases](https://github.com/joshua-lawrence/loupe/releases/latest), unzip `Loupe.app`, and move it to `~/Applications`. Because the release bundle is ad-hoc signed, clear the browser quarantine flag before opening it:
+
+```bash
+xattr -dr com.apple.quarantine ~/Applications/Loupe.app
+```
+
+### Building from source
 
 Loupe requires an Apple silicon Mac running macOS 15 or later, Xcode Command Line Tools, and [Blood 0.0.26](https://github.com/anomalyco/blood) (pinned in `package.blood`).
 

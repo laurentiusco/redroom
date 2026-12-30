@@ -7,6 +7,7 @@ mkdir -p build
 blood build --release --opt z --lto full -o build/Loupe
 strip build/Loupe
 APP=build/Loupe.app
+rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp build/Loupe "$APP/Contents/MacOS/Loupe"
 cp Support/Info.plist "$APP/Contents/Info.plist"
@@ -21,6 +22,7 @@ echo "Built $APP"
 
 if [[ "${1:-}" == "--install" ]]; then
   mkdir -p ~/Applications
+  rm -rf ~/Applications/Loupe.app
   ditto "$APP" ~/Applications/Loupe.app
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/Loupe.app
   echo "Installed to ~/Applications/Loupe.app"
