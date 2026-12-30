@@ -36,7 +36,13 @@ static NSButton *Arrow(NSString *name, NSString *symbol, NSString *label) {
         open.identifier = @"openPanel";
         open.controlSize = NSControlSizeLarge;
         open.keyEquivalent = @"\r";
-        NSStackView *stack = [NSStackView stackViewWithViews:@[icon, title, detail, open]];
+        NSButton *photos = [NSButton buttonWithTitle:@"Photos Library" target:host action:@selector(send:)];
+        photos.identifier = @"photosAll";
+        photos.controlSize = NSControlSizeLarge;
+        NSStackView *buttons = [NSStackView stackViewWithViews:@[open, photos]];
+        buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        buttons.spacing = 10;
+        NSStackView *stack = [NSStackView stackViewWithViews:@[icon, title, detail, buttons]];
         stack.orientation = NSUserInterfaceLayoutOrientationVertical;
         stack.alignment = NSLayoutAttributeCenterX;
         stack.spacing = 13;

@@ -41,6 +41,7 @@ void loupe_menu(TEXT(parent), TEXT(name), TEXT(label), TEXT(key)) {
         item.submenu = sub;
         if ([identifier isEqual:@"services"]) NSApp.servicesMenu = sub;
         if ([identifier isEqual:@"window"]) NSApp.windowsMenu = sub;
+        if ([identifier isEqual:@"photos"]) sub.delegate = host;
         return;
     }
     NSMenuItem *item = Command(title, command, STRING(key));
@@ -86,6 +87,9 @@ void loupe_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
     item.autovalidates = NO;
     return item;
 }
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu == self.menus[@"photos"]) LPPhotoPopulateMenu(menu);
+}
 @end
 
 void LPZoomLabel(NSString *text) { host.buttons[@"zoom"].title = text; }
@@ -123,33 +127,37 @@ static void AddItem(NSMenu *menu, NSString *path, NSString *title, NSString *nam
 
 NSMenu *LPContextMenu(NSString *path) {
     if (!path.length) return nil;
+    BOOL isPhotos = LPIsPhotoURI(path);
     NSMenu *menu = [NSMenu new];
     AddItem(menu, path, @"Copy", @"copy", @"doc.on.doc");
-    AddItem(menu, path, @"Show in Finder", @"reveal", @"folder");
-    NSMenuItem *open = [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""];
-    open.image = LPSymbol(@"arrow.up.forward.app");
-    NSMenu *apps = [NSMenu new];
-    open.submenu = apps;
-    NSURL *url = [NSURL fileURLWithPath:path];
-    for (NSURL *app in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
-        if ([app isEqual:NSBundle.mainBundle.bundleURL]) continue;
-        NSMenuItem *item = Command(app.lastPathComponent.stringByDeletingPathExtension, @"openWith", @"");
-        item.representedObject = @[url, app];
-        item.image = [NSWorkspace.sharedWorkspace iconForFile:app.path];
-        item.image.size = NSMakeSize(16, 16);
-        [apps addItem:item];
+    if (!isPhotos) {
+        AddItem(menu, path, @"Show in Finder", @"reveal", @"folder");
+        NSMenuItem *open = [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""];
+        open.image = LPSymbol(@"arrow.up.forward.app");
+        NSMenu *apps = [NSMenu new];
+        open.submenu = apps;
+        NSURL *url = [NSURL fileURLWithPath:path];
+        for (NSURL *app in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
+            if ([app isEqual:NSBundle.mainBundle.bundleURL]) continue;
+            NSMenuItem *item = Command(app.lastPathComponent.stringByDeletingPathExtension, @"openWith", @"");
+            item.representedObject = @[url, app];
+            item.image = [NSWorkspace.sharedWorkspace iconForFile:app.path];
+            item.image.size = NSMakeSize(16, 16);
+            [apps addItem:item];
+        }
+        [menu addItem:NSMenuItem.separatorItem];
+        AddItem(menu, path, @"Rotate Left", @"left", @"rotate.left");
+        AddItem(menu, path, @"Rotate Right", @"right", @"rotate.right");
     }
     [menu addItem:NSMenuItem.separatorItem];
-    AddItem(menu, path, @"Rotate Left", @"left", @"rotate.left");
-    AddItem(menu, path, @"Rotate Right", @"right", @"rotate.right");
-    [menu addItem:NSMenuItem.separatorItem];
-    AddItem(menu, path, @"Move to Trash", @"trash", @"trash");
+    AddItem(menu, path, isPhotos ? @"Delete from Photos" : @"Move to Trash", @"trash", @"trash");
     return menu;
 }
 
 void loupe_action(TEXT(action), TEXT(file)) {
     NSString *command = STRING(action), *path = STRING(file);
-    NSURL *url = path.length ? [NSURL fileURLWithPath:path] : nil;
+    BOOL isPhotos = LPIsPhotoURI(path);
+    NSURL *url = (path.length && !isPhotos) ? [NSURL fileURLWithPath:path] : nil;
     if ([command isEqual:@"clearRecentMenu"]) [host.menus[@"recent"] removeAllItems];
     else if ([command isEqual:@"openPanel"]) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
@@ -162,8 +170,9 @@ void loupe_action(TEXT(action), TEXT(file)) {
     else if ([command isEqual:@"fullscreen"] ||
              ([command isEqual:@"exitFullscreen"] && (host.window.styleMask & NSWindowStyleMaskFullScreen)))
         [host.window toggleFullScreen:nil];
-    else if ([command isEqual:@"reveal"]) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+    else if ([command isEqual:@"reveal"] && url) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
     else if ([command isEqual:@"copy"]) {
+        if (isPhotos) { LPPhotoCopy(path); return; }
         NSPasteboard *pb = NSPasteboard.generalPasteboard;
         [pb clearContents];
         [pb writeObjects:@[url]];
@@ -172,8 +181,11 @@ void loupe_action(TEXT(action), TEXT(file)) {
         LPToast(@"Copied");
     } else if ([command isEqual:@"share"]) {
         NSButton *button = host.buttons[@"share"];
+        if (isPhotos) { LPPhotoShare(path, button); return; }
         NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:@[url]];
         [picker showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
+    } else if ([command isEqual:@"deletePhoto"] && isPhotos) {
+        LPPhotoDelete(path);
     } else if ([command hasPrefix:@"zoom"] || [command isEqual:@"fit"] || command.integerValue > 0) {
         [host.pane.canvas adjust:command.integerValue ? @"percent" : command amount:command.integerValue event:nil];
         if ([command isEqual:@"fit"]) LPToast(@"Fit");

@@ -2,6 +2,7 @@ namespace loupe
 
 priv struct Metadata {
     path: str
+    name: str = ""
     kind: str = ""
     width: u64 = 0
     height: u64 = 0
@@ -48,6 +49,7 @@ priv fn decode_metadata(data: [u8]) -> Option<Metadata> {
     let flags = data[64]
     let pos: u64 = 65
     let path = read_lp_str(data, mut pos)?
+    let name = read_lp_str(data, mut pos)?
     let kind = read_lp_str(data, mut pos)?
     let size = read_lp_str(data, mut pos)?
     let created = read_lp_str(data, mut pos)?
@@ -59,7 +61,7 @@ priv fn decode_metadata(data: [u8]) -> Option<Metadata> {
     let lens = read_lp_str(data, mut pos)?
     if pos != data.len() { return .None }
     .Some(Metadata {
-        path, kind, width, height, size, created, modified, profile, taken,
+        path, name, kind, width, height, size, created, modified, profile, taken,
         make, model, lens, focal, aperture, seconds, iso,
         gps: (flags & 1) != 0, south: (flags & 2) != 0, west: (flags & 4) != 0,
         lat, lon,
@@ -154,7 +156,7 @@ priv fn inspect(v: Viewer, data: [u8], ticket: i64) needs { Mac } {
     let .Some(meta) = decode_metadata(data) else { return }
     if meta.path != v.album.current() { return }
     Mac.info("section", "File")
-    info_row("Name", file_name(meta.path))
+    info_row("Name", if meta.name.is_empty() { file_name(meta.path) } else { meta.name })
     info_row("Kind", meta.kind)
     if meta.width > 0 && meta.height > 0 {
         let size = "${meta.width} × ${meta.height}"

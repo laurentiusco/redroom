@@ -121,7 +121,7 @@
     thumb.alphaValue = selected ? 1 : 0.8;
     NSString *path = _rows[row];
     thumb.path = path;
-    thumb.toolTip = path.lastPathComponent;
+    thumb.toolTip = LPIsPhotoURI(path) ? LPPhotoTitle(path, NO) : path.lastPathComponent;
     [thumb setAccessibilityLabel:thumb.toolTip];
     LPImage *cached = [_images cached:path full:NO];
     if (cached) {
@@ -165,7 +165,9 @@
     }];
 }
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
-    return [self tableView:self isGroupRow:row] ? nil : [NSURL fileURLWithPath:_rows[row]];
+    if ([self tableView:self isGroupRow:row]) return nil;
+    NSString *path = _rows[row];
+    return LPIsPhotoURI(path) ? nil : [NSURL fileURLWithPath:path];
 }
 @end
 
@@ -173,11 +175,21 @@ void loupe_begin_rows(void) { [host.table resetRows]; }
 void loupe_group(TEXT(title), uint64_t count) { [host.table addGroup:STRING(title) count:count]; }
 void loupe_photo(TEXT(path)) { [host.table addPhoto:STRING(path)]; }
 void loupe_end_rows(TEXT(footer)) {
-    host.table.footer.stringValue = STRING(footer);
+    NSString *text = STRING(footer);
+    if (LPIsPhotoURI(text)) {
+        NSRange sep = [text rangeOfString:@"  ·  "];
+        if (sep.location != NSNotFound) {
+            NSString *root = [text substringToIndex:sep.location];
+            text = [LPPhotoSourceTitle(root) stringByAppendingString:[text substringFromIndex:sep.location]];
+        }
+    }
+    host.table.footer.stringValue = text;
     [host.table reloadData];
 }
 void loupe_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
-    host.window.title = STRING(title);
+    NSString *t = STRING(title);
+    if (LPIsPhotoURI(t)) t = LPPhotoTitle(t, YES);
+    host.window.title = t;
     host.subtitle = STRING(subtitle);
     host.window.subtitle = host.subtitle;
     [host.table selectPhoto:index];

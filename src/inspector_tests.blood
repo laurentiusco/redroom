@@ -25,14 +25,14 @@ test "binary metadata decoder round-trips numbers, flags and strings" {
     buf.push_u64_le(37.12345f64.to_bits())
     buf.push_u64_le(122.54321f64.to_bits())
     buf.push_byte(5) // gps | west
-    for s in ["/a.jpg", "JPEG", "1.2 MB", "c", "m", "Display P3", "t", "Apple", "iPhone", "Wide"] {
+    for s in ["/a.jpg", "IMG_0001.JPG", "JPEG", "1.2 MB", "c", "m", "Display P3", "t", "Apple", "iPhone", "Wide"] {
         let sb: [u8] = s
         buf.push_u32_le(sb.len().to_u32())
         buf.push_bytes(sb)
     }
     let .Some(m) = decode_metadata(buf.view_of()) else { assert false; return }
     assert m.width == 4000 && m.height == 3000 && m.iso == 200
-    assert m.path == "/a.jpg" && m.profile == "Display P3" && m.lens == "Wide"
+    assert m.path == "/a.jpg" && m.name == "IMG_0001.JPG" && m.profile == "Display P3" && m.lens == "Wide"
     assert m.gps && !m.south && m.west
     assert coordinates(m) == "37.12345, -122.54321"
     assert exposure(m) == "35 mm  ·  ƒ/1.8  ·  1/100 s  ·  ISO 200"

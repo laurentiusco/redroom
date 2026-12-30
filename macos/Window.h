@@ -46,7 +46,7 @@
 @interface LPHost (Window)
 - (void)buildWindow;
 @end
-@interface LPHost (Menus) <NSToolbarDelegate>
+@interface LPHost (Menus) <NSToolbarDelegate, NSMenuDelegate>
 - (void)attachToolbar;
 @end
 

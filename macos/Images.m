@@ -21,22 +21,19 @@ static CGImageSourceRef Source(NSURL *url) {
     return CGImageSourceCreateWithURL((__bridge CFURLRef)url, options);
 }
 
-static LPImage *Decode(NSString *path, BOOL full) {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    CGImageSourceRef src = Source(url);
+static LPImage *DecodeSource(CGImageSourceRef src, NSURL *url, NSData *data, NSString *hintUTI, BOOL full) {
     LPImage *result = [LPImage new];
     if (src) {
         NSInteger tag = 0;
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
         result.pixels = Dimensions(props, &tag);
-        NSString *uti = (__bridge NSString *)CGImageSourceGetType(src);
+        NSString *uti = (__bridge NSString *)CGImageSourceGetType(src) ?: hintUTI;
         UTType *type = uti ? [UTType typeWithIdentifier:uti] : nil;
         if (full && [type isEqual:UTTypeGIF] && CGImageSourceGetCount(src) > 1) {
-            result.image = [[NSImage alloc] initWithContentsOfURL:url];
+            result.image = url ? [[NSImage alloc] initWithContentsOfURL:url] : [[NSImage alloc] initWithData:data];
         } else if (result.pixels.width > 0 && result.pixels.height > 0) {
             CGImageRef cg = NULL;
             if (full && tag <= 1) {
-                // Direct decode avoids ImageIO's thumbnail resampler for upright images.
                 static CFDictionaryRef directOpts;
                 static dispatch_once_t once;
                 dispatch_once(&once, ^{
@@ -62,15 +59,35 @@ static LPImage *Decode(NSString *path, BOOL full) {
                 CGImageRelease(cg);
             }
         }
-        CFRelease(src);
     }
     if (!result.image) {
-        result.image = [[NSImage alloc] initWithContentsOfURL:url];
+        result.image = url ? [[NSImage alloc] initWithContentsOfURL:url] : [[NSImage alloc] initWithData:data];
         if (!result.image.isValid) return nil;
         NSImageRep *rep = result.image.representations.firstObject;
         result.pixels = rep.pixelsWide > 0 && rep.pixelsHigh > 0 ?
             NSMakeSize(rep.pixelsWide, rep.pixelsHigh) : result.image.size;
     }
+    return result;
+}
+
+LPImage *LPDecodeData(NSData *data, NSString *uti) {
+    static CFDictionaryRef options;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        options = CFBridgingRetain(@{(__bridge id)kCGImageSourceShouldCache: @NO});
+    });
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, options);
+    LPImage *res = DecodeSource(src, nil, data, uti, YES);
+    if (src) CFRelease(src);
+    return res;
+}
+
+static LPImage *Decode(NSString *path, BOOL full) {
+    if (LPIsPhotoURI(path)) return LPPhotoDecode(path, full);
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = Source(url);
+    LPImage *result = DecodeSource(src, url, nil, nil, full);
+    if (src) CFRelease(src);
     return result;
 }
 
@@ -201,8 +218,10 @@ static void AppendStr(NSMutableData *buf, NSString *text) {
     if (len) [buf appendBytes:utf8 length:len];
 }
 
-// Dedicated serial metadata queue lets us reuse ICU formatters safely.
-static NSData *Metadata(NSString *path) {
+static NSData *PackMetadata(NSString *path, NSString *displayName, NSString *kind,
+                            NSDictionary *props, NSUInteger fallbackW, NSUInteger fallbackH,
+                            NSNumber *byteSize, NSDate *created, NSDate *modified,
+                            BOOL hasFallbackGPS, double fbLat, double fbLon) {
     static NSDateFormatter *exifFmt, *displayFmt;
     static NSByteCountFormatter *byteFmt;
     static dispatch_once_t once;
@@ -216,23 +235,21 @@ static NSData *Metadata(NSString *path) {
         byteFmt = [NSByteCountFormatter new];
         byteFmt.countStyle = NSByteCountFormatterCountStyleFile;
     });
-    NSURL *url = [NSURL fileURLWithPath:path];
-    NSDictionary *file = [url resourceValuesForKeys:@[NSURLLocalizedTypeDescriptionKey,
-        NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey] error:nil];
-    NSString *kind = file[NSURLLocalizedTypeDescriptionKey] ?: url.pathExtension.uppercaseString;
-    CGImageSourceRef src = Source(url);
-    NSDictionary *props = src ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL)) : nil;
-    if (src) CFRelease(src);
     NSSize size = Dimensions(props, NULL);
+    if (size.width <= 0 || size.height <= 0) size = NSMakeSize(fallbackW, fallbackH);
     NSDictionary *exif = props[KEY(ExifDictionary)], *tiff = props[KEY(TIFFDictionary)], *gps = props[KEY(GPSDictionary)];
     NSString *taken = exif[KEY(ExifDateTimeOriginal)];
     if (taken.length) {
         NSDate *date = [exifFmt dateFromString:taken];
         if (date) taken = [displayFmt stringFromDate:date];
     }
-    NSString *bytes = file[NSURLFileSizeKey] ?
-        [byteFmt stringFromByteCount:[file[NSURLFileSizeKey] longLongValue]] : @"";
-    NSDate *created = file[NSURLCreationDateKey], *modified = file[NSURLContentModificationDateKey];
+    NSString *bytes = byteSize ? [byteFmt stringFromByteCount:byteSize.longLongValue] : @"";
+
+    BOOL hasExifGPS = gps[KEY(GPSLatitude)] && gps[KEY(GPSLongitude)];
+    double lat = hasExifGPS ? [gps[KEY(GPSLatitude)] doubleValue] : (hasFallbackGPS ? fabs(fbLat) : 0.0);
+    double lon = hasExifGPS ? [gps[KEY(GPSLongitude)] doubleValue] : (hasFallbackGPS ? fabs(fbLon) : 0.0);
+    BOOL isSouth = hasExifGPS ? [gps[KEY(GPSLatitudeRef)] isEqual:@"S"] : (hasFallbackGPS && fbLat < 0);
+    BOOL isWest = hasExifGPS ? [gps[KEY(GPSLongitudeRef)] isEqual:@"W"] : (hasFallbackGPS && fbLon < 0);
 
     NSMutableData *buf = [NSMutableData dataWithCapacity:512];
     uint64_t width = (uint64_t)size.width;
@@ -241,11 +258,7 @@ static NSData *Metadata(NSString *path) {
     double focal = [exif[KEY(ExifFocalLength)] doubleValue];
     double aperture = [exif[KEY(ExifFNumber)] doubleValue];
     double seconds = [exif[KEY(ExifExposureTime)] doubleValue];
-    double lat = [gps[KEY(GPSLatitude)] doubleValue];
-    double lon = [gps[KEY(GPSLongitude)] doubleValue];
-    uint8_t flags = (gps[KEY(GPSLatitude)] && gps[KEY(GPSLongitude)] ? 1 : 0) |
-                    ([gps[KEY(GPSLatitudeRef)] isEqual:@"S"] ? 2 : 0) |
-                    ([gps[KEY(GPSLongitudeRef)] isEqual:@"W"] ? 4 : 0);
+    uint8_t flags = ((hasExifGPS || hasFallbackGPS) ? 1 : 0) | (isSouth ? 2 : 0) | (isWest ? 4 : 0);
     [buf appendBytes:&width length:8];
     [buf appendBytes:&height length:8];
     [buf appendBytes:&iso length:8];
@@ -256,6 +269,7 @@ static NSData *Metadata(NSString *path) {
     [buf appendBytes:&lon length:8];
     [buf appendBytes:&flags length:1];
     AppendStr(buf, path);
+    AppendStr(buf, displayName);
     AppendStr(buf, kind);
     AppendStr(buf, bytes);
     AppendStr(buf, created ? [displayFmt stringFromDate:created] : @"");
@@ -266,6 +280,35 @@ static NSData *Metadata(NSString *path) {
     AppendStr(buf, tiff[KEY(TIFFModel)]);
     AppendStr(buf, exif[KEY(ExifLensModel)]);
     return buf;
+}
+
+NSData *LPPackPhotoMetadata(NSString *uri, NSString *name, NSData *rawData, NSString *uti,
+                            NSUInteger pixelWidth, NSUInteger pixelHeight,
+                            NSDate *created, NSDate *modified,
+                            BOOL hasGPS, double lat, double lon) {
+    CGImageSourceRef src = rawData.length ? CGImageSourceCreateWithData((__bridge CFDataRef)rawData, NULL) : NULL;
+    NSDictionary *props = src ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL)) : nil;
+    NSString *srcUTI = src ? (__bridge NSString *)CGImageSourceGetType(src) : nil;
+    if (src) CFRelease(src);
+    UTType *type = (srcUTI ?: uti) ? [UTType typeWithIdentifier:(srcUTI ?: uti)] : nil;
+    NSString *kind = type.localizedDescription ?: name.pathExtension.uppercaseString;
+    NSNumber *size = rawData.length ? @(rawData.length) : nil;
+    return PackMetadata(uri, name, kind, props, pixelWidth, pixelHeight, size, created, modified, hasGPS, lat, lon);
+}
+
+// Dedicated serial metadata queue lets us reuse ICU formatters safely.
+static NSData *Metadata(NSString *path) {
+    if (LPIsPhotoURI(path)) return LPPhotoMetadata(path);
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSDictionary *file = [url resourceValuesForKeys:@[NSURLLocalizedTypeDescriptionKey,
+        NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey] error:nil];
+    NSString *kind = file[NSURLLocalizedTypeDescriptionKey] ?: url.pathExtension.uppercaseString;
+    CGImageSourceRef src = Source(url);
+    NSDictionary *props = src ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL)) : nil;
+    if (src) CFRelease(src);
+    return PackMetadata(path, @"", kind, props, 0, 0,
+                        file[NSURLFileSizeKey], file[NSURLCreationDateKey], file[NSURLContentModificationDateKey],
+                        NO, 0.0, 0.0);
 }
 
 void loupe_metadata(TEXT(file), int64_t ticket) {

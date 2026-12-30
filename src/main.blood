@@ -42,6 +42,13 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         "configure" => configure(mut v),
         "restore" => restore_session(mut v),
         "open" => open_paths(mut v, decode_paths(data), ""),
+        "photosAll" => open_photos(mut v, "ph://all", ""),
+        "photosFavorites" => open_photos(mut v, "ph://favorites", ""),
+        "photosScreenshots" => open_photos(mut v, "ph://screenshots", ""),
+        "photos" => {
+            let src = std.bytes.to_str(data) ?? ""
+            if is_photos(src) { open_photos(mut v, src, "") }
+        },
         "scanned" => accept_scan(mut v, number, data),
         "decode" => decode_selected(v, number),
         "decoded" | "preview" => image_ready(mut v, cmd, std.bytes.to_str(data) ?? "", number),
@@ -71,7 +78,7 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         "recursive" => {
             v.recursive = !v.recursive
             Mac.save("includeSubfolders", if v.recursive { "1" } else { "0" })
-            if v.source.folder {
+            if v.source.folder && !is_photos(v.source.root) {
                 let root = v.source.root.clone()
                 let selected = if v.scanning && !v.refreshing { v.source.select.clone() } else { v.album.current() }
                 open_paths(mut v, [root], selected)

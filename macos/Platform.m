@@ -37,8 +37,11 @@ int64_t loupe_compare(TEXT(left), TEXT(right)) {
 }
 
 int64_t loupe_kind(TEXT(path)) {
+    if (!pathLength) return 0;
+    NSString *p = STRING(path);
+    if (LPIsPhotoURI(p)) return LPPhotoKind(p);
     BOOL dir = NO;
-    if (!pathLength || ![NSFileManager.defaultManager fileExistsAtPath:STRING(path) isDirectory:&dir]) return 0;
+    if (![NSFileManager.defaultManager fileExistsAtPath:p isDirectory:&dir]) return 0;
     return dir ? 2 : 1;
 }
 
@@ -102,6 +105,15 @@ static _Atomic(int64_t) latestScan;
 void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation) {
     NSArray<NSString *> *paths = LPDecodePaths(packed, packedLength);
     latestScan = generation;
+    if (paths.count == 1 && LPIsPhotoURI(paths[0])) {
+        NSString *source = paths[0];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                LPPhotoScan(source, limit, generation, ^bool { return latestScan == generation; });
+            }
+        });
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSMutableData *buf = [NSMutableData dataWithCapacity:4096];
@@ -160,6 +172,7 @@ static void Changed(ConstFSEventStreamRef source, void *info, size_t count, void
 }
 
 void LPStopWatch(void) {
+    LPPhotoStopWatch();
     if (!stream) return;
     FSEventStreamStop(stream);
     FSEventStreamInvalidate(stream);
@@ -170,7 +183,9 @@ void LPStopWatch(void) {
 void loupe_watch(TEXT(path)) {
     LPStopWatch();
     if (!pathLength) return;
-    stream = FSEventStreamCreate(NULL, Changed, NULL, (__bridge CFArrayRef)@[STRING(path)],
+    NSString *p = STRING(path);
+    if (LPIsPhotoURI(p)) { LPPhotoWatch(); return; }
+    stream = FSEventStreamCreate(NULL, Changed, NULL, (__bridge CFArrayRef)@[p],
                                  kFSEventStreamEventIdSinceNow, 0.4, kFSEventStreamCreateFlagNone);
     if (stream) {
         FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());

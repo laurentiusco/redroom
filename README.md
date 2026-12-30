@@ -4,12 +4,12 @@
 
 # Loupe
 
-**A 348 KB native macOS photo viewer written in [Blood](https://github.com/anomalyco/blood).**
+**A 364 KB native macOS photo viewer written in [Blood](https://github.com/anomalyco/blood).**
 
-Open any photo to browse its folder. Open any folder to browse the whole tree.<br />
-No library, no import step, no third-party runtime dependencies.
+Open any photo to browse its folder, open a directory to browse the whole tree, or open your Apple Photos library.<br />
+No catalog, no import step, no third-party runtime dependencies.
 
-[Download v1.0.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/loupe/releases/latest) · [Why Loupe](#why-loupe) · [Built with Blood](#built-with-blood) · [Performance](#performance-and-size) · [Controls](#controls)
+[Download v1.1.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/loupe/releases/latest) · [Why Loupe](#why-loupe) · [Built with Blood](#built-with-blood) · [Performance](#performance-and-size) · [Controls](#controls)
 
 </div>
 
@@ -17,7 +17,9 @@ No library, no import step, no third-party runtime dependencies.
 
 macOS still has no great built-in way to flip through a folder of photos. Preview opens only the single file you clicked. Quick Look vanishes the moment you click away and cannot zoom, pan, or inspect EXIF data. Apple Photos wants to import everything into a managed library.
 
-Loupe opens photos straight from disk and gets out of the way. Double-click one image in a 10,000-photo folder and it is on screen in 29 ms while the rest of the folder scans in the background. The entire signed `.app` bundle, icon included, is 348 KB (173 KB zipped).
+Loupe opens photos straight from disk and gets out of the way. Double-click one image in a 10,000-photo folder and it is on screen in 29 ms while the rest of the folder scans in the background. When you do want to browse your Apple Photos library (including iCloud Photos and your albums), press `⇧⌘P` or open `File -> Photos Library`; Loupe never touches Photos or asks for permission unless you open it.
+
+The entire signed `.app` bundle, icon included, is 364 KB.
 
 ## Why Loupe
 
@@ -25,25 +27,26 @@ Loupe opens photos straight from disk and gets out of the way. Double-click one 
 | --- | --- | --- | --- | --- |
 | Click one photo, arrow through the folder | Yes | No | Sort of (loses focus easily) | No |
 | Recursive subfolder browsing with sticky headers | Yes | No | No | Only via import |
-| No library or import step | Yes | Yes | Yes | No |
+| Direct Apple Photos & iCloud library browsing | Yes (opt-in) | No | No | Yes |
+| No library or import step for files on disk | Yes | Yes | Yes | No |
 | Trackpad pinch, smart zoom, pan, and 1:1 Retina pixels | Yes | Partial | No | Yes |
 | Lossless EXIF rotation with Trash + rotate undo (`⌘Z`) | Yes | Re-encodes some formats | No | Library-only |
 | EXIF, camera, lens, color profile, and Apple Maps GPS | Yes | Separate modal window | No | Yes |
 | Full-res RAW, HEIC, AVIF, WebP, animated GIF | Yes | Yes | Limited | Library-only |
-| Live folder reload when files change on disk | Yes | No | N/A | No |
-| Bundle size | **348 KB** | System app | System app | System app |
+| Live reload when files or Photos library change | Yes | No | N/A | Library-only |
+| Bundle size | **364 KB** | System app | System app | System app |
 
-Unlike Electron or cross-platform Qt photo viewers that ship 80 to 200 MB runtimes and feel slightly foreign on a Mac trackpad, Loupe talks directly to AppKit and ImageIO. Every gesture (pinch-to-zoom, two-finger double-tap, horizontal swipe between photos, inertial pan) behaves like a native macOS app because it is one.
+Unlike Electron or cross-platform Qt photo viewers that ship 80 to 200 MB runtimes and feel slightly foreign on a Mac trackpad, Loupe talks directly to AppKit, ImageIO, and PhotoKit. Every gesture (pinch-to-zoom, two-finger double-tap, horizontal swipe between photos, inertial pan) behaves like a native macOS app because it is one.
 
 ## Built with Blood
 
-Loupe's application logic is written in [Blood](https://github.com/anomalyco/blood), a compiled systems language with explicit ownership, algebraic effect tracking, and zero-ceremony C FFI, paired with a thin Objective-C host over AppKit and ImageIO.
+Loupe's application logic is written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit, ImageIO, and PhotoKit.
 
 Why Blood works well for a native desktop app:
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no runtime VM, and no bundled frameworks. Compiling with `--opt z --lto full` puts the entire application, Blood runtime, and Objective-C bridge into 151 KB of `__TEXT.__text` machine code (301 KB signed executable).
-- **Explicit OS boundary (`needs { Mac }`).** Every platform interaction (AppKit views, ImageIO decoding, FSEvents, Finder operations, preferences) is declared in one 30-line `extern service Mac` block in `src/platform.blood`. Album grouping, natural sorting, zoom math, loading state machines, and EXIF formatting stay isolated in pure Blood and run in `blood test` without launching a window.
-- **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`) and borrowed `[u8]` slices cross straight between Blood and Objective-C. Folder scans, path lists, and EXIF records travel as packed little-endian binary buffers instead of JSON, cutting transfer latency and removing JSON and float-parsing code from the executable.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no runtime VM, and no bundled frameworks. Compiling with `--opt z --lto full` puts the entire application, Blood runtime, and Objective-C bridge into 164 KB of `__TEXT.__text` machine code (319 KB signed executable).
+- **Explicit OS boundary (`needs { Mac }`).** Every platform interaction (AppKit views, ImageIO decoding, PhotoKit, FSEvents, Finder operations, preferences) is declared in one 30-line `extern service Mac` block in `src/platform.blood`. Album grouping, natural sorting, zoom math, loading state machines, and EXIF formatting stay isolated in pure Blood and run in `blood test` without launching a window.
+- **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`) and borrowed `[u8]` slices cross straight between Blood and Objective-C. Folder scans, Photos library fetches, path lists, and EXIF records travel as packed little-endian binary buffers instead of JSON, cutting transfer latency and removing JSON and float-parsing code from the executable.
 - **Memory safety without runtime overhead.** Ownership checks happen at compile time, and AppKit callbacks re-enter Blood through a thread-pinned `std.hot` box so viewer state is never aliased or borrowed across stack frames.
 
 ## Performance and size
@@ -52,8 +55,7 @@ Measured on an Apple silicon Mac against a 10,000-photo folder tree (20 subfolde
 
 | Metric | Result |
 | --- | --- |
-| Release download (`.zip`) | **173 KB** |
-| Signed `Loupe.app` bundle | **348 KB** (301 KB arm64 binary, 44 KB icon, 850 B binary `Info.plist`) |
+| Signed `Loupe.app` bundle | **364 KB** (319 KB arm64 binary, 44 KB icon, 965 B binary `Info.plist`) |
 | Open 1 photo in a 10,000-photo folder | **29 ms** to pixels on screen |
 | Scan and sort 10,000 photos | **~52 ms** end to end (~2 ms to re-sort by name) |
 | Full-resolution 12 MP decode | **~20 ms** JPEG, **~25 ms** PNG |
@@ -84,7 +86,7 @@ xattr -dr com.apple.quarantine ~/Applications/Loupe.app
 
 ### Build from source
 
-Install Xcode Command Line Tools and [Blood 0.0.26](https://github.com/anomalyco/blood) (pinned in `package.blood`), then build:
+Install Xcode Command Line Tools and [Blood 0.0.27](https://github.com/anomalyco/blood) (pinned in `package.blood`), then build:
 
 ```bash
 git clone https://github.com/laurentiusco/loupe.git
@@ -111,17 +113,17 @@ To revert any file type later, open Get Info in Finder, pick another app under O
 
 ## Opening photos
 
-- Double-click any photo in Finder to open it and browse its siblings.
-- Right-click a folder or selection in Finder and choose Quick Actions / Services -> Open in Loupe.
-- Drop photos or folders onto the Dock icon or window, press `⌘O`, or pass paths from the terminal:
+- **Files and folders on disk:** Double-click any photo in Finder to browse its siblings, right-click a folder or selection and choose Quick Actions / Services -> Open in Loupe, drop items on the Dock icon or window, press `⌘O`, or pass paths from the terminal:
 
 ```bash
 ~/Applications/Loupe.app/Contents/MacOS/Loupe ~/Pictures/Trip
 ```
 
-Opening a folder includes its subfolders by default (toggle with View -> Include Subfolders). Hidden directories and packages such as `.photoslibrary` bundles are skipped. Double-clicking a single photo opens only that photo's immediate folder.
+- **Apple Photos library:** Press `⇧⌘P`, open `File -> Photos Library` (All Photos, Favorites, Screenshots, or any album), click **Photos Library** on the start screen, or drop a `.photoslibrary` bundle onto the window. All Photos, Favorites, and Screenshots group newest-first under sticky month headers (`December 2026`, `November 2026`), fetch iCloud-optimized originals on demand, and update live when your library changes.
 
-Loupe remembers where you left off, keeps File -> Open Recent, and updates automatically via FSEvents when photos are added to or removed from the open folder.
+Opening a disk folder includes its subfolders by default (toggle with View -> Include Subfolders). Hidden directories and packages are skipped, and double-clicking a single photo opens only its immediate folder.
+
+Loupe remembers where you left off, keeps File -> Open Recent for folders on disk, and watches open folders via FSEvents.
 
 ## Controls
 
@@ -129,6 +131,7 @@ Loupe remembers where you left off, keeps File -> Open Recent, and updates autom
 | --- | --- |
 | Next / previous photo | → ←, ↓ ↑, Page Down / Page Up, Space / ⇧Space, two-finger swipe, hover arrows |
 | First / last photo | Home / End |
+| Open Photos Library | ⇧⌘P (or File -> Photos Library for Favorites, Screenshots, and albums) |
 | Zoom in / out | ⌘= / ⌘−, mouse wheel, pinch, ⌘ + trackpad scroll |
 | Zoom to fit / actual size | ⌘0 / ⌘1 (or 25%, 50%, 100%, 200%, 400% in the toolbar menu) |
 | Toggle fit / zoomed view | Double-click or two-finger double-tap |
@@ -136,28 +139,28 @@ Loupe remembers where you left off, keeps File -> Open Recent, and updates autom
 | Toggle sidebar | ⌃⌘S |
 | Show / hide info inspector | ⌘I |
 | Full screen | F or ⌃⌘F (Esc exits) |
-| Rotate left / right (lossless where supported) | ⌘L / ⌘R |
+| Rotate left / right (lossless, disk files) | ⌘L / ⌘R |
 | Slideshow play / pause | P (Esc stops; 2s, 3s, 5s, 10s in Image -> Slide Duration) |
 | Copy / Show in Finder | ⌘C / ⇧⌘R |
-| Move to Trash | ⌘⌫ |
-| Undo trash or rotate | ⌘Z |
+| Move to Trash / Delete from Photos | ⌘⌫ |
+| Undo trash or rotate (disk files) | ⌘Z |
 | Context menu (Copy, Open With, Rotate, Trash) | Right-click the photo or a sidebar thumbnail |
-| Drag into another app | Drag a thumbnail from the sidebar |
+| Drag into another app (disk files) | Drag a thumbnail from the sidebar |
 
 ## Architecture and tests
 
 - `src/main.blood` owns the viewer state in a thread-pinned `std.hot` box and dispatches AppKit events.
-- `src/viewer.blood` manages opening, session restoration, folder refreshes, slideshows, rotation, Trash, and undo.
-- `src/album.blood` decodes binary scan buffers, groups subfolders, and implements natural and date sorting.
+- `src/viewer.blood` manages opening, Photos library sources, session restoration, folder refreshes, slideshows, rotation, Trash, and undo.
+- `src/album.blood` decodes binary scan buffers, groups subfolders or Photos months, and implements natural and date sorting.
 - `src/loading.blood` manages selection tickets, adaptive full-decode timing, and directional neighbor prefetching.
 - `src/canvas.blood`, `src/menus.blood`, and `src/inspector.blood` handle zoom math, EXIF orientation transitions, menu/toolbar tables, and metadata formatting.
-- `src/platform.blood` declares the C FFI interface. `macos/` implements the AppKit window, zoom canvas, sidebar table, ImageIO decoders, FSEvents watcher, and file operations.
+- `src/platform.blood` declares the C FFI interface. `macos/` implements the AppKit window, zoom canvas, sidebar table, ImageIO decoders, PhotoKit bridge (`macos/Photos.m`), FSEvents watcher, and file operations.
 - `Support/make-icon.swift` regenerates `Support/AppIcon.icns` (or a standalone PNG). `Support/set-default-app.swift` registers Loupe as the default photo handler. Neither runs during normal builds.
 
 Run the test suite and linter:
 
 ```bash
-blood test        # 18 unit tests covering sorting, binary codecs, zoom, loading, and metadata
+blood test        # 19 unit tests covering sorting, Photos grouping, binary codecs, zoom, loading, and metadata
 blood lint        # static checks on Blood sources
 ./Tests/smoke.sh  # exercises an isolated AppKit window with temporary images and redirected Trash
 ```

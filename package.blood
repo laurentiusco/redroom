@@ -1,18 +1,19 @@
 Package {
     name: "loupe"
     entry: "loupe.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     ffi: Ffi {
         symbols: ["loupe_*"]
         macos: Link {
             c_sources: [
                 "macos/App.m", "macos/Canvas.m", "macos/Images.m", "macos/Menus.m",
-                "macos/Platform.m", "macos/Sidebar.m", "macos/Window.m",
+                "macos/Photos.m", "macos/Platform.m", "macos/Sidebar.m", "macos/Window.m",
             ]
             c_flags: ["-fobjc-arc", "-Oz"]
             frameworks: [
                 "AppKit", "Foundation", "ImageIO", "CoreGraphics",
                 "CoreServices", "QuartzCore", "UniformTypeIdentifiers",
+                "Photos", "CoreLocation",
             ]
         }
     }

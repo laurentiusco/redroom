@@ -34,6 +34,26 @@ void LPStopWatch(void);
 @property NSSize pixels;
 @end
 
+BOOL LPIsPhotoURI(NSString *path);
+int64_t LPPhotoKind(NSString *path);
+NSString *LPPhotoSourceTitle(NSString *root);
+NSString *LPPhotoTitle(NSString *uri, BOOL fetchFilename);
+void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^isCurrent)(void));
+LPImage *LPPhotoDecode(NSString *uri, BOOL full);
+NSData *LPPhotoMetadata(NSString *uri);
+void LPPhotoCopy(NSString *uri);
+void LPPhotoShare(NSString *uri, NSView *anchor);
+void LPPhotoDelete(NSString *uri);
+void LPPhotoWatch(void);
+void LPPhotoStopWatch(void);
+void LPPhotoPopulateMenu(NSMenu *menu);
+
+LPImage *LPDecodeData(NSData *data, NSString *uti);
+NSData *LPPackPhotoMetadata(NSString *uri, NSString *name, NSData *rawData, NSString *uti,
+                            NSUInteger pixelWidth, NSUInteger pixelHeight,
+                            NSDate *created, NSDate *modified,
+                            BOOL hasGPS, double lat, double lon);
+
 @interface LPImages : NSObject
 - (id)request:(NSString *)path full:(BOOL)full priority:(NSOperationQueuePriority)priority
    completion:(void (^)(LPImage *))completion;

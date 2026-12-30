@@ -14,6 +14,11 @@ bool LPEventData(NSString *command, NSData *data, int64_t number) {
 }
 
 void LPOpen(NSArray<NSURL *> *urls) {
+    if (urls.count == 1 && urls[0].isFileURL &&
+        [urls[0].pathExtension.lowercaseString isEqualToString:@"photoslibrary"]) {
+        LPEvent(@"photos", @"ph://all", 0);
+        return;
+    }
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *url in urls) if (url.isFileURL) [paths addObject:url.path.stringByStandardizingPath];
     if (paths.count) LPEventData(@"open", LPEncodePaths(paths), 0);
@@ -92,6 +97,8 @@ static NSArray *Files(NSPasteboard *board) {
     if ([command isEqual:@"undo"]) return ![item.title isEqual:@"Undo"];
     if ([command isEqual:@"clear"]) return self.menus[@"recent"].numberOfItems > 1;
     if ([command isEqual:@"play"]) return self.table.photoCount > 1;
+    BOOL isPhotos = LPIsPhotoURI(self.current);
+    if (isPhotos && ([@[@"reveal", @"left", @"right", @"recursive"] containsObject:command])) return NO;
     static NSSet<NSString *> *photoCommands;
     static dispatch_once_t once;
     dispatch_once(&once, ^{

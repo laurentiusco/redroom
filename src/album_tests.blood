@@ -90,3 +90,22 @@ test "sidebar keeps two upcoming photos visible in the direction of travel" {
     a.index = 5
     assert a.lookahead(3) == 6
 }
+
+test "Photos library sources group by month newest-first and sort newest-first" {
+    provide { Mac } {
+        let items: Vec<Photo> = [
+            Photo { path: "ph://all/2025-11/id1", created: 100.0, modified: 100.0 },
+            Photo { path: "ph://all/2026-12/id2", created: 300.0, modified: 300.0 },
+            Photo { path: "ph://all/2026-12/id3", created: 400.0, modified: 400.0 },
+            Photo { path: "ph://all/2026-01/id4", created: 200.0, modified: 200.0 },
+        ]
+        let a = make_album_opt(move items, "ph://all", .Name, "", 0, false)
+        assert a.sections.len() == 3
+        assert a.sections[0].title == "December 2026"
+        assert a.sections[1].title == "January 2026"
+        assert a.sections[2].title == "November 2025"
+        assert a.items[0].path == "ph://all/2026-12/id3"
+        assert a.items[1].path == "ph://all/2026-12/id2"
+        assert a.subtitle() == "1 of 4  ·  December 2026"
+    }
+}

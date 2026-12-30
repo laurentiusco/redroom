@@ -76,7 +76,10 @@ priv fn render_rows(v: Viewer) needs { Mac } {
     }
     let footer = ""
     if !v.album.items.is_empty() {
-        if !v.source.root.is_empty() { footer = "${file_name(v.source.root)}  ·  " }
+        if !v.source.root.is_empty() {
+            let label = if is_photos(v.source.root) { v.source.root.clone() } else { file_name(v.source.root) }
+            footer = "$label  ·  "
+        }
         footer.push("${v.album.items.len()}")
     }
     Mac.end_rows(footer)
@@ -86,7 +89,8 @@ priv fn show(mut v: Viewer, sync_controls: bool) needs { Mac } {
     let path = v.album.current()
     let i = v.album.index
     if !path.is_empty() { Mac.save("lastPhoto", path) }
-    Mac.select(i, if path.is_empty() { "Loupe" } else { file_name(path) }, v.album.subtitle())
+    let title = if path.is_empty() { "Loupe" } else if is_photos(path) { path.clone() } else { file_name(path) }
+    Mac.select(i, title, v.album.subtitle())
     load_image(mut v)
     update_info(mut v)
     if sync_controls { controls(v) }
@@ -124,8 +128,29 @@ priv fn scan(mut v: Viewer, refresh: bool) needs { Mac } {
     Mac.scan(encode_paths(v.source.paths), v.source.recursive, 50000, v.generation)
 }
 
+priv fn open_photos(mut v: Viewer, source: str, select: str) needs { Mac } {
+    play(mut v, false)
+    v.source = Source {
+        paths: [source.clone()], root: source.clone(), folder: true, recursive: false,
+        select: select.clone(),
+    }
+    v.undo.clear()
+    v.album = Album {}
+    render_rows(v)
+    show(mut v, true)
+    Mac.save("lastFolder", source)
+    Mac.save("lastOpenWasFolder", "1")
+    Mac.save("lastPhoto", "")
+    Mac.watch(source)
+    scan(mut v, false)
+}
+
 priv fn open_paths(mut v: Viewer, paths: Vec<str>, select: str) needs { Mac } {
     if paths.is_empty() { return }
+    if paths.len() == 1 && is_photos(paths[0]) {
+        if Mac.kind(paths[0]) == 2 { open_photos(mut v, paths[0].clone(), select) }
+        return
+    }
     let kind = Mac.kind(paths[0])
     if paths.len() == 1 && kind == 0 {
         Mac.toast("This item is no longer available")
@@ -209,6 +234,10 @@ priv fn resort(mut v: Viewer, keep: str, fallback: u64) needs { Mac } {
 }
 
 priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool needs { Mac } {
+    if is_photos(path) {
+        Mac.toast("Rotate is only available for files on disk")
+        return false
+    }
     if !Mac.rotate(path, clockwise) {
         Mac.toast("This file type can’t be rotated")
         return false
@@ -221,6 +250,10 @@ priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool 
 }
 
 priv fn trash(mut v: Viewer, path: str) needs { Mac } {
+    if is_photos(path) {
+        Mac.action("deletePhoto", path)
+        return
+    }
     let .Some(i) = v.album.find(path) else { return }
     let buffer = Vec.filled<u8>(16384, 0)
     let size = Mac.trash(path, mut buffer)
