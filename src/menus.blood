@@ -1,78 +1,40 @@
 namespace loupe
 
-// Empty command creates a separator. A leading > names a submenu, and
-// shortcuts use AppKit's modifier glyphs. System actions use selectors.
+// Compact table: each line is parent|id|title|shortcut (empty id = separator,
+// leading '>' = submenu, trailing ':' = AppKit selector).
+priv const MENU_SPEC: str =
+    "|>app|Loupe|\napp|orderFrontStandardAboutPanel:|About Loupe|\napp|||\napp|>services|Services|\napp|||\napp|hide:|Hide Loupe|⌘h\napp|hideOtherApplications:|Hide Others|⌥⌘h\napp|unhideAllApplications:|Show All|\napp|||\napp|terminate:|Quit Loupe|⌘q\n|>file|File|\nfile|openPanel|Open…|⌘o\nfile|>recent|Open Recent|\nfile|||\nfile|reveal|Show in Finder|⇧⌘r\nfile|trash|Move to Trash|⌘⌫\nfile|||\nfile|performClose:|Close Window|⌘w\n|>edit|Edit|\nedit|undo|Undo|⌘z\nedit|copy|Copy|⌘c\n|>view|View|\nview|sidebar|Toggle Sidebar|⌃⌘s\nview|info|Show Info|⌘i\nview|||\nview|zoomIn|Zoom In|⌘=\nview|zoomOut|Zoom Out|⌘-\nview|fit|Zoom to Fit|⌘0\nview|100|Actual Size|⌘1\nview|||\nview|recursive|Include Subfolders|\nview|>sort|Sort By|\nsort|name|Name|\nsort|dateCreated|Date Created|\nsort|dateModified|Date Modified|\nview|||\nview|fullscreen|Toggle Full Screen|⌃⌘f\n|>image|Image|\nimage|left|Rotate Left|⌘l\nimage|right|Rotate Right|⌘r\nimage|||\nimage|play|Play Slideshow|p\nimage|>duration|Slide Duration|\nduration|time2|2 seconds|\nduration|time3|3 seconds|\nduration|time5|5 seconds|\nduration|time10|10 seconds|\n|>go|Go|\ngo|previous|Previous Photo|←\ngo|next|Next Photo|→\ngo|||\ngo|first|First Photo|↖\ngo|last|Last Photo|↘\n|>window|Window|\nwindow|performMiniaturize:|Minimize|⌘m\nwindow|performZoom:|Zoom|\nzoom|fit|Zoom to Fit|\nzoom|||\nzoom|25|25%|\nzoom|50|50%|\nzoom|100|100%|\nzoom|200|200%|\nzoom|400|400%\n"
+
+priv const TOOL_SPEC: str =
+    "sidebar|Toggle Sidebar|sidebar.left\nspace||\nzoomOut|Zoom Out (⌘−)|minus.magnifyingglass\nzoom|Zoom level|\nzoomIn|Zoom In (⌘=)|plus.magnifyingglass\nplay|Play Slideshow (P)|play.fill\nshare|Share|square.and.arrow.up\ninfo|Show Info (⌘I)|info.circle\n"
+
 priv fn menu_bar() needs { Mac } {
-    Mac.menu("", ">app", "Loupe", "")
-    Mac.menu("app", "orderFrontStandardAboutPanel:", "About Loupe", "")
-    Mac.menu("app", "", "", "")
-    Mac.menu("app", ">services", "Services", "")
-    Mac.menu("app", "", "", "")
-    Mac.menu("app", "hide:", "Hide Loupe", "⌘h")
-    Mac.menu("app", "hideOtherApplications:", "Hide Others", "⌥⌘h")
-    Mac.menu("app", "unhideAllApplications:", "Show All", "")
-    Mac.menu("app", "", "", "")
-    Mac.menu("app", "terminate:", "Quit Loupe", "⌘q")
-
-    Mac.menu("", ">file", "File", "")
-    Mac.menu("file", "openPanel", "Open…", "⌘o")
-    Mac.menu("file", ">recent", "Open Recent", "")
-    Mac.menu("file", "", "", "")
-    Mac.menu("file", "reveal", "Show in Finder", "⇧⌘r")
-    Mac.menu("file", "trash", "Move to Trash", "⌘⌫")
-    Mac.menu("file", "", "", "")
-    Mac.menu("file", "performClose:", "Close Window", "⌘w")
-    Mac.menu("", ">edit", "Edit", "")
-    Mac.menu("edit", "undo", "Undo", "⌘z")
-    Mac.menu("edit", "copy", "Copy", "⌘c")
-
-    Mac.menu("", ">view", "View", "")
-    Mac.menu("view", "sidebar", "Toggle Sidebar", "⌃⌘s")
-    Mac.menu("view", "info", "Show Info", "⌘i")
-    Mac.menu("view", "", "", "")
-    Mac.menu("view", "zoomIn", "Zoom In", "⌘=")
-    Mac.menu("view", "zoomOut", "Zoom Out", "⌘-")
-    Mac.menu("view", "fit", "Zoom to Fit", "⌘0")
-    Mac.menu("view", "100", "Actual Size", "⌘1")
-    Mac.menu("view", "", "", "")
-    Mac.menu("view", "recursive", "Include Subfolders", "")
-    Mac.menu("view", ">sort", "Sort By", "")
-    Mac.menu("sort", "name", "Name", "")
-    Mac.menu("sort", "dateCreated", "Date Created", "")
-    Mac.menu("sort", "dateModified", "Date Modified", "")
-    Mac.menu("view", "", "", "")
-    Mac.menu("view", "fullscreen", "Toggle Full Screen", "⌃⌘f")
-
-    Mac.menu("", ">image", "Image", "")
-    Mac.menu("image", "left", "Rotate Left", "⌘l")
-    Mac.menu("image", "right", "Rotate Right", "⌘r")
-    Mac.menu("image", "", "", "")
-    Mac.menu("image", "play", "Play Slideshow", "p")
-    Mac.menu("image", ">duration", "Slide Duration", "")
-    for seconds in [2i64, 3, 5, 10] {
-        Mac.menu("duration", "time$seconds", "$seconds seconds", "")
+    let mb: [u8] = MENU_SPEC
+    let pos: u64 = 0
+    while pos < mb.len() {
+        let eol = find_byte(mb, pos, mb.len(), '\n')
+        let s1 = find_byte(mb, pos, eol, '|')
+        let s2 = if s1 < eol { find_byte(mb, s1 + 1, eol, '|') } else { eol }
+        let s3 = if s2 < eol { find_byte(mb, s2 + 1, eol, '|') } else { eol }
+        let parent = mb[pos..s1]
+        let id = if s1 < eol { mb[(s1 + 1)..s2] } else { b"" }
+        let title = if s2 < eol { mb[(s2 + 1)..s3] } else { b"" }
+        let key = if s3 < eol { mb[(s3 + 1)..eol] } else { b"" }
+        Mac.menu(parent, id, title, key)
+        pos = eol + 1
     }
-    Mac.menu("", ">go", "Go", "")
-    Mac.menu("go", "previous", "Previous Photo", "←")
-    Mac.menu("go", "next", "Next Photo", "→")
-    Mac.menu("go", "", "", "")
-    Mac.menu("go", "first", "First Photo", "↖")
-    Mac.menu("go", "last", "Last Photo", "↘")
-    Mac.menu("", ">window", "Window", "")
-    Mac.menu("window", "performMiniaturize:", "Minimize", "⌘m")
-    Mac.menu("window", "performZoom:", "Zoom", "")
-
-    Mac.tool("sidebar", "Toggle Sidebar", "sidebar.left")
-    Mac.tool("space", "", "")
-    Mac.tool("zoomOut", "Zoom Out (⌘−)", "minus.magnifyingglass")
-    Mac.tool("zoom", "Zoom level", "")
-    Mac.tool("zoomIn", "Zoom In (⌘=)", "plus.magnifyingglass")
-    Mac.tool("play", "Play Slideshow (P)", "play.fill")
-    Mac.tool("share", "Share", "square.and.arrow.up")
-    Mac.tool("info", "Show Info (⌘I)", "info.circle")
-    Mac.menu("zoom", "fit", "Zoom to Fit", "")
-    Mac.menu("zoom", "", "", "")
-    for pct in [25i64, 50, 100, 200, 400] { Mac.menu("zoom", "$pct", "$pct%", "") }
+    let tb: [u8] = TOOL_SPEC
+    pos = 0
+    while pos < tb.len() {
+        let eol = find_byte(tb, pos, tb.len(), '\n')
+        let s1 = find_byte(tb, pos, eol, '|')
+        let s2 = if s1 < eol { find_byte(tb, s1 + 1, eol, '|') } else { eol }
+        let id = tb[pos..s1]
+        let title = if s1 < eol { tb[(s1 + 1)..s2] } else { b"" }
+        let symbol = if s2 < eol { tb[(s2 + 1)..eol] } else { b"" }
+        Mac.tool(id, title, symbol)
+        pos = eol + 1
+    }
 }
 
 priv fn recent_menu(paths: Vec<str>) needs { Mac } {

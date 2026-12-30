@@ -1,5 +1,17 @@
 #import "Window.h"
 
+NSImage *LPSymbol(NSString *symbol) {
+    static NSMutableDictionary<NSString *, NSImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionaryWithCapacity:16]; });
+    NSImage *img = cache[symbol];
+    if (!img) {
+        img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+        if (img) cache[symbol] = img;
+    }
+    return img;
+}
+
 static NSMenuItem *Command(NSString *title, NSString *command, NSString *shortcut) {
     NSEventModifierFlags flags = 0;
     if ([shortcut containsString:@"⌘"]) flags |= NSEventModifierFlagCommand;
@@ -46,7 +58,7 @@ void loupe_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
         button.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
         [button.widthAnchor constraintEqualToConstant:58].active = YES;
     } else {
-        button = [NSButton buttonWithImage:Symbol(STRING(symbol)) target:host action:@selector(send:)];
+        button = [NSButton buttonWithImage:LPSymbol(STRING(symbol)) target:host action:@selector(send:)];
         [button.widthAnchor constraintEqualToConstant:30].active = YES;
     }
     button.bordered = NO;
@@ -85,24 +97,26 @@ void loupe_controls(TEXT(undo), bool playing, bool recursive, TEXT(sort), int64_
     commands[@"recursive"].state = recursive;
     commands[@"info"].title = info ? @"Hide Info" : @"Show Info";
     if (host.inspector.collapsed == info) host.inspector.collapsed = !info;
-    for (NSMenuItem *item in host.menus[@"sort"].itemArray) item.state = [item.identifier isEqual:STRING(sort)];
+    NSString *sortStr = STRING(sort);
+    for (NSMenuItem *item in host.menus[@"sort"].itemArray) item.state = [item.identifier isEqual:sortStr];
     NSString *duration = [NSString stringWithFormat:@"time%lld", seconds];
     for (NSMenuItem *item in host.menus[@"duration"].itemArray) item.state = [item.identifier isEqual:duration];
-    BOOL hasPhoto = host.table.indices.count > 0;
+    NSUInteger count = host.table.photoCount;
+    BOOL hasPhoto = count > 0;
     for (NSString *command in @[@"zoomIn", @"zoomOut", @"zoom", @"share"])
         host.buttons[command].enabled = hasPhoto;
     host.pane.playing = playing;
     commands[@"play"].title = playing ? @"Pause Slideshow" : @"Play Slideshow";
     NSButton *button = host.buttons[@"play"];
-    button.enabled = host.table.indices.count > 1;
-    button.image = Symbol(playing ? @"pause.fill" : @"play.fill");
+    button.enabled = count > 1;
+    button.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
     button.toolTip = commands[@"play"].title;
     [button setAccessibilityLabel:button.toolTip];
 }
 
 static void AddItem(NSMenu *menu, NSString *path, NSString *title, NSString *name, NSString *symbol) {
     NSMenuItem *item = Command(title, name, @"");
-    item.image = Symbol(symbol);
+    item.image = LPSymbol(symbol);
     item.representedObject = path;
     [menu addItem:item];
 }
@@ -113,7 +127,7 @@ NSMenu *LPContextMenu(NSString *path) {
     AddItem(menu, path, @"Copy", @"copy", @"doc.on.doc");
     AddItem(menu, path, @"Show in Finder", @"reveal", @"folder");
     NSMenuItem *open = [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""];
-    open.image = Symbol(@"arrow.up.forward.app");
+    open.image = LPSymbol(@"arrow.up.forward.app");
     NSMenu *apps = [NSMenu new];
     open.submenu = apps;
     NSURL *url = [NSURL fileURLWithPath:path];

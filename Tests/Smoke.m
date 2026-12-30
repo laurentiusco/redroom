@@ -32,7 +32,7 @@ static void CheckWindow(NSURL *folder) {
     CHECK(host.table.bounds.size.width >= 100);
     CHECK(host.inspector.collapsed);
     LPOpen(@[folder]);
-    WAIT_FOR(host.table.indices.count == 3 && [host.window.subtitle containsString:@"800 × 480"]);
+    WAIT_FOR(host.table.photoCount == 3 && [host.window.subtitle containsString:@"800 × 480"]);
     CHECK(host.table.rows.count == 5);
     CHECK([host.window.title isEqual:@"photo2.jpg"]);
     CHECK(host.pane.canvas.photo.image != nil);
@@ -63,23 +63,23 @@ static void CheckWindow(NSURL *folder) {
     CHECK([host.window.title isEqual:@"photo2.jpg"]);
 
     CHECK(LPEvent(@"recursive", @"", 0));
-    WAIT_FOR(host.table.indices.count == 2);
+    WAIT_FOR(host.table.photoCount == 2);
     CHECK([host.window.title isEqual:@"photo2.jpg"]);
     CHECK(LPEvent(@"recursive", @"", 0));
-    WAIT_FOR(host.table.indices.count == 3);
+    WAIT_FOR(host.table.photoCount == 3);
 
     // A single file shows siblings. A later Finder selection wins over a
     // pending scan, and a folder refresh preserves the current path.
     LPOpen(@[second]);
-    WAIT_FOR(host.table.indices.count == 2);
+    WAIT_FOR(host.table.photoCount == 2);
     CHECK([host.window.title isEqual:@"photo10.png"]);
     CHECK([NSFileManager.defaultManager copyItemAtURL:second toURL:[folder URLByAppendingPathComponent:@"a.png"] error:nil]);
     CHECK(LPEvent(@"changed", @"", 0));
-    WAIT_FOR(host.table.indices.count == 3);
+    WAIT_FOR(host.table.photoCount == 3);
     CHECK([host.window.title isEqual:@"photo10.png"]);
     LPOpen(@[folder]);
     LPOpen(@[first, nested]);
-    WAIT_FOR(host.table.indices.count == 2);
+    WAIT_FOR(host.table.photoCount == 2);
     CHECK(LPEvent(@"last", @"", 0));
     WAIT_FOR([host.pane.canvas.path.lastPathComponent isEqual:@"nested.png"]);
     CHECK([host.window.title isEqual:@"nested.png"]);

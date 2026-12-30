@@ -2,9 +2,13 @@
 
 @interface LPSidebar : NSTableView <NSTableViewDelegate, NSTableViewDataSource>
 @property NSTextField *footer;
-@property NSMutableArray<NSNumber *> *indices;
 @property LPImages *images;
 @property NSMutableArray *rows;
+@property (readonly) NSUInteger photoCount;
+- (void)resetRows;
+- (void)addGroup:(NSString *)title count:(uint64_t)count;
+- (void)addPhoto:(NSString *)path;
+- (NSInteger)rowForPhoto:(NSUInteger)index;
 - (void)selectPhoto:(NSUInteger)index;
 @end
 
@@ -16,6 +20,7 @@
 @property NSButton *previous, *next;
 @property NSTimer *hideToast, *hideArrows;
 @property BOOL playing;
+@property BOOL arrowsVisible;
 - (void)updateArrows:(NSInteger)index count:(NSInteger)count;
 @end
 
@@ -46,6 +51,4 @@
 @end
 
 extern LPHost *host;
-static inline NSImage *Symbol(NSString *symbol) {
-    return [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
-}
+NSImage *LPSymbol(NSString *symbol);

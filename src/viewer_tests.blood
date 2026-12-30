@@ -45,8 +45,29 @@ test "undo titles follow most recent successful action" {
     assert undo_title(stack) == "Undo Move to Trash"
 }
 
-test "scan payload handles unicode, embedded newlines and integral timestamps" {
-    let photos = std.json.decode<Vec<Photo>>(r#"[{"path":"/pics/山\n2.png","created":10,"modified":10.5}]"#)?
+test "binary scan payload handles unicode, embedded newlines and timestamps" {
+    let buf = std.bytes.Bytes.new()
+    let path = "/pics/山\n2.png"
+    let pb: [u8] = path
+    buf.push_u32_le(1)
+    buf.push_u64_le(10.0f64.to_bits())
+    buf.push_u64_le(10.5f64.to_bits())
+    buf.push_u32_le(pb.len().to_u32())
+    buf.push_bytes(pb)
+    let .Some(photos) = decode_photos(buf.view_of()) else { assert false; return }
+    assert photos.len() == 1
     assert photos[0].path == "/pics/山\n2.png"
+    assert photos[0].created == 10.0
     assert photos[0].modified == 10.5
+    assert decode_photos(b"bad").is_none()
+}
+
+test "nul-delimited path lists preserve unicode and newlines" {
+    let orig: Vec<str> = ["/pics/山\n2.png", "/pics/a b/c.heic"]
+    let packed = encode_paths(orig)
+    let round = decode_paths(packed.view_of())
+    assert round.len() == 2
+    assert round[0] == orig[0]
+    assert round[1] == orig[1]
+    assert decode_paths(b"").is_empty()
 }

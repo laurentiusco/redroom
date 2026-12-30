@@ -1,7 +1,7 @@
 namespace loupe
 
-// All strings cross as borrowed UTF-8 (pointer, length). The host copies them
-// before returning, including paths scheduled for asynchronous image decoding.
+// All strings and binary payloads cross as borrowed slices (pointer, length).
+// The host copies any data it retains past the call, including async decode paths.
 extern service Mac {
     fn metadata(path: [u8], ticket: i64) = "loupe_metadata"
     fn info(label: [u8], text: [u8]) = "loupe_info"
@@ -36,13 +36,54 @@ extern service Mac {
     fn restore(trashed: [u8], original: [u8]) -> bool = "loupe_restore"
 }
 
-priv fn preference(key: str) -> str needs { Mac } {
+priv fn preference_bytes(key: str) -> Vec<u8> needs { Mac } {
     let buffer = Vec.filled<u8>(1024, 0)
     let size = Mac.read(key, mut buffer)
     if size > buffer.len() {
         buffer.resize_u8(size, 0)
         size = Mac.read(key, mut buffer)
     }
-    if size > buffer.len() { return "" }
-    std.bytes.to_str(buffer.view_of()[0..size]) ?? ""
+    if size > buffer.len() { return [] }
+    buffer.truncate(size)
+    buffer
+}
+
+priv fn preference(key: str) -> str needs { Mac } {
+    let raw = preference_bytes(key)
+    raw.into_str() ?? ""
+}
+
+// POSIX paths cannot contain NUL bytes, so NUL-delimited packing transfers
+// arbitrary paths (including newlines and Unicode) with zero escaping.
+priv fn encode_paths(paths: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..paths.len() {
+        if i > 0 { out.push_byte(0) }
+        out.push_str(paths[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_byte(data: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let i = from
+    while i < to && data[i] != needle { i += 1 }
+    i
+}
+
+priv fn decode_paths(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if data.is_empty() { return out }
+    let pos: u64 = 0
+    while pos <= data.len() {
+        let next = find_byte(data, pos, data.len(), 0)
+        if next > pos {
+            match try std.bytes.to_str(data[pos..next]) {
+                .Ok(path) => out.push(move path),
+                _ => (),
+            }
+        }
+        if next >= data.len() { break }
+        pos = next + 1
+    }
+    out
 }

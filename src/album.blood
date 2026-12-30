@@ -19,11 +19,11 @@ priv fn sort_order(key: str) -> Sort {
     }
 }
 
-@derive(std.Json)
 priv struct Photo {
     path: str
     created: f64 = 0.0
     modified: f64 = 0.0
+    name_at: u32 = 0
 }
 
 priv struct Section {
@@ -33,7 +33,7 @@ priv struct Section {
 }
 
 priv struct Folder {
-    parts: Vec<str>
+    dir: str
     title: str
     photos: Vec<Photo> = []
 }
@@ -44,27 +44,171 @@ pub struct Album {
     index: u64 = 0
 }
 
-priv fn file_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
-priv fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+priv fn last_slash(bytes: [u8], end: u64) -> Option<u64> {
+    let i = end
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '/' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn file_name_start(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 1 && bytes[end - 1] == '/' { end -= 1 }
+    if last_slash(bytes, end) is .Some(slash) { slash + 1 } else { 0 }
+}
+
+priv fn file_name(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 1 && b[end - 1] == '/' { end -= 1 }
+    let start = if last_slash(b, end) is .Some(slash) { slash + 1 } else { 0 }
+    if start == 0 && end == b.len() { return path.clone() }
+    std.bytes.to_str(b[start..end]) ?? path.clone()
+}
+
+priv fn parent_view(bytes: [u8]) -> [u8] {
+    let end = bytes.len()
+    while end > 1 && bytes[end - 1] == '/' { end -= 1 }
+    let .Some(slash) = last_slash(bytes, end) else { return b"" }
+    if slash == 0 { return bytes[0..1] }
+    bytes[0..slash]
+}
+
+priv fn parent(path: str) -> str {
+    let b: [u8] = path
+    let p = parent_view(b)
+    if p.is_empty() { return "" }
+    std.bytes.to_str(p) ?? ""
+}
 
 priv fn folder_title(path: str, root: str) -> str {
-    if !root.is_empty() && path != root {
-        let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
-        if path.starts_with(prefix) { return path[prefix.len()..path.len()].clone().replace("/", " › ") }
+    let pb: [u8] = path
+    let rb: [u8] = root
+    if !rb.is_empty() && path != root {
+        let start: u64 = if rb[rb.len() - 1] == '/' {
+            if std.bytes.starts_with(pb, rb) { rb.len() } else { 0 }
+        } else if pb.len() > rb.len() && pb[rb.len()] == '/' && std.bytes.starts_with(pb, rb) {
+            rb.len() + 1
+        } else {
+            0
+        }
+        if start > 0 {
+            let out = std.bytes.Bytes.with_capacity(pb.len() - start + 8)
+            let pos = start
+            while pos < pb.len() {
+                let next = find_byte(pb, pos, pb.len(), '/')
+                out.push_bytes(pb[pos..next])
+                if next < pb.len() { out.push_str(" › ") }
+                pos = next + 1
+            }
+            return std.bytes.Bytes.into_str(move out) ?? file_name(path)
+        }
     }
     file_name(path)
 }
 
+priv fn ascii_rank(c: u8) -> u8 {
+    if c == ' ' { return 1 }
+    if c == '_' { return 2 }
+    if c == '-' { return 3 }
+    if c == '.' { return 4 }
+    if c >= '0' && c <= '9' { return 10 + (c - '0') }
+    if c >= 'a' && c <= 'z' { return 30 + (c - 'a') }
+    if c >= 'A' && c <= 'Z' { return 30 + (c - 'A') }
+    0
+}
+
+// Fast ASCII natural sort matching Finder's localizedStandardCompare order.
+// Falls back to Mac.compare for non-ASCII names, rare punctuation, or exact
+// case/leading-zero ties so results match Finder without FFI overhead.
+priv fn compare_natural(a: [u8], b: [u8]) -> Ordering needs { Mac } {
+    if std.bytes.eq(a, b) { return .Equal }
+    if !std.bytes.is_ascii(a) || !std.bytes.is_ascii(b) {
+        return Mac.compare(a, b).cmp(0)
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let tie: i64 = 0
+    while i < a.len() && j < b.len() {
+        let ca = a[i]
+        let cb = b[j]
+        if ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9' {
+            let ea = i
+            while ea < a.len() && a[ea] >= '0' && a[ea] <= '9' { ea += 1 }
+            let eb = j
+            while eb < b.len() && b[eb] >= '0' && b[eb] <= '9' { eb += 1 }
+            let sa = i
+            while sa < ea && a[sa] == '0' { sa += 1 }
+            let sb = j
+            while sb < eb && b[sb] == '0' { sb += 1 }
+            let la = ea - sa
+            let lb = eb - sb
+            if la != lb { return la.cmp(lb) }
+            for k in 0..la {
+                if a[sa + k] != b[sb + k] { return a[sa + k].cmp(b[sb + k]) }
+            }
+            if tie == 0 && (ea - i) != (eb - j) {
+                tie = if (ea - i) < (eb - j) { -1 } else { 1 }
+            }
+            i = ea
+            j = eb
+            continue
+        }
+        if ca == cb {
+            i += 1
+            j += 1
+            continue
+        }
+        let ra = ascii_rank(ca)
+        let rb = ascii_rank(cb)
+        if ra == 0 || rb == 0 { return Mac.compare(a, b).cmp(0) }
+        if ra != rb { return ra.cmp(rb) }
+        if tie == 0 { tie = if ca > cb { -1 } else { 1 } }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { return .Greater }
+    if j < b.len() { return .Less }
+    if tie != 0 { return Mac.compare(a, b).cmp(0) }
+    .Equal
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
 // Walk by component so siblings never split a parent from its descendants.
 priv fn compare_folders(a: Folder, b: Folder) -> Ordering needs { Mac } {
-    for i in 0..std.num.min(a.parts.len(), b.parts.len()) {
-        if a.parts[i] != b.parts[i] {
-            let order = Mac.compare(a.parts[i], b.parts[i]).cmp(0)
+    let ab: [u8] = a.dir
+    let bb: [u8] = b.dir
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia <= ab.len() && ib <= bb.len() {
+        let ea = find_byte(ab, ia, ab.len(), '/')
+        let eb = find_byte(bb, ib, bb.len(), '/')
+        let pa = ab[ia..ea]
+        let pb = bb[ib..eb]
+        if !std.bytes.eq(pa, pb) {
+            let order = compare_natural(pa, pb)
             if order != .Equal { return order }
-            return a.parts[i].cmp(b.parts[i])
+            return bytes_cmp(pa, pb)
         }
+        if ea == ab.len() || eb == bb.len() {
+            let a_more = ea < ab.len()
+            let b_more = eb < bb.len()
+            if a_more == b_more { return .Equal }
+            return if b_more { .Less } else { .Greater }
+        }
+        ia = ea + 1
+        ib = eb + 1
     }
-    a.parts.len().cmp(b.parts.len())
+    ab.len().cmp(bb.len())
 }
 
 priv fn compare_photos(a: Photo, b: Photo, order: Sort) -> Ordering needs { Mac } {
@@ -74,31 +218,106 @@ priv fn compare_photos(a: Photo, b: Photo, order: Sort) -> Ordering needs { Mac 
         if x < y { return .Less }
         if x > y { return .Greater }
     }
-    let left = std.path.file_name_view(a.path) ?? a.path
-    let right = std.path.file_name_view(b.path) ?? b.path
-    Mac.compare(left, right).cmp(0)
+    let ab: [u8] = a.path
+    let bb: [u8] = b.path
+    let sa = a.name_at.to_u64()
+    let sb = b.name_at.to_u64()
+    let left = if sa <= ab.len() { ab[sa..ab.len()] } else { ab }
+    let right = if sb <= bb.len() { bb[sb..bb.len()] } else { bb }
+    compare_natural(left, right)
 }
 
-// A selection can contain both a folder and some of its contents.
-priv fn make_album(move photos: Vec<Photo>, root: str, order: Sort, keep: str, fallback: u64) -> Album needs { Mac } {
+// Binary scan stream: u32 count, then (f64 created, f64 modified, u32 len, utf8 path)*.
+priv fn decode_photos(data: [u8]) -> Option<Vec<Photo>> {
+    if data.len() < 4 { return .None }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    let photos = Vec.with_capacity<Photo>(count)
+    let pos: u64 = 4
+    for _ in 0..count {
+        if pos + 20 > data.len() { return .None }
+        let created = std.f64.from_bits(std.bytes.load_u64_le(data, pos))
+        let modified = std.f64.from_bits(std.bytes.load_u64_le(data, pos + 8))
+        let plen = std.bytes.load_u32_le(data, pos + 16).to_u64()
+        pos += 20
+        if pos + plen > data.len() { return .None }
+        let slice = data[pos..(pos + plen)]
+        let .Ok(path) = try std.bytes.to_str(slice) else { return .None }
+        let name_at = file_name_start(slice).to_u32()
+        photos.push(Photo { path, created, modified, name_at })
+        pos += plen
+    }
+    if pos != data.len() { return .None }
+    .Some(move photos)
+}
+
+priv fn sift_folder(mut groups: Vec<Folder>, start_root: u64, end: u64) needs { Mac } {
+    let root = start_root
+    while true {
+        let left = root * 2 + 1
+        if left >= end { return }
+        let best = if left + 1 < end && compare_folders(groups[left], groups[left + 1]) == .Less { left + 1 } else { left }
+        if compare_folders(groups[root], groups[best]) != .Less { return }
+        groups.swap(root, best)
+        root = best
+    }
+}
+
+priv fn sort_folders(mut groups: Vec<Folder>) needs { Mac } {
+    let n = groups.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_folder(mut groups, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        groups.swap(0, end)
+        sift_folder(mut groups, 0, end)
+    }
+}
+
+priv fn make_album_opt(move photos: Vec<Photo>, root: str, order: Sort, keep: str, fallback: u64, dedup: bool) -> Album needs { Mac } {
+    let total = photos.len()
     let groups: Vec<Folder> = []
     let lookup = Map.new<str, u64>()
-    let seen = Set.new<str>()
+    let seen = Map.new<str, u64>()
+    let last_dir = ""
+    let last_at: u64 = 0
     for photo in move photos {
-        if !seen.insert(photo.path.clone()) { continue }
-        let dir = parent(photo.path)
-        let at = lookup.get(dir) ?? groups.len()
-        if at == groups.len() {
-            groups.push(Folder { parts: dir.split("/"), title: folder_title(dir, root) })
-            lookup.insert(move dir, at)
+        if dedup {
+            if seen.contains(photo.path) { continue }
+            seen.insert(photo.path.clone(), 1)
+        }
+        let pb: [u8] = photo.path
+        if photo.name_at == 0 && !pb.is_empty() && pb[0] == '/' {
+            photo.name_at = file_name_start(pb).to_u32()
+        }
+        let dir_bytes = parent_view(pb)
+        let at: u64 = if !groups.is_empty() && std.bytes.eq(dir_bytes, last_dir) {
+            last_at
+        } else {
+            let dir = if dir_bytes.is_empty() { "" } else { std.bytes.to_str(dir_bytes) ?? "" }
+            let idx = lookup.get(dir) ?? groups.len()
+            if idx == groups.len() {
+                let title = folder_title(dir, root)
+                groups.push(Folder { dir: dir.clone(), title })
+                lookup.insert(dir.clone(), idx)
+            }
+            last_dir = move dir
+            last_at = idx
+            idx
         }
         groups[at].photos.push(move photo)
     }
-    groups.sort_by { a, b => compare_folders(a, b) }
-    let album = Album {}
+    sort_folders(mut groups)
+    let album = Album { items: Vec.with_capacity<Photo>(total) }
     for group in move groups {
         let sorted = group.photos
-        sorted.sort_by { a, b => compare_photos(a, b, order) }
+        if sorted.len() > 1 {
+            sorted.sort_by { a, b => compare_photos(a, b, order) }
+        }
         album.sections.push(Section {
             title: group.title, start: album.items.len(), count: sorted.len(),
         })
@@ -110,7 +329,13 @@ priv fn make_album(move photos: Vec<Photo>, root: str, order: Sort, keep: str, f
     album
 }
 
+// A selection can contain both a folder and some of its contents.
+priv fn make_album(move photos: Vec<Photo>, root: str, order: Sort, keep: str, fallback: u64) -> Album needs { Mac } {
+    make_album_opt(move photos, root, order, keep, fallback, true)
+}
+
 pub fn Album.find(a: Album, path: str) -> Option<u64> {
+    if path.is_empty() { return .None }
     a.items.find_index { p => p.path == path }
 }
 
@@ -122,9 +347,15 @@ pub fn Album.subtitle(a: Album) -> str {
     if a.items.is_empty() { return "" }
     let label = "${a.index + 1} of ${a.items.len()}"
     if a.sections.len() > 1 {
-        for section in a.sections {
-            if a.index >= section.start && a.index < section.start + section.count {
-                label.push("  ·  ${section.title}")
+        let lo: u64 = 0
+        let hi = a.sections.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let s = a.sections[mid]
+            if a.index < s.start { hi = mid }
+            else if a.index >= s.start + s.count { lo = mid + 1 }
+            else {
+                label.push("  ·  ${s.title}")
                 break
             }
         }
@@ -153,8 +384,8 @@ pub fn Album.step(mut a: Album, target: i64, wrap: bool) -> str {
 }
 
 priv fn new_count(before: Album, after: Album) -> u64 {
-    let paths = Set.new<str>()
-    for p in before.items { let _ = paths.insert(p.path.clone()) }
+    let paths = Map.new<str, u64>()
+    for p in before.items { paths.insert(p.path.clone(), 1) }
     let count: u64 = 0
     for p in after.items { if !paths.contains(p.path) { count += 1 } }
     count

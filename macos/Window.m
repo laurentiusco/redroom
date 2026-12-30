@@ -1,7 +1,7 @@
 #import "Window.h"
 
 static NSButton *Arrow(NSString *name, NSString *symbol, NSString *label) {
-    NSButton *button = [NSButton buttonWithImage:Symbol(symbol) target:host action:@selector(send:)];
+    NSButton *button = [NSButton buttonWithImage:LPSymbol(symbol) target:host action:@selector(send:)];
     button.identifier = name;
     button.toolTip = label;
     [button setAccessibilityLabel:label];
@@ -24,7 +24,7 @@ static NSButton *Arrow(NSString *name, NSString *symbol, NSString *label) {
         self.canvas = [[LPCanvas alloc] initWithFrame:self.bounds];
         [self addSubview:_canvas];
 
-        NSImageView *icon = [NSImageView imageViewWithImage:[Symbol(@"photo.on.rectangle.angled")
+        NSImageView *icon = [NSImageView imageViewWithImage:[LPSymbol(@"photo.on.rectangle.angled")
             imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:44 weight:NSFontWeightLight]]];
         icon.contentTintColor = NSColor.secondaryLabelColor;
         NSTextField *title = [NSTextField labelWithString:@"Drop photos or a folder here"];
@@ -109,9 +109,19 @@ void loupe_toast(TEXT(text)) { LPToast(STRING(text)); }
 
 void LPHover(BOOL inside) {
     LPPane *pane = host.pane;
-    [pane.hideArrows invalidate];
-    pane.previous.animator.alphaValue = pane.next.animator.alphaValue = inside ? 1 : 0;
-    if (!inside) return;
+    if (pane.arrowsVisible != inside) {
+        pane.arrowsVisible = inside;
+        pane.previous.animator.alphaValue = pane.next.animator.alphaValue = inside ? 1 : 0;
+    }
+    if (!inside) {
+        [pane.hideArrows invalidate];
+        pane.hideArrows = nil;
+        return;
+    }
+    if (pane.hideArrows.valid) {
+        pane.hideArrows.fireDate = [NSDate dateWithTimeIntervalSinceNow:1.8];
+        return;
+    }
     pane.hideArrows = [NSTimer scheduledTimerWithTimeInterval:1.8 repeats:NO block:^(NSTimer *timer) {
         NSPoint point = [host.pane convertPoint:host.window.mouseLocationOutsideOfEventStream fromView:nil];
         if (NSPointInRect(point, host.pane.previous.frame) || NSPointInRect(point, host.pane.next.frame)) return;
@@ -122,8 +132,8 @@ void LPHover(BOOL inside) {
 }
 
 void loupe_scanning(bool active) {
-    BOOL show = active && !host.table.indices.count;
-    host.pane.empty.hidden = show || host.table.indices.count;
+    BOOL show = active && !host.table.photoCount;
+    host.pane.empty.hidden = show || host.table.photoCount;
     if (show) [host.pane.progress startAnimation:nil];
     else [host.pane.progress stopAnimation:nil];
 }

@@ -1,6 +1,5 @@
 namespace loupe
 
-@derive(std.Json)
 priv struct Metadata {
     path: str
     kind: str = ""
@@ -25,44 +24,134 @@ priv struct Metadata {
     west: bool = false
 }
 
+priv fn read_lp_str(data: [u8], mut pos: u64) -> Option<str> {
+    if pos + 4 > data.len() { return .None }
+    let len = std.bytes.load_u32_le(data, pos).to_u64()
+    pos += 4
+    if pos + len > data.len() { return .None }
+    let .Ok(s) = try std.bytes.to_str(data[pos..(pos + len)]) else { return .None }
+    pos += len
+    .Some(move s)
+}
+
+// Binary metadata payload: 65-byte fixed header + 10 length-prefixed UTF-8 strings.
+priv fn decode_metadata(data: [u8]) -> Option<Metadata> {
+    if data.len() < 65 { return .None }
+    let width = std.bytes.load_u64_le(data, 0)
+    let height = std.bytes.load_u64_le(data, 8)
+    let iso = std.bytes.load_u64_le(data, 16)
+    let focal = std.f64.from_bits(std.bytes.load_u64_le(data, 24))
+    let aperture = std.f64.from_bits(std.bytes.load_u64_le(data, 32))
+    let seconds = std.f64.from_bits(std.bytes.load_u64_le(data, 40))
+    let lat = std.f64.from_bits(std.bytes.load_u64_le(data, 48))
+    let lon = std.f64.from_bits(std.bytes.load_u64_le(data, 56))
+    let flags = data[64]
+    let pos: u64 = 65
+    let path = read_lp_str(data, mut pos)?
+    let kind = read_lp_str(data, mut pos)?
+    let size = read_lp_str(data, mut pos)?
+    let created = read_lp_str(data, mut pos)?
+    let modified = read_lp_str(data, mut pos)?
+    let profile = read_lp_str(data, mut pos)?
+    let taken = read_lp_str(data, mut pos)?
+    let make = read_lp_str(data, mut pos)?
+    let model = read_lp_str(data, mut pos)?
+    let lens = read_lp_str(data, mut pos)?
+    if pos != data.len() { return .None }
+    .Some(Metadata {
+        path, kind, width, height, size, created, modified, profile, taken,
+        make, model, lens, focal, aperture, seconds, iso,
+        gps: (flags & 1) != 0, south: (flags & 2) != 0, west: (flags & 4) != 0,
+        lat, lon,
+    })
+}
+
+priv fn fmt_fixed1(value: f64) -> str {
+    let neg = value < 0.0
+    let scaled = std.f64.round(std.f64.abs(value) * 10.0).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if neg && scaled > 0 { "-$whole.$frac" } else { "$whole.$frac" }
+}
+
+priv fn fmt_fixed5(value: f64) -> str {
+    let neg = value < 0.0
+    let scaled = std.f64.round(std.f64.abs(value) * 100000.0).to_u64()
+    let whole = scaled / 100000
+    let frac = scaled % 100000
+    let out = std.bytes.Bytes.with_capacity(16)
+    if neg && scaled > 0 { out.push_byte('-') }
+    out.push_u64(whole)
+    out.push_byte('.')
+    let div: u64 = 10000
+    while div >= 1 {
+        out.push_byte('0' + ((frac / div) % 10).to_u8())
+        div /= 10
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
 priv fn compact(value: f64) -> str {
     if std.f64.round(value) == value { return "${value.to_i64()}" }
-    std.text.fmt_f64_fixed(value, 1)
+    fmt_fixed1(value)
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, text: str) {
+    if !out.is_empty() { out.push_str("  ·  ") }
+    out.push_str(text)
 }
 
 priv fn exposure(meta: Metadata) -> str {
-    let parts: Vec<str> = []
-    if meta.focal > 0.0 { parts.push("${compact(meta.focal)} mm") }
-    if meta.aperture > 0.0 { parts.push("ƒ/${compact(meta.aperture)}") }
+    let out = std.bytes.Bytes.with_capacity(48)
+    if meta.focal > 0.0 { push_part(mut out, "${compact(meta.focal)} mm") }
+    if meta.aperture > 0.0 { push_part(mut out, "ƒ/${compact(meta.aperture)}") }
     if meta.seconds > 0.0 {
-        if meta.seconds < 1.0 { parts.push("1/${std.f64.round(1.0 / meta.seconds).to_i64()} s") }
-        else { parts.push("${compact(meta.seconds)} s") }
+        if meta.seconds < 1.0 { push_part(mut out, "1/${std.f64.round(1.0 / meta.seconds).to_i64()} s") }
+        else { push_part(mut out, "${compact(meta.seconds)} s") }
     }
-    if meta.iso > 0 { parts.push("ISO ${meta.iso}") }
-    std.text.join(parts, "  ·  ")
+    if meta.iso > 0 { push_part(mut out, "ISO ${meta.iso}") }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn starts_with_ci(text: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > text.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower(text[i]) != ascii_lower(prefix[i]) { return false }
+    }
+    true
 }
 
 priv fn camera(meta: Metadata) -> str {
     let make = meta.make.trim()
     let model = meta.model.trim()
-    if std.text.lower(model).starts_with(std.text.lower(make)) { return model }
-    "$make $model".trim()
+    if !make.is_empty() && starts_with_ci(model, make) { return model }
+    if make.is_empty() { return model }
+    if model.is_empty() { return make }
+    "$make $model"
 }
 
-priv fn coordinates(meta: Metadata) -> str {
+priv fn coordinates_pair(meta: Metadata, sep: str) -> str {
     if !meta.gps { return "" }
     let lat = if meta.south { -meta.lat } else { meta.lat }
     let lon = if meta.west { -meta.lon } else { meta.lon }
-    "${std.text.fmt_f64_fixed(lat, 5)}, ${std.text.fmt_f64_fixed(lon, 5)}"
+    "${fmt_fixed5(lat)}$sep${fmt_fixed5(lon)}"
+}
+
+priv fn coordinates(meta: Metadata) -> str {
+    coordinates_pair(meta, ", ")
 }
 
 priv fn info_row(label: str, text: str) needs { Mac } {
     if !text.trim().is_empty() { Mac.info(label, text) }
 }
 
-priv fn inspect(v: Viewer, data: str, ticket: i64) needs { Mac } {
+priv fn inspect(v: Viewer, data: [u8], ticket: i64) needs { Mac } {
     if !v.info || ticket != v.ticket { return }
-    let .Ok(meta) = try std.json.decode<Metadata>(data) else { return }
+    let .Some(meta) = decode_metadata(data) else { return }
     if meta.path != v.album.current() { return }
     Mac.info("section", "File")
     info_row("Name", file_name(meta.path))
@@ -70,7 +159,7 @@ priv fn inspect(v: Viewer, data: str, ticket: i64) needs { Mac } {
     if meta.width > 0 && meta.height > 0 {
         let size = "${meta.width} × ${meta.height}"
         let mp = meta.width.to_f64() * meta.height.to_f64() / 1000000.0
-        if mp >= 0.1 { size.push("  (${std.text.fmt_f64_fixed(mp, 1)} MP)") }
+        if mp >= 0.1 { size.push("  (${fmt_fixed1(mp)} MP)") }
         info_row("Dimensions", size)
     }
     info_row("Size", meta.size)
@@ -87,7 +176,7 @@ priv fn inspect(v: Viewer, data: str, ticket: i64) needs { Mac } {
         info_row("Lens", meta.lens)
         info_row("Exposure", settings)
         info_row("Location", location)
-        if meta.gps { Mac.info("maps", "https://maps.apple.com/?ll=${location.replace(" ", "")}&q=Photo") }
+        if meta.gps { Mac.info("maps", "https://maps.apple.com/?ll=${coordinates_pair(meta, ",")}&q=Photo") }
     }
 }
 

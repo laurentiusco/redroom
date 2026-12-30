@@ -1,11 +1,20 @@
 namespace loupe
 
+priv fn parse_interval(raw: str) -> i64 {
+    match raw {
+        "2" => 2,
+        "3" => 3,
+        "5" => 5,
+        "10" => 10,
+        _ => 3,
+    }
+}
+
 priv fn configure(mut v: Viewer) needs { Mac } {
     v.recursive = preference("includeSubfolders") != "0"
     v.order = sort_order(preference("sortOrder"))
-    let seconds = std.num.parse_i64(preference("slideshowInterval")) ?? 3
-    if seconds == 2 || seconds == 3 || seconds == 5 || seconds == 10 { v.seconds = seconds }
-    let recent = std.json.decode<Vec<str>>(preference("recents")) ?? []
+    v.seconds = parse_interval(preference("slideshowInterval"))
+    let recent = decode_paths(preference_bytes("recents"))
     for folder in recent {
         if Mac.kind(folder) == 2 { v.recents.push(folder.clone()) }
     }
@@ -27,17 +36,17 @@ priv fn restore_session(mut v: Viewer) needs { Mac } {
     }
 }
 
-priv fn dispatch(mut v: Viewer, cmd: str, value: str, number: i64) -> bool needs { Mac } {
+priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs { Mac } {
     let i = v.album.index.to_i64()
     match cmd {
         "configure" => configure(mut v),
         "restore" => restore_session(mut v),
-        "open" => open_paths(mut v, std.json.decode<Vec<str>>(value) ?? [], ""),
-        "scanned" => accept_scan(mut v, number, value),
+        "open" => open_paths(mut v, decode_paths(data), ""),
+        "scanned" => accept_scan(mut v, number, data),
         "decode" => decode_selected(v, number),
-        "decoded" | "preview" => image_ready(mut v, cmd, value, number),
+        "decoded" | "preview" => image_ready(mut v, cmd, std.bytes.to_str(data) ?? "", number),
         "changed" => refresh_album(mut v),
-        "metadata" => inspect(v, value, number),
+        "metadata" => inspect(v, data, number),
         "next" => navigate(mut v, i + 1, false),
         "previous" => navigate(mut v, i - 1, false),
         "first" => navigate(mut v, 0, false),
@@ -49,7 +58,7 @@ priv fn dispatch(mut v: Viewer, cmd: str, value: str, number: i64) -> bool needs
         "play" => play(mut v, !v.playing),
         "escape" => if v.playing { play(mut v, false) } else { Mac.action("exitFullscreen", "") },
         "time2" | "time3" | "time5" | "time10" => {
-            v.seconds = std.num.parse_i64(cmd[4..cmd.len()]) ?? 3
+            v.seconds = parse_interval(cmd[4..cmd.len()])
             Mac.save("slideshowInterval", "${v.seconds}")
             if v.playing { Mac.timer(v.seconds) }
             controls(v)
@@ -77,11 +86,12 @@ priv fn dispatch(mut v: Viewer, cmd: str, value: str, number: i64) -> bool needs
         },
         "clear" => {
             v.recents.clear()
-            Mac.save("recents", "[]")
+            Mac.save("recents", "")
             recent_menu(v.recents)
         },
         "undo" => undo(mut v),
         "left" | "right" | "trash" | "copy" | "reveal" | "share" => {
+            let value = if data.is_empty() { "" } else { std.bytes.to_str(data) ?? "" }
             let path = if value.is_empty() { v.album.current() } else { value.clone() }
             if path.is_empty() || (!value.is_empty() && v.album.find(path).is_none()) { return true }
             match cmd {
@@ -93,8 +103,10 @@ priv fn dispatch(mut v: Viewer, cmd: str, value: str, number: i64) -> bool needs
         "zoomIn" | "zoomOut" | "fit" | "25" | "50" | "100" | "200" | "400" |
         "sidebar" | "fullscreen" | "openPanel" => Mac.action(cmd, ""),
         _ => {
-            if !cmd.starts_with("recent") { return false }
-            let at = std.num.parse_u64(cmd[6..cmd.len()]) ?? v.recents.len()
+            if !cmd.starts_with("recent") || cmd.len() != 7 { return false }
+            let digit = cmd.byte(6)
+            if digit < '0' || digit > '9' { return false }
+            let at = (digit - '0').to_u64()
             if at < v.recents.len() {
                 let folder = v.recents[at].clone()
                 open_paths(mut v, [folder], "")
@@ -110,13 +122,12 @@ priv fn dispatch(mut v: Viewer, cmd: str, value: str, number: i64) -> bool needs
 pub fn event(handle: u64, action: [u8], data: [u8], number: i64) -> bool {
     let .Some(v) = std.hot.try_box_take<Viewer>(handle) else { return false }
     let command = std.bytes.to_str(action) ?? ""
-    let value = std.bytes.to_str(data) ?? ""
-    let key = command == "key"
-    if key {
-        command = shortcut(number, value)
-        value = ""
+    let payload = data
+    if command == "key" {
+        command = shortcut(number, std.bytes.to_str(data) ?? "")
+        payload = b""
     }
-    let handled = provide { Mac } { dispatch(mut v, command, value, number) }
+    let handled = provide { Mac } { dispatch(mut v, command, payload, number) }
     let _ = std.hot.try_box_put(handle, move v)
     handled
 }

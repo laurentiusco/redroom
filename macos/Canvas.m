@@ -66,6 +66,7 @@
         doc.owner = self;
         doc.animates = YES;
         doc.imageScaling = NSImageScaleAxesIndependently;
+        doc.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         self.documentView = doc;
         self.photo = doc;
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect

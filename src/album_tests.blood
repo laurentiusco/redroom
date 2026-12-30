@@ -28,6 +28,31 @@ test "natural order, deduplication and nested folder sections" {
     }
 }
 
+test "fast natural compare matches Finder across digits, punctuation, case and unicode" {
+    provide { Mac } {
+        let pairs: Vec<(str, str)> = [
+            ("photo2.jpg", "photo10.jpg"),
+            ("photo1.jpg", "photo01.jpg"),
+            ("photo01a.jpg", "photo1b.jpg"),
+            ("a_1.jpg", "a-1.jpg"),
+            ("a-1.jpg", "a.jpg"),
+            ("a 1.jpg", "a_1.jpg"),
+            ("a.jpg", "A.jpg"),
+            ("aB.jpg", "Ab.jpg"),
+            ("IMG_0001.HEIC", "IMG_0002.HEIC"),
+            ("IMG_9.HEIC", "IMG_10.HEIC"),
+            ("99999999999999999998.jpg", "99999999999999999999.jpg"),
+            ("山2.png", "山10.png"),
+        ]
+        for pair in pairs {
+            let (left, right) = pair
+            let fast = compare_natural(left, right)
+            let native = Mac.compare(left, right).cmp(0)
+            assert fast == native
+        }
+    }
+}
+
 test "date order breaks ties by natural filename and retains selection" {
     provide { Mac } {
         let a = make_album(samples(), "/pics", .Created, "/pics/set2/a.jpg", 0)

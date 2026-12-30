@@ -7,6 +7,8 @@ priv enum Quality { Empty, Preview, Full }
 priv struct Display {
     ticket: i64 = 0
     quality: Quality = .Empty
+    last_load_ns: u64 = 0
+    direction: i64 = 1
 }
 
 priv fn neighbor(album: Album, offset: i64) -> str {
@@ -15,11 +17,13 @@ priv fn neighbor(album: Album, offset: i64) -> str {
     album.items[i.to_u64()].path.clone()
 }
 
-priv fn prefetch(album: Album) needs { Mac } {
-    for offset in [1i64, -1] {
-        let path = neighbor(album, offset)
-        if !path.is_empty() { Mac.request(path, true, 0) }
-    }
+priv fn prefetch(album: Album, direction: i64) needs { Mac } {
+    let first: i64 = if direction < 0 { -1 } else { 1 }
+    let second = -first
+    let a = neighbor(album, first)
+    if !a.is_empty() { Mac.request(a, true, 0) }
+    let b = neighbor(album, second)
+    if !b.is_empty() { Mac.request(b, true, 0) }
 }
 
 // A ticket represents one selection, including its current file revision.
@@ -30,15 +34,19 @@ priv fn load_image(mut v: Viewer) needs { Mac } {
     v.display.quality = .Empty
     Mac.keep(path, neighbor(v.album, -1), neighbor(v.album, 1))
     if path.is_empty() { return }
+    let now = std.perf.now_ns()
+    let rapid = v.display.last_load_ns != 0 && now >= v.display.last_load_ns && (now - v.display.last_load_ns) < 70_000_000
+    v.display.last_load_ns = now
     if Mac.present(path, true, v.playing) {
         v.display.quality = .Full
-        prefetch(v.album)
+        prefetch(v.album, v.display.direction)
         return
     }
     if Mac.present(path, false, v.playing) { v.display.quality = .Preview }
     else { Mac.request(path, false, v.display.ticket) }
-    // Holding an arrow key should not queue a full decode for each thumbnail.
-    Mac.after(15, v.display.ticket)
+    // Decode immediately on single selections; only debounce rapid key-repeat scrubbing.
+    if rapid { Mac.after(45, v.display.ticket) }
+    else { Mac.request(path, true, v.display.ticket) }
 }
 
 priv fn accepts(display: Display, ticket: i64, full: bool) -> bool {
@@ -54,7 +62,7 @@ priv fn image_ready(mut v: Viewer, command: str, path: str, ticket: i64) needs {
         Mac.clear_canvas()
         Mac.toast("Couldn’t display this photo")
     }
-    if full { prefetch(v.album) }
+    if full { prefetch(v.album, v.display.direction) }
 }
 
 priv fn decode_selected(v: Viewer, ticket: i64) needs { Mac } {

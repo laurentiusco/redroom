@@ -18,9 +18,10 @@ extern void loupe_zoom(LPLens *lens, TEXT(command), double amount);
 extern int64_t loupe_swipe(double dx, double dy);
 extern int64_t loupe_orientation(int64_t current, bool clockwise);
 
-NSString *LPJSON(id object);
-id LPParse(NSString *json);
+NSData *LPEncodePaths(NSArray<NSString *> *paths);
+NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length);
 bool LPEvent(NSString *command, NSString *value, int64_t number);
+bool LPEventData(NSString *command, NSData *data, int64_t number);
 void LPToast(NSString *text);
 void LPZoomLabel(NSString *text);
 void LPHover(BOOL inside);
@@ -34,8 +35,9 @@ void LPStopWatch(void);
 @end
 
 @interface LPImages : NSObject
-- (void)request:(NSString *)path full:(BOOL)full priority:(NSOperationQueuePriority)priority
-     completion:(void (^)(LPImage *))completion;
+- (id)request:(NSString *)path full:(BOOL)full priority:(NSOperationQueuePriority)priority
+   completion:(void (^)(LPImage *))completion;
+- (void)cancelThumbnail:(NSString *)path token:(id)token;
 - (LPImage *)cached:(NSString *)path full:(BOOL)full;
 - (void)invalidate:(NSString *)path;
 - (void)keepFull:(NSArray<NSString *> *)paths;

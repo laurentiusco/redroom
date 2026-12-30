@@ -2,10 +2,15 @@
 
 @interface LPThumb : NSImageView
 @property NSString *path;
+@property id pendingToken;
 @end
 @implementation LPThumb
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 7;
+        self.layer.borderColor = NSColor.controlAccentColor.CGColor;
+        self.imageScaling = NSImageScaleProportionallyUpOrDown;
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
             owner:self userInfo:nil]];
@@ -17,11 +22,17 @@
 - (NSMenu *)menuForEvent:(NSEvent *)event { return LPContextMenu(self.path); }
 @end
 
-@implementation LPSidebar
+@implementation LPSidebar {
+    uint32_t *_photoRows;
+    NSUInteger _photoCount, _photoCap;
+    CGFloat _thumbHeight;
+    BOOL _hasGroups;
+}
+
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.rows = [NSMutableArray array];
-        self.indices = [NSMutableArray array];
+        _thumbHeight = MAX(82, frame.size.width - 16);
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"thumbs"];
         column.resizingMask = NSTableColumnAutoresizingMask;
         column.width = frame.size.width;
@@ -41,21 +52,55 @@
     return self;
 }
 
+- (void)dealloc { free(_photoRows); }
+
+- (NSUInteger)photoCount { return _photoCount; }
+
+- (void)resetRows {
+    [_rows removeAllObjects];
+    _photoCount = 0;
+    _hasGroups = NO;
+}
+
+- (void)addGroup:(NSString *)title count:(uint64_t)count {
+    _hasGroups = YES;
+    [_rows addObject:@{@"title": title, @"count": @(count)}];
+}
+
+- (void)addPhoto:(NSString *)path {
+    if (_photoCount == _photoCap) {
+        NSUInteger nextCap = _photoCap ? _photoCap * 2 : 64;
+        _photoRows = realloc(_photoRows, nextCap * sizeof(uint32_t));
+        _photoCap = nextCap;
+    }
+    _photoRows[_photoCount++] = (uint32_t)_rows.count;
+    [_rows addObject:path];
+}
+
+- (NSInteger)rowForPhoto:(NSUInteger)index {
+    return index < _photoCount ? (NSInteger)_photoRows[index] : NSNotFound;
+}
+
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return _rows.count; }
-- (BOOL)tableView:(NSTableView *)table isGroupRow:(NSInteger)row { return [_rows[row] isKindOfClass:NSDictionary.class]; }
+- (BOOL)tableView:(NSTableView *)table isGroupRow:(NSInteger)row {
+    return _hasGroups && ![_rows[row] isKindOfClass:NSString.class];
+}
 - (BOOL)tableView:(NSTableView *)table shouldSelectRow:(NSInteger)row { return ![self tableView:table isGroupRow:row]; }
 - (CGFloat)tableView:(NSTableView *)table heightOfRow:(NSInteger)row {
-    return [self tableView:table isGroupRow:row] ? 25 : MAX(82, self.bounds.size.width - 16);
+    return (_hasGroups && ![_rows[row] isKindOfClass:NSString.class]) ? 25 : _thumbHeight;
 }
 - (void)setFrameSize:(NSSize)size {
     CGFloat old = self.frame.size.width;
     [super setFrameSize:size];
-    if (old != size.width && _rows.count)
-        [self noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]];
+    if (old != size.width) {
+        _thumbHeight = MAX(82, size.width - 16);
+        if (_rows.count)
+            [self noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _rows.count)]];
+    }
 }
 
 - (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
-    if ([self tableView:self isGroupRow:row]) {
+    if (_hasGroups && ![_rows[row] isKindOfClass:NSString.class]) {
         NSDictionary *group = _rows[row];
         NSTextField *label = [self makeViewWithIdentifier:@"header" owner:self] ?: [NSTextField labelWithString:@""];
         label.identifier = @"header";
@@ -67,20 +112,29 @@
     }
     LPThumb *thumb = [self makeViewWithIdentifier:@"photo" owner:self] ?: [LPThumb new];
     thumb.identifier = @"photo";
-    thumb.wantsLayer = YES;
-    thumb.layer.cornerRadius = 7;
-    thumb.layer.borderColor = NSColor.controlAccentColor.CGColor;
-    thumb.layer.borderWidth = self.selectedRow == row ? 2.5 : 0;
-    thumb.alphaValue = self.selectedRow == row ? 1 : 0.8;
-    thumb.imageScaling = NSImageScaleProportionallyUpOrDown;
+    if (thumb.pendingToken) {
+        [_images cancelThumbnail:thumb.path token:thumb.pendingToken];
+        thumb.pendingToken = nil;
+    }
+    BOOL selected = self.selectedRow == row;
+    thumb.layer.borderWidth = selected ? 2.5 : 0;
+    thumb.alphaValue = selected ? 1 : 0.8;
     NSString *path = _rows[row];
     thumb.path = path;
     thumb.toolTip = path.lastPathComponent;
-    [thumb setAccessibilityLabel:path.lastPathComponent];
+    [thumb setAccessibilityLabel:thumb.toolTip];
+    LPImage *cached = [_images cached:path full:NO];
+    if (cached) {
+        thumb.image = cached.image;
+        return thumb;
+    }
     thumb.image = nil;
     __weak LPThumb *cell = thumb;
-    [_images request:path full:NO priority:NSOperationQueuePriorityNormal completion:^(LPImage *result) {
-        if ([cell.path isEqual:path]) cell.image = result.image;
+    thumb.pendingToken = [_images request:path full:NO priority:NSOperationQueuePriorityNormal completion:^(LPImage *result) {
+        if ([cell.path isEqual:path]) {
+            cell.pendingToken = nil;
+            cell.image = result.image;
+        }
     }];
     return thumb;
 }
@@ -88,12 +142,18 @@
 - (void)clicked:(id)sender {
     NSInteger row = self.clickedRow;
     if (row < 0 || row >= (NSInteger)_rows.count || [self tableView:self isGroupRow:row]) return;
-    NSUInteger index = [_indices indexOfObject:@(row)];
-    if (index != NSNotFound) LPEvent(@"select", @"", index);
+    NSUInteger lo = 0, hi = _photoCount;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi - lo) / 2;
+        uint32_t v = _photoRows[mid];
+        if (v < (uint32_t)row) lo = mid + 1;
+        else if (v > (uint32_t)row) hi = mid;
+        else { LPEvent(@"select", @"", (int64_t)mid); return; }
+    }
 }
 - (void)selectPhoto:(NSUInteger)index {
-    if (index >= _indices.count) return;
-    NSInteger row = _indices[index].integerValue;
+    if (index >= _photoCount) return;
+    NSInteger row = _photoRows[index];
     [self selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
     [self scrollRowToVisible:row];
     [self enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *view, NSInteger visible) {
@@ -109,17 +169,9 @@
 }
 @end
 
-void loupe_begin_rows(void) {
-    [host.table.rows removeAllObjects];
-    [host.table.indices removeAllObjects];
-}
-void loupe_group(TEXT(title), uint64_t count) {
-    [host.table.rows addObject:@{@"title": STRING(title), @"count": @(count)}];
-}
-void loupe_photo(TEXT(path)) {
-    [host.table.indices addObject:@(host.table.rows.count)];
-    [host.table.rows addObject:STRING(path)];
-}
+void loupe_begin_rows(void) { [host.table resetRows]; }
+void loupe_group(TEXT(title), uint64_t count) { [host.table addGroup:STRING(title) count:count]; }
+void loupe_photo(TEXT(path)) { [host.table addPhoto:STRING(path)]; }
 void loupe_end_rows(TEXT(footer)) {
     host.table.footer.stringValue = STRING(footer);
     [host.table reloadData];
@@ -129,14 +181,15 @@ void loupe_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
     host.subtitle = STRING(subtitle);
     host.window.subtitle = host.subtitle;
     [host.table selectPhoto:index];
-    [host.pane updateArrows:index count:host.table.indices.count];
+    [host.pane updateArrows:index count:host.table.photoCount];
 }
 
 void loupe_scroll(uint64_t index, uint64_t ahead) {
     LPSidebar *table = host.table;
-    if (index >= table.indices.count || ahead >= table.indices.count) return;
-    NSRect current = [table rectOfRow:table.indices[index].integerValue];
-    NSRect target = [table rectOfRow:table.indices[ahead].integerValue];
+    NSInteger curRow = [table rowForPhoto:index], aheadRow = [table rowForPhoto:ahead];
+    if (curRow == NSNotFound || aheadRow == NSNotFound) return;
+    NSRect current = [table rectOfRow:curRow];
+    NSRect target = [table rectOfRow:aheadRow];
     NSRect both = NSUnionRect(current, target);
     if (both.size.height <= table.visibleRect.size.height) [table scrollRectToVisible:both];
 }

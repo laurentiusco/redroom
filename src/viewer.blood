@@ -82,14 +82,14 @@ priv fn render_rows(v: Viewer) needs { Mac } {
     Mac.end_rows(footer)
 }
 
-priv fn show(mut v: Viewer) needs { Mac } {
+priv fn show(mut v: Viewer, sync_controls: bool) needs { Mac } {
     let path = v.album.current()
     let i = v.album.index
     if !path.is_empty() { Mac.save("lastPhoto", path) }
     Mac.select(i, if path.is_empty() { "Loupe" } else { file_name(path) }, v.album.subtitle())
     load_image(mut v)
     update_info(mut v)
-    controls(v)
+    if sync_controls { controls(v) }
 }
 
 priv fn play(mut v: Viewer, enabled: bool) needs { Mac } {
@@ -106,7 +106,8 @@ priv fn navigate(mut v: Viewer, target: i64, automatic: bool) needs { Mac } {
     let message = v.album.step(target, automatic)
     if !message.is_empty() { Mac.toast(message) }
     if old != v.album.index {
-        show(mut v)
+        v.display.direction = if v.album.index > old { 1 } else { -1 }
+        show(mut v, false)
         Mac.scroll(v.album.index, v.album.lookahead(old))
     }
     if v.playing { Mac.timer(v.seconds) }
@@ -120,7 +121,7 @@ priv fn scan(mut v: Viewer, refresh: bool) needs { Mac } {
     v.scanning = true
     v.dirty = false
     Mac.scanning(true)
-    Mac.scan(std.json.encode(v.source.paths), v.source.recursive, 50000, v.generation)
+    Mac.scan(encode_paths(v.source.paths), v.source.recursive, 50000, v.generation)
 }
 
 priv fn open_paths(mut v: Viewer, paths: Vec<str>, select: str) needs { Mac } {
@@ -133,16 +134,28 @@ priv fn open_paths(mut v: Viewer, paths: Vec<str>, select: str) needs { Mac } {
     play(mut v, false)
     v.source = make_source(paths, kind == 2, v.recursive, select)
     v.undo.clear()
-    v.album = Album {}
+    // Seed an explicitly selected photo immediately so it decodes in parallel
+    // with directory enumeration instead of waiting for large folder scans.
+    if !v.source.select.is_empty() && Mac.kind(v.source.select) == 1 {
+        let initial = v.source.select.clone()
+        let name_at = file_name_start(initial).to_u32()
+        v.album = Album {
+            items: [Photo { path: initial, name_at }],
+            sections: [Section { title: file_name(v.source.root), start: 0, count: 1 }],
+            index: 0,
+        }
+    } else {
+        v.album = Album {}
+    }
     render_rows(v)
-    show(mut v)
+    show(mut v, true)
     if paths.len() == 1 {
         let root = v.source.root.clone()
         Mac.save("lastFolder", root)
         Mac.save("lastOpenWasFolder", if v.source.folder { "1" } else { "0" })
         Mac.save("lastPhoto", "")
         remember(mut v.recents, root)
-        Mac.save("recents", std.json.encode(v.recents))
+        Mac.save("recents", encode_paths(v.recents))
         recent_menu(v.recents)
         Mac.watch(root)
     } else {
@@ -156,11 +169,11 @@ priv fn refresh_album(mut v: Viewer) needs { Mac } {
     if v.scanning { v.dirty = true } else { scan(mut v, true) }
 }
 
-priv fn accept_scan(mut v: Viewer, generation: i64, data: str) needs { Mac } {
+priv fn accept_scan(mut v: Viewer, generation: i64, data: [u8]) needs { Mac } {
     if generation != v.generation || !v.scanning { return }
     v.scanning = false
     Mac.scanning(false)
-    let .Ok(photos) = try std.json.decode<Vec<Photo>>(data) else {
+    let .Some(photos) = decode_photos(data) else {
         Mac.toast("Couldn’t read the photo list")
         return
     }
@@ -171,15 +184,16 @@ priv fn accept_scan(mut v: Viewer, generation: i64, data: str) needs { Mac } {
     if !v.source.folder && v.source.paths.len() == 1 && !v.source.select.is_empty() {
         let selected = v.source.select.clone()
         if photos.find_index({ p => p.path == selected }).is_none() && Mac.kind(selected) == 1 {
-            photos.push(Photo { path: selected })
+            let name_at = file_name_start(selected).to_u32()
+            photos.push(Photo { path: selected, name_at })
         }
     }
-    let next = make_album(move photos, v.source.root, v.order, keep, v.album.index)
+    let next = make_album_opt(move photos, v.source.root, v.order, keep, v.album.index, v.source.paths.len() > 1)
     let added = if v.refreshing { new_count(v.album, next) } else { 0 }
     v.album = move next
     if v.album.items.len() < 2 { play(mut v, false) }
     render_rows(v)
-    show(mut v)
+    show(mut v, true)
     if full { Mac.toast("Showing the first 50000 photos") }
     else if added > 0 { Mac.toast(if added == 1 { "1 new photo" } else { "$added new photos" }) }
     else if !v.refreshing && v.album.items.is_empty() { Mac.toast("No photos found") }
@@ -188,10 +202,10 @@ priv fn accept_scan(mut v: Viewer, generation: i64, data: str) needs { Mac } {
 
 priv fn resort(mut v: Viewer, keep: str, fallback: u64) needs { Mac } {
     let photos = std.mem.take(mut v.album.items)
-    v.album = make_album(move photos, v.source.root, v.order, keep, fallback)
+    v.album = make_album_opt(move photos, v.source.root, v.order, keep, fallback, false)
     if v.album.items.len() < 2 { play(mut v, false) }
     render_rows(v)
-    show(mut v)
+    show(mut v, true)
 }
 
 priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool needs { Mac } {
@@ -201,8 +215,8 @@ priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool 
     }
     if record { v.undo.push(.Rotate { path: path.clone(), clockwise }) }
     Mac.invalidate(path)
-    if path == v.album.current() { show(mut v) }
-    controls(v)
+    if path == v.album.current() { show(mut v, true) }
+    else { controls(v) }
     true
 }
 

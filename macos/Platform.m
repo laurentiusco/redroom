@@ -2,13 +2,32 @@
 #import <CoreServices/CoreServices.h>
 #import <stdatomic.h>
 
-NSString *LPJSON(id object) {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
-    return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+NSData *LPEncodePaths(NSArray<NSString *> *paths) {
+    if (!paths.count) return [NSData data];
+    NSMutableData *buf = [NSMutableData dataWithCapacity:paths.count * 48];
+    uint8_t nul = 0;
+    for (NSUInteger i = 0; i < paths.count; i++) {
+        if (i > 0) [buf appendBytes:&nul length:1];
+        const char *utf8 = paths[i].UTF8String;
+        if (utf8) [buf appendBytes:utf8 length:strlen(utf8)];
+    }
+    return buf;
 }
 
-id LPParse(NSString *json) {
-    return [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    size_t pos = 0;
+    while (pos < length) {
+        const uint8_t *end = memchr(bytes + pos, 0, length - pos);
+        size_t segLen = end ? (size_t)(end - (bytes + pos)) : (length - pos);
+        if (segLen > 0) {
+            NSString *s = [[NSString alloc] initWithBytes:bytes + pos length:segLen encoding:NSUTF8StringEncoding];
+            if (s) [out addObject:s];
+        }
+        if (!end) break;
+        pos += segLen + 1;
+    }
+    return out;
 }
 
 int64_t loupe_compare(TEXT(left), TEXT(right)) {
@@ -23,30 +42,51 @@ int64_t loupe_kind(TEXT(path)) {
     return dir ? 2 : 1;
 }
 
-static size_t CopyText(NSString *value, uint8_t *out, size_t capacity) {
-    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
-    if (data.length && data.length <= capacity) memcpy(out, data.bytes, data.length);
-    return data.length;
+static size_t CopyBytes(const void *bytes, size_t length, uint8_t *out, size_t capacity) {
+    if (length && length <= capacity) memcpy(out, bytes, length);
+    return length;
 }
 
 uint64_t loupe_read(TEXT(key), uint8_t *out, size_t capacity) {
     id value = [NSUserDefaults.standardUserDefaults objectForKey:STRING(key)];
-    return CopyText([value isKindOfClass:NSArray.class] ? LPJSON(value) : [value description], out, capacity);
+    if (!value) return 0;
+    if ([value isKindOfClass:NSArray.class]) {
+        NSData *packed = LPEncodePaths(value);
+        return CopyBytes(packed.bytes, packed.length, out, capacity);
+    }
+    NSData *data = [[value description] dataUsingEncoding:NSUTF8StringEncoding];
+    return CopyBytes(data.bytes, data.length, out, capacity);
 }
 
 void loupe_save(TEXT(key), TEXT(data)) {
-    NSString *name = STRING(key), *value = STRING(data);
+    NSString *name = STRING(key);
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    if ([name isEqual:@"recents"]) [prefs setObject:LPParse(value) forKey:name];
-    else if ([name isEqual:@"lastOpenWasFolder"] || [name isEqual:@"includeSubfolders"])
+    if ([name isEqual:@"recents"]) {
+        [prefs setObject:LPDecodePaths(data, dataLength) forKey:name];
+        return;
+    }
+    NSString *value = STRING(data);
+    if ([name isEqual:@"lastOpenWasFolder"] || [name isEqual:@"includeSubfolders"])
         [prefs setBool:value.boolValue forKey:name];
     else if ([name isEqual:@"slideshowInterval"]) [prefs setDouble:value.doubleValue forKey:name];
     else [prefs setObject:value forKey:name];
 }
 
-// Launch Services can be unavailable on a mounted volume or in a
-// restricted process. A failed type lookup must not discard the file stat.
-static BOOL IsPhoto(NSURL *url) {
+// Cache known extension -> image conformance to avoid calling Launch Services
+// on every file in large folders. Unknown/extensionless files still probe fully.
+static BOOL IsPhoto(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *extCache) {
+    NSString *ext = url.pathExtension;
+    if (ext.length) {
+        NSString *lower = ext.lowercaseString;
+        NSNumber *cached = extCache[lower];
+        if (cached) return cached.boolValue;
+        UTType *extType = [UTType typeWithFilenameExtension:lower];
+        if (extType && !extType.isDynamic) {
+            BOOL isImg = [extType conformsToType:UTTypeImage];
+            extCache[lower] = @(isImg);
+            return isImg;
+        }
+    }
     UTType *type = nil;
     [url getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
     if (type) return [type conformsToType:UTTypeImage];
@@ -59,39 +99,56 @@ static BOOL IsPhoto(NSURL *url) {
 
 static _Atomic(int64_t) latestScan;
 
-void loupe_scan(TEXT(json), bool recursive, uint64_t limit, int64_t generation) {
-    NSArray *paths = LPParse(STRING(json));
+void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation) {
+    NSArray<NSString *> *paths = LPDecodePaths(packed, packedLength);
     latestScan = generation;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            NSMutableArray *found = [NSMutableArray array];
-            NSArray *keys = @[NSURLIsRegularFileKey, NSURLCreationDateKey,
-                              NSURLContentModificationDateKey];
+            NSMutableData *buf = [NSMutableData dataWithCapacity:4096];
+            uint32_t count = 0;
+            [buf appendBytes:&count length:sizeof(count)];
+            NSMutableDictionary<NSString *, NSNumber *> *extCache = [NSMutableDictionary dictionaryWithCapacity:16];
+            NSArray *keys = @[NSURLIsRegularFileKey, NSURLCreationDateKey, NSURLContentModificationDateKey];
             NSDirectoryEnumerationOptions options = NSDirectoryEnumerationSkipsHiddenFiles |
                 NSDirectoryEnumerationSkipsPackageDescendants;
             if (!recursive) options |= NSDirectoryEnumerationSkipsSubdirectoryDescendants;
             NSFileManager *fm = NSFileManager.defaultManager;
-            for (NSString *path in paths) {
-                if (found.count >= limit || latestScan != generation) break;
-                NSURL *url = [NSURL fileURLWithPath:path];
+            for (NSString *rawPath in paths) {
+                if (count >= limit || latestScan != generation) break;
+                NSString *rootPath = rawPath.stringByStandardizingPath;
+                const char *rootUtf8 = rootPath.UTF8String;
+                size_t rootLen = rootUtf8 ? strlen(rootUtf8) : 0;
+                NSURL *url = [NSURL fileURLWithPath:rootPath];
                 id entries = url.hasDirectoryPath ?
                     [fm enumeratorAtURL:url includingPropertiesForKeys:keys options:options errorHandler:nil] : @[url];
                 for (NSURL *entry in entries) {
                     if (latestScan != generation) return;
-                    if (found.count >= limit) break;
+                    if (count >= limit) break;
                     @autoreleasepool {
-                        NSDictionary *info = [entry resourceValuesForKeys:keys error:nil];
-                        if (![info[NSURLIsRegularFileKey] boolValue] || !IsPhoto(entry)) continue;
-                        NSDate *created = info[NSURLCreationDateKey], *modified = info[NSURLContentModificationDateKey];
-                        [found addObject:@{@"path": entry.path.stringByStandardizingPath,
-                                           @"created": @(created.timeIntervalSince1970),
-                                           @"modified": @(modified.timeIntervalSince1970)}];
+                        NSNumber *isReg = nil;
+                        [entry getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
+                        if (!isReg.boolValue || !IsPhoto(entry, extCache)) continue;
+                        NSDate *created = nil, *modified = nil;
+                        [entry getResourceValue:&created forKey:NSURLCreationDateKey error:nil];
+                        [entry getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
+                        const char *utf8 = entry.path.UTF8String;
+                        if (!utf8) continue;
+                        if (rootLen && strncmp(utf8, "/private", 8) == 0 && strncmp(utf8 + 8, rootUtf8, rootLen) == 0)
+                            utf8 += 8;
+                        double cTime = created ? created.timeIntervalSince1970 : 0.0;
+                        double mTime = modified ? modified.timeIntervalSince1970 : 0.0;
+                        uint32_t len = (uint32_t)strlen(utf8);
+                        [buf appendBytes:&cTime length:8];
+                        [buf appendBytes:&mTime length:8];
+                        [buf appendBytes:&len length:4];
+                        [buf appendBytes:utf8 length:len];
+                        count++;
                     }
                 }
             }
             if (latestScan != generation) return;
-            NSString *data = LPJSON(found);
-            dispatch_async(dispatch_get_main_queue(), ^{ LPEvent(@"scanned", data, generation); });
+            memcpy(buf.mutableBytes, &count, sizeof(count));
+            dispatch_async(dispatch_get_main_queue(), ^{ LPEventData(@"scanned", buf, generation); });
         }
     });
 }
@@ -124,7 +181,8 @@ void loupe_watch(TEXT(path)) {
 uint64_t loupe_trash(TEXT(path), uint8_t *out, size_t capacity) {
     NSURL *url = [NSURL fileURLWithPath:STRING(path)], *trashed = nil;
     if (![NSFileManager.defaultManager trashItemAtURL:url resultingItemURL:&trashed error:nil]) return 0;
-    return CopyText(trashed.path, out, capacity);
+    NSData *data = [trashed.path dataUsingEncoding:NSUTF8StringEncoding];
+    return CopyBytes(data.bytes, data.length, out, capacity);
 }
 
 bool loupe_restore(TEXT(trashed), TEXT(original)) {
@@ -140,31 +198,31 @@ bool loupe_rotate(TEXT(path), bool clockwise) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *scratch = nil;
     BOOL ok = NO;
-    @try {
-        if (CGImageSourceGetCount(src) != 1 || !CGImageSourceGetType(src)) return false;
+    if (CGImageSourceGetCount(src) != 1 || !CGImageSourceGetType(src)) goto cleanup;
+    {
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
         int64_t tag = loupe_orientation([props[(__bridge id)kCGImagePropertyOrientation] integerValue], clockwise);
         scratch = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
                      appropriateForURL:url create:YES error:nil];
-        if (!scratch) return false;
+        if (!scratch) goto cleanup;
         NSURL *temp = [scratch URLByAppendingPathComponent:url.lastPathComponent];
         CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)temp,
                                                                      CGImageSourceGetType(src), 1, NULL);
-        if (!dest) return false;
+        if (!dest) goto cleanup;
         NSDictionary *options = @{(__bridge id)kCGImageDestinationOrientation: @(tag),
                                   (__bridge id)kCGImageDestinationMergeMetadata: @YES};
         BOOL copied = CGImageDestinationCopyImageSource(dest, src, (__bridge CFDictionaryRef)options, NULL);
         CFRelease(dest);
-        if (!copied) return false;
+        if (!copied) goto cleanup;
         CGImageSourceRef check = CGImageSourceCreateWithURL((__bridge CFURLRef)temp, NULL);
-        if (!check) return false;
+        if (!check) goto cleanup;
         NSDictionary *updated = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(check, 0, NULL));
         CFRelease(check);
-        if ([updated[(__bridge id)kCGImagePropertyOrientation] integerValue] != tag) return false;
+        if ([updated[(__bridge id)kCGImagePropertyOrientation] integerValue] != tag) goto cleanup;
         ok = [fm replaceItemAtURL:url withItemAtURL:temp backupItemName:nil options:0 resultingItemURL:nil error:nil];
-    } @finally {
-        if (scratch) [fm removeItemAtURL:scratch error:nil];
-        CFRelease(src);
     }
+cleanup:
+    if (scratch) [fm removeItemAtURL:scratch error:nil];
+    CFRelease(src);
     return ok;
 }

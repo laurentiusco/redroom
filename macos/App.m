@@ -7,10 +7,16 @@ bool LPEvent(NSString *command, NSString *value, int64_t number) {
     return loupe_event(host.handle, UTF8(command), UTF8(value), number);
 }
 
+bool LPEventData(NSString *command, NSData *data, int64_t number) {
+    NSCAssert(NSThread.isMainThread, @"UI events run on the main thread");
+    const uint8_t *bytes = data.length ? (const uint8_t *)data.bytes : (const uint8_t *)"";
+    return loupe_event(host.handle, UTF8(command), bytes, data.length, number);
+}
+
 void LPOpen(NSArray<NSURL *> *urls) {
-    NSMutableArray *paths = [NSMutableArray array];
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *url in urls) if (url.isFileURL) [paths addObject:url.path.stringByStandardizingPath];
-    if (paths.count) LPEvent(@"open", LPJSON(paths), 0);
+    if (paths.count) LPEventData(@"open", LPEncodePaths(paths), 0);
 }
 
 static NSArray *Files(NSPasteboard *board) {
@@ -32,7 +38,6 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)applicationWillFinishLaunching:(NSNotification *)note {
     [self prepareWindow];
     NSApp.servicesProvider = self;
-    NSUpdateDynamicServices();
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -86,10 +91,14 @@ static NSArray *Files(NSPasteboard *board) {
     NSString *command = item.identifier;
     if ([command isEqual:@"undo"]) return ![item.title isEqual:@"Undo"];
     if ([command isEqual:@"clear"]) return self.menus[@"recent"].numberOfItems > 1;
-    if ([command isEqual:@"play"]) return self.table.indices.count > 1;
-    if ([@[@"copy", @"trash", @"reveal", @"left", @"right", @"fit", @"zoomIn", @"zoomOut", @"100",
-           @"previous", @"next", @"first", @"last"] containsObject:command])
-        return self.table.indices.count > 0;
+    if ([command isEqual:@"play"]) return self.table.photoCount > 1;
+    static NSSet<NSString *> *photoCommands;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        photoCommands = [NSSet setWithArray:@[@"copy", @"trash", @"reveal", @"left", @"right",
+            @"fit", @"zoomIn", @"zoomOut", @"100", @"previous", @"next", @"first", @"last"]];
+    });
+    if ([photoCommands containsObject:command]) return self.table.photoCount > 0;
     return YES;
 }
 

@@ -9,7 +9,7 @@ Package {
                 "macos/App.m", "macos/Canvas.m", "macos/Images.m", "macos/Menus.m",
                 "macos/Platform.m", "macos/Sidebar.m", "macos/Window.m",
             ]
-            c_flags: ["-fobjc-arc"]
+            c_flags: ["-fobjc-arc", "-Oz"]
             frameworks: [
                 "AppKit", "Foundation", "ImageIO", "CoreGraphics",
                 "CoreServices", "QuartzCore", "UniformTypeIdentifiers",
