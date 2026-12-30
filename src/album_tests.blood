@@ -109,3 +109,22 @@ test "Photos library sources group by month newest-first and sort newest-first" 
         assert a.subtitle() == "1 of 4  ·  December 2026"
     }
 }
+
+test "reverse sort and multi-term case-insensitive search filtering" {
+    provide { Mac } {
+        let rev = make_album_full(samples(), "/pics", .Name, "", 0, true, true)
+        assert rev.sections[0].title == "set10"
+        assert rev.items[0].path == "/pics/set10/x.png"
+        assert rev.items[rev.items.len() - 1].path == "/pics/top.jpg"
+
+        let filtered = filter_photos(samples(), "/pics", "SET2 .HEIC")
+        assert filtered.len() == 2
+        let month_hit = filter_photos(
+            [Photo { path: "ph://all/2026-12/id1" }, Photo { path: "ph://all/2025-05/id2" }],
+            "ph://all",
+            "december 2026",
+        )
+        assert month_hit.len() == 1
+        assert month_hit[0].path == "ph://all/2026-12/id1"
+    }
+}

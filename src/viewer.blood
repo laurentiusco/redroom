@@ -15,9 +15,16 @@ priv enum Undo {
 
 priv struct Viewer {
     album: Album = Album {}
+    all_items: Vec<Photo> = []
+    filter: str = ""
     display: Display = Display {}
     source: Source = Source {}
     order: Sort = .Name
+    descending: bool = false
+    background: str = "dark"
+    hud: bool = false
+    lock_zoom: bool = false
+    grid: bool = false
     recursive: bool = true
     info: bool = false
     ticket: i64 = 0
@@ -62,8 +69,20 @@ priv fn undo_title(stack: Vec<Undo>) -> str {
     }
 }
 
+priv fn control_flags(v: Viewer) -> u64 {
+    let f: u64 = 0
+    if v.playing { f = f | CTRL_PLAYING }
+    if v.recursive { f = f | CTRL_RECURSIVE }
+    if v.info { f = f | CTRL_INFO }
+    if v.descending { f = f | CTRL_REVERSE }
+    if v.hud { f = f | CTRL_HUD }
+    if v.lock_zoom { f = f | CTRL_LOCK_ZOOM }
+    if v.grid { f = f | CTRL_GRID }
+    f
+}
+
 priv fn controls(v: Viewer) needs { Mac } {
-    Mac.controls(undo_title(v.undo), v.playing, v.recursive, sort_key(v.order), v.seconds, v.info)
+    Mac.controls(undo_title(v.undo), control_flags(v), sort_key(v.order), v.seconds, v.background)
 }
 
 priv fn render_rows(v: Viewer) needs { Mac } {
@@ -83,6 +102,11 @@ priv fn render_rows(v: Viewer) needs { Mac } {
         footer.push("${v.album.items.len()}")
     }
     Mac.end_rows(footer)
+    if !v.filter.trim().is_empty() {
+        Mac.action("filterCount", "${v.album.items.len()} / ${v.all_items.len()}")
+    } else {
+        Mac.action("filterCount", "")
+    }
 }
 
 priv fn show(mut v: Viewer, sync_controls: bool) needs { Mac } {
@@ -102,6 +126,15 @@ priv fn play(mut v: Viewer, enabled: bool) needs { Mac } {
     v.playing = active
     Mac.timer(if active { v.seconds } else { 0 })
     Mac.toast(if active { "Slideshow · ${v.seconds}s" } else { "Slideshow paused" })
+    controls(v)
+}
+
+priv fn set_grid(mut v: Viewer, enabled: bool) needs { Mac } {
+    let next = enabled && !v.album.items.is_empty()
+    if v.grid == next { return }
+    if next && v.playing { play(mut v, false) }
+    v.grid = next
+    Mac.action("grid", if next { "1" } else { "0" })
     controls(v)
 }
 
@@ -128,14 +161,23 @@ priv fn scan(mut v: Viewer, refresh: bool) needs { Mac } {
     Mac.scan(encode_paths(v.source.paths), v.source.recursive, 50000, v.generation)
 }
 
+priv fn clear_filter(mut v: Viewer) needs { Mac } {
+    if v.filter.is_empty() { return }
+    v.filter = ""
+    Mac.action("clearFilter", "")
+}
+
 priv fn open_photos(mut v: Viewer, source: str, select: str) needs { Mac } {
     play(mut v, false)
+    clear_filter(mut v)
     v.source = Source {
         paths: [source.clone()], root: source.clone(), folder: true, recursive: false,
         select: select.clone(),
     }
     v.undo.clear()
+    v.all_items.clear()
     v.album = Album {}
+    if v.grid { set_grid(mut v, false) }
     render_rows(v)
     show(mut v, true)
     Mac.save("lastFolder", source)
@@ -157,8 +199,11 @@ priv fn open_paths(mut v: Viewer, paths: Vec<str>, select: str) needs { Mac } {
         return
     }
     play(mut v, false)
+    clear_filter(mut v)
     v.source = make_source(paths, kind == 2, v.recursive, select)
     v.undo.clear()
+    v.all_items.clear()
+    if v.grid { set_grid(mut v, false) }
     // Seed an explicitly selected photo immediately so it decodes in parallel
     // with directory enumeration instead of waiting for large folder scans.
     if !v.source.select.is_empty() && Mac.kind(v.source.select) == 1 {
@@ -194,6 +239,23 @@ priv fn refresh_album(mut v: Viewer) needs { Mac } {
     if v.scanning { v.dirty = true } else { scan(mut v, true) }
 }
 
+priv fn rebuild_album(mut v: Viewer, keep: str, fallback: u64) needs { Mac } {
+    let source_items = if v.filter.trim().is_empty() {
+        let copy = Vec.with_capacity<Photo>(v.all_items.len())
+        for p in v.all_items {
+            copy.push(Photo { path: p.path.clone(), created: p.created, modified: p.modified, name_at: p.name_at })
+        }
+        copy
+    } else {
+        filter_photos(v.all_items, v.source.root, v.filter)
+    }
+    v.album = make_album_full(move source_items, v.source.root, v.order, keep, fallback, false, v.descending)
+    if v.album.items.len() < 2 { play(mut v, false) }
+    if v.album.items.is_empty() && v.grid { set_grid(mut v, false) }
+    render_rows(v)
+    show(mut v, true)
+}
+
 priv fn accept_scan(mut v: Viewer, generation: i64, data: [u8]) needs { Mac } {
     if generation != v.generation || !v.scanning { return }
     v.scanning = false
@@ -213,24 +275,41 @@ priv fn accept_scan(mut v: Viewer, generation: i64, data: [u8]) needs { Mac } {
             photos.push(Photo { path: selected, name_at })
         }
     }
-    let next = make_album_opt(move photos, v.source.root, v.order, keep, v.album.index, v.source.paths.len() > 1)
-    let added = if v.refreshing { new_count(v.album, next) } else { 0 }
-    v.album = move next
-    if v.album.items.len() < 2 { play(mut v, false) }
-    render_rows(v)
-    show(mut v, true)
+    let built = make_album_full(move photos, v.source.root, v.order, keep, v.album.index, v.source.paths.len() > 1, v.descending)
+    let added = if v.refreshing {
+        let prev = Album { items: std.mem.take(mut v.all_items) }
+        new_count(prev, built)
+    } else {
+        0
+    }
+    v.all_items = built.items
+    if v.filter.trim().is_empty() {
+        let copy = Vec.with_capacity<Photo>(v.all_items.len())
+        for p in v.all_items {
+            copy.push(Photo { path: p.path.clone(), created: p.created, modified: p.modified, name_at: p.name_at })
+        }
+        v.album = Album { items: move copy, sections: built.sections, index: built.index }
+        if v.album.items.len() < 2 { play(mut v, false) }
+        render_rows(v)
+        show(mut v, true)
+    } else {
+        rebuild_album(mut v, keep, v.album.index)
+    }
     if full { Mac.toast("Showing the first 50000 photos") }
     else if added > 0 { Mac.toast(if added == 1 { "1 new photo" } else { "$added new photos" }) }
-    else if !v.refreshing && v.album.items.is_empty() { Mac.toast("No photos found") }
+    else if !v.refreshing && v.all_items.is_empty() { Mac.toast("No photos found") }
     if v.dirty { scan(mut v, true) }
 }
 
+priv fn apply_filter(mut v: Viewer, query: str) needs { Mac } {
+    if v.filter == query { return }
+    v.filter = query.clone()
+    let keep = v.album.current()
+    rebuild_album(mut v, keep, 0)
+}
+
 priv fn resort(mut v: Viewer, keep: str, fallback: u64) needs { Mac } {
-    let photos = std.mem.take(mut v.album.items)
-    v.album = make_album_opt(move photos, v.source.root, v.order, keep, fallback, false)
-    if v.album.items.len() < 2 { play(mut v, false) }
-    render_rows(v)
-    show(mut v, true)
+    rebuild_album(mut v, keep, fallback)
 }
 
 priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool needs { Mac } {
@@ -249,12 +328,18 @@ priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool 
     true
 }
 
+priv fn remove_from_all(mut v: Viewer, path: str) -> Option<Photo> {
+    let .Some(i) = v.all_items.find_index({ p => p.path == path }) else { return .None }
+    let .Ok(photo) = try v.all_items.remove(i) else { return .None }
+    .Some(move photo)
+}
+
 priv fn trash(mut v: Viewer, path: str) needs { Mac } {
     if is_photos(path) {
         Mac.action("deletePhoto", path)
         return
     }
-    let .Some(i) = v.album.find(path) else { return }
+    if v.album.find(path).is_none() { return }
     let buffer = Vec.filled<u8>(16384, 0)
     let size = Mac.trash(path, mut buffer)
     if size == 0 || size > buffer.len() {
@@ -264,11 +349,26 @@ priv fn trash(mut v: Viewer, path: str) needs { Mac } {
     let destination = std.bytes.to_str(buffer.view_of()[0..size]) ?? ""
     let keep = v.album.current()
     let index = v.album.index
-    let .Ok(photo) = try v.album.items.remove(i) else { return }
+    let .Some(photo) = remove_from_all(mut v, path) else { return }
     v.undo.push(.Trash { photo, destination })
     Mac.invalidate(path)
     resort(mut v, keep, index)
     Mac.toast("Moved to Trash  ·  ⌘Z to undo")
+}
+
+priv fn handle_renamed(mut v: Viewer, old_path: str, new_path: str) needs { Mac } {
+    if old_path.is_empty() || new_path.is_empty() { return }
+    let name_at = file_name_start(new_path).to_u32()
+    for i in 0..v.all_items.len() {
+        if v.all_items[i].path == old_path {
+            v.all_items[i].path = new_path.clone()
+            v.all_items[i].name_at = name_at
+            break
+        }
+    }
+    Mac.invalidate(old_path)
+    let keep = if v.album.current() == old_path { new_path } else { v.album.current() }
+    resort(mut v, keep, v.album.index)
 }
 
 priv fn undo(mut v: Viewer) needs { Mac } {
@@ -281,7 +381,7 @@ priv fn undo(mut v: Viewer) needs { Mac } {
                 return
             }
             let path = photo.path.clone()
-            v.album.items.push(photo.clone())
+            v.all_items.push(photo.clone())
             resort(mut v, path, 0)
             Mac.toast("Restored")
         },

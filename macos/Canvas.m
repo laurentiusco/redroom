@@ -1,4 +1,4 @@
-#import "Host.h"
+#import "Window.h"
 
 @interface LPCenteredClip : NSClipView
 @end
@@ -50,6 +50,15 @@
 @implementation LPCanvas {
     BOOL _fitted, _swiped;
     double _dx, _dy;
+    NSTimer *_frameTimer;
+    NSArray<NSImage *> *_animFrames;
+    NSArray<NSNumber *> *_animDelays;
+    NSUInteger _animIndex;
+    AVPlayerView *_videoView;
+    AVPlayer *_videoPlayer;
+    AVPlayerLayer *_liveLayer;
+    AVPlayer *_livePlayer;
+    id _liveEndObs;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -67,6 +76,7 @@
         doc.animates = YES;
         doc.imageScaling = NSImageScaleAxesIndependently;
         doc.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        doc.preferredImageDynamicRange = NSImageDynamicRangeHigh;
         self.documentView = doc;
         self.photo = doc;
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
@@ -78,8 +88,130 @@
     return self;
 }
 
+- (void)dealloc {
+    [self stopMedia];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)stopFrameAnimation {
+    [_frameTimer invalidate];
+    _frameTimer = nil;
+    _animFrames = nil;
+    _animDelays = nil;
+    _animIndex = 0;
+}
+
+- (void)stopLivePlayer {
+    if (_liveEndObs) {
+        [NSNotificationCenter.defaultCenter removeObserver:_liveEndObs];
+        _liveEndObs = nil;
+    }
+    [_livePlayer pause];
+    _livePlayer = nil;
+    [_liveLayer removeFromSuperlayer];
+    _liveLayer = nil;
+}
+
+- (void)stopVideoPlayer {
+    [_videoPlayer pause];
+    [_videoPlayer replaceCurrentItemWithPlayerItem:nil];
+    _videoView.hidden = YES;
+}
+
+- (void)stopMedia {
+    [self stopFrameAnimation];
+    [self stopLivePlayer];
+    [self stopVideoPlayer];
+}
+
+- (void)scheduleNextFrame {
+    if (_animFrames.count < 2) return;
+    double delay = (_animIndex < _animDelays.count) ? _animDelays[_animIndex].doubleValue : 0.1;
+    if (delay < 0.02) delay = 0.02;
+    __weak LPCanvas *weakSelf = self;
+    _frameTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *t) {
+        LPCanvas *s = weakSelf;
+        if (!s || s->_animFrames.count < 2) return;
+        s->_animIndex = (s->_animIndex + 1) % s->_animFrames.count;
+        s->_photo.image = s->_animFrames[s->_animIndex];
+        [s scheduleNextFrame];
+    }];
+}
+
+- (void)showVideo:(NSString *)path {
+    [self stopFrameAnimation];
+    [self stopLivePlayer];
+    _path = path;
+    _photo.image = nil;
+    if (!_videoView) {
+        _videoPlayer = [AVPlayer new];
+        _videoView = [[AVPlayerView alloc] initWithFrame:self.bounds];
+        _videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        _videoView.controlsStyle = AVPlayerViewControlsStyleFloating;
+        _videoView.player = _videoPlayer;
+        [self addSubview:_videoView];
+    }
+    _videoView.frame = self.bounds;
+    _videoView.hidden = NO;
+    LPZoomLabel(@"Video");
+    if (LPIsPhotoURI(path)) {
+        __weak LPCanvas *weakSelf = self;
+        LPPhotoRequestPlayerItem(path, ^(AVPlayerItem *item) {
+            LPCanvas *s = weakSelf;
+            if (!s || ![s->_path isEqual:path] || !item) return;
+            [s->_videoPlayer replaceCurrentItemWithPlayerItem:item];
+            [s->_videoPlayer play];
+        });
+    } else {
+        AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:path]];
+        [_videoPlayer replaceCurrentItemWithPlayerItem:item];
+        [_videoPlayer play];
+    }
+}
+
+- (void)playLivePhoto:(BOOL)active {
+    if (!active) { [self stopLivePlayer]; return; }
+    if (!_path || !LPPhotoIsLive(_path)) return;
+    if (_livePlayer) { [self stopLivePlayer]; return; }
+    NSString *targetPath = _path;
+    __weak LPCanvas *weakSelf = self;
+    LPPhotoRequestLiveVideo(targetPath, ^(AVPlayerItem *item) {
+        LPCanvas *s = weakSelf;
+        if (!s || ![s->_path isEqual:targetPath] || !item) return;
+        [s stopLivePlayer];
+        s->_livePlayer = [AVPlayer playerWithPlayerItem:item];
+        s->_liveLayer = [AVPlayerLayer playerLayerWithPlayer:s->_livePlayer];
+        s->_liveLayer.frame = s->_photo.bounds;
+        s->_liveLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+        s->_photo.wantsLayer = YES;
+        [s->_photo.layer addSublayer:s->_liveLayer];
+        s->_liveEndObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                         object:item queue:NSOperationQueue.mainQueue
+                                                                     usingBlock:^(NSNotification *note) {
+            [weakSelf stopLivePlayer];
+        }];
+        [s->_livePlayer play];
+    });
+}
+
 - (void)show:(LPImage *)image path:(NSString *)path fade:(BOOL)fade {
-    BOOL reset = ![_path isEqual:path] || !NSEqualSizes(_photo.frame.size, image.pixels);
+    BOOL pathChanged = ![_path isEqual:path];
+    BOOL reset = pathChanged || !NSEqualSizes(_photo.frame.size, image.pixels);
+    [self stopFrameAnimation];
+    if (pathChanged) {
+        [self stopLivePlayer];
+        [self stopVideoPlayer];
+    }
+    BOOL keepZoom = _zoomLocked && reset && image && _photo.image && !_fitted && pathChanged;
+    double savedMag = self.magnification;
+    NSPoint savedNorm = NSMakePoint(0.5, 0.5);
+    if (keepZoom) {
+        NSRect vis = self.contentView.bounds;
+        NSSize oldSz = _photo.frame.size;
+        if (oldSz.width > 0 && oldSz.height > 0) {
+            savedNorm = NSMakePoint(NSMidX(vis) / oldSz.width, NSMidY(vis) / oldSz.height);
+        }
+    }
     if (fade && reset && _photo.image) {
         CATransition *transition = [CATransition animation];
         transition.type = kCATransitionFade;
@@ -89,9 +221,33 @@
     _path = path;
     _photo.image = image.image;
     if (!image) { LPZoomLabel(@"Fit"); return; }
+    if (image.frames.count > 1 && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        _animFrames = image.frames;
+        _animDelays = image.delays;
+        _animIndex = 0;
+        [self scheduleNextFrame];
+    }
     if (reset) {
         _photo.frame = (NSRect){NSZeroPoint, image.pixels};
-        [self adjust:@"initial" amount:0 event:nil];
+        if (keepZoom) {
+            NSSize size = self.contentSize, pixels = image.pixels;
+            LPLens lens = {size.width, size.height, pixels.width, pixels.height,
+                           self.window.backingScaleFactor ?: 2, savedMag, 0, 0, 0, 0};
+            loupe_zoom(&lens, UTF8(@"end"), 0);
+            _fitted = lens.fitted;
+            self.minMagnification = MAX(0.001, lens.minimum);
+            self.magnification = MAX(lens.minimum, savedMag);
+            NSRect vis = self.contentView.bounds;
+            NSPoint origin = NSMakePoint(savedNorm.x * pixels.width - vis.size.width / 2,
+                                         savedNorm.y * pixels.height - vis.size.height / 2);
+            vis.origin = origin;
+            [self.contentView scrollToPoint:[self.contentView constrainBoundsRect:vis].origin];
+            [self reflectScrolledClipView:self.contentView];
+            [self.window invalidateCursorRectsForView:_photo];
+            LPZoomLabel(_fitted ? @"Fit" : [NSString stringWithFormat:@"%lld%%", lens.percent]);
+        } else {
+            [self adjust:@"initial" amount:0 event:nil];
+        }
     }
 }
 
@@ -136,6 +292,7 @@
 - (void)setFrameSize:(NSSize)size {
     BOOL changed = !NSEqualSizes(size, self.frame.size);
     [super setFrameSize:size];
+    if (_videoView) _videoView.frame = self.bounds;
     if (changed) [self adjust:@"reset" amount:0 event:nil];
 }
 - (void)viewDidChangeBackingProperties {
@@ -149,6 +306,15 @@
 - (void)endZoom:(NSNotification *)note { [self adjust:@"end" amount:0 event:nil]; }
 - (void)smartMagnifyWithEvent:(NSEvent *)event { [self adjust:@"toggle" amount:0 event:event]; }
 - (void)scrollWheel:(NSEvent *)event {
+    if (_videoView && !_videoView.hidden) {
+        if (event.phase == NSEventPhaseBegan) { _swiped = NO; _dx = _dy = 0; }
+        if (_swiped || event.phase != NSEventPhaseChanged || event.momentumPhase) return;
+        _dx += event.scrollingDeltaX;
+        _dy += event.scrollingDeltaY;
+        int64_t direction = loupe_swipe(_dx, _dy);
+        if (direction) { _swiped = YES; LPEvent(direction > 0 ? @"next" : @"previous", @"", 0); }
+        return;
+    }
     if (!event.hasPreciseScrollingDeltas || (event.modifierFlags & NSEventModifierFlagCommand)) {
         if (event.momentumPhase || !event.scrollingDeltaY) return;
         double delta = event.scrollingDeltaY * (event.isDirectionInvertedFromDevice ? -1 : 1);

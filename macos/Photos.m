@@ -28,6 +28,11 @@ static NSString *DecodeID(NSString *encoded) {
     return [encoded stringByReplacingOccurrencesOfString:@"~" withString:@"/"];
 }
 
+static BOOL IsAuthorized(void) {
+    PHAuthorizationStatus st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
+    return st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited;
+}
+
 static PHAsset *AssetForURI(NSString *uri) {
     if (!LPIsPhotoURI(uri)) return nil;
     NSString *key = uri.lastPathComponent;
@@ -37,8 +42,7 @@ static PHAsset *AssetForURI(NSString *uri) {
     PHAsset *asset = assetCache[key];
     os_unfair_lock_unlock(&photoLock);
     if (asset) return asset;
-    PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
-    if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) return nil;
+    if (!IsAuthorized()) return nil;
     PHFetchResult<PHAsset *> *res = [PHAsset fetchAssetsWithLocalIdentifiers:@[DecodeID(key)] options:nil];
     asset = res.firstObject;
     if (asset) {
@@ -49,9 +53,19 @@ static PHAsset *AssetForURI(NSString *uri) {
     return asset;
 }
 
-static BOOL IsAuthorized(void) {
-    PHAuthorizationStatus st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
-    return st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited;
+BOOL LPPhotoIsVideo(NSString *uri) {
+    PHAsset *asset = AssetForURI(uri);
+    return asset && asset.mediaType == PHAssetMediaTypeVideo;
+}
+
+BOOL LPPhotoIsLive(NSString *uri) {
+    PHAsset *asset = AssetForURI(uri);
+    return asset && (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0;
+}
+
+BOOL LPPhotoIsFavorite(NSString *uri) {
+    PHAsset *asset = AssetForURI(uri);
+    return asset ? asset.isFavorite : NO;
 }
 
 int64_t LPPhotoKind(NSString *path) {
@@ -100,7 +114,8 @@ NSString *LPPhotoTitle(NSString *uri, BOOL fetchFilename) {
     if (fetchFilename) {
         NSString *name = nil;
         for (PHAssetResource *r in [PHAssetResource assetResourcesForAsset:asset]) {
-            if (r.type == PHAssetResourceTypePhoto || r.type == PHAssetResourceTypeFullSizePhoto) {
+            if (r.type == PHAssetResourceTypePhoto || r.type == PHAssetResourceTypeFullSizePhoto ||
+                r.type == PHAssetResourceTypeVideo || r.type == PHAssetResourceTypeFullSizeVideo) {
                 name = r.originalFilename;
                 if (name.length) break;
             }
@@ -121,17 +136,18 @@ NSString *LPPhotoTitle(NSString *uri, BOOL fetchFilename) {
     return @"Photo";
 }
 
-static void RunScan(NSString *source, uint64_t limit, int64_t generation, bool (^isCurrent)(void)) {
+static void RunScan(LPHost *target, NSString *source, uint64_t limit, int64_t generation, bool (^isCurrent)(void)) {
     EnsureCaches();
     PHFetchOptions *opts = [PHFetchOptions new];
-    opts.predicate = [NSPredicate predicateWithFormat:@"mediaType == %d", PHAssetMediaTypeImage];
+    opts.predicate = [NSPredicate predicateWithFormat:@"mediaType == %d OR mediaType == %d",
+                      PHAssetMediaTypeImage, PHAssetMediaTypeVideo];
     opts.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
     if (limit > 0) opts.fetchLimit = (NSUInteger)limit;
 
     PHFetchResult<PHAsset *> *assets = nil;
     BOOL groupByMonth = YES;
     if ([source isEqual:@"ph://all"]) {
-        assets = [PHAsset fetchAssetsWithMediaType:PHAssetMediaTypeImage options:opts];
+        assets = [PHAsset fetchAssetsWithOptions:opts];
     } else if ([source isEqual:@"ph://favorites"]) {
         PHAssetCollection *col = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum
                                                                           subtype:PHAssetCollectionSubtypeSmartAlbumFavorites
@@ -201,28 +217,29 @@ static void RunScan(NSString *source, uint64_t limit, int64_t generation, bool (
     os_unfair_lock_unlock(&photoLock);
 
     memcpy(buf.mutableBytes, &count, sizeof(count));
-    dispatch_async(dispatch_get_main_queue(), ^{ LPEventData(@"scanned", buf, generation); });
+    dispatch_async(dispatch_get_main_queue(), ^{ [target dispatchData:@"scanned" data:buf number:generation]; });
 }
 
 void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^isCurrent)(void)) {
+    LPHost *target = host;
     PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
     if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
-        RunScan(source, limit, generation, isCurrent);
+        RunScan(target, source, limit, generation, isCurrent);
         return;
     }
     if (status == PHAuthorizationStatusNotDetermined) {
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus granted) {
             if (!isCurrent()) return;
             if (granted == PHAuthorizationStatusAuthorized || granted == PHAuthorizationStatusLimited) {
-                dispatch_async(dispatch_get_main_queue(), ^{ LPPhotoWatch(); });
+                dispatch_async(dispatch_get_main_queue(), ^{ LPPhotoWatchHost(target); });
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    @autoreleasepool { RunScan(source, limit, generation, isCurrent); }
+                    @autoreleasepool { RunScan(target, source, limit, generation, isCurrent); }
                 });
             } else {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     uint32_t zero = 0;
-                    LPEventData(@"scanned", [NSData dataWithBytes:&zero length:4], generation);
-                    LPToast(@"Allow Photos access in System Settings");
+                    [target dispatchData:@"scanned" data:[NSData dataWithBytes:&zero length:4] number:generation];
+                    LPRunOnHost(target, ^BOOL { LPToast(@"Allow Photos access in System Settings"); return YES; });
                 });
             }
         }];
@@ -230,8 +247,8 @@ void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^is
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         uint32_t zero = 0;
-        LPEventData(@"scanned", [NSData dataWithBytes:&zero length:4], generation);
-        LPToast(@"Allow Photos access in System Settings");
+        [target dispatchData:@"scanned" data:[NSData dataWithBytes:&zero length:4] number:generation];
+        LPRunOnHost(target, ^BOOL { LPToast(@"Allow Photos access in System Settings"); return YES; });
     });
 }
 
@@ -244,18 +261,19 @@ LPImage *LPPhotoDecode(NSString *uri, BOOL full) {
     opts.networkAccessAllowed = YES;
     opts.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
 
-    if (!full) {
+    if (!full || asset.mediaType == PHAssetMediaTypeVideo) {
         opts.resizeMode = PHImageRequestOptionsResizeModeFast;
-        [PHImageManager.defaultManager requestImageForAsset:asset
-                                                 targetSize:CGSizeMake(360, 360)
-                                                contentMode:PHImageContentModeAspectFit
-                                                    options:opts
+        CGSize sz = full ? CGSizeMake(MAX(1024, asset.pixelWidth), MAX(1024, asset.pixelHeight)) : CGSizeMake(360, 360);
+        [PHImageManager.defaultManager requestImageForAsset:asset targetSize:sz
+                                                contentMode:PHImageContentModeAspectFit options:opts
                                               resultHandler:^(NSImage *img, NSDictionary *info) {
             if (!img) return;
             LPImage *out = [LPImage new];
             out.image = img;
             out.pixels = (asset.pixelWidth > 0 && asset.pixelHeight > 0) ?
                 NSMakeSize(asset.pixelWidth, asset.pixelHeight) : img.size;
+            out.isVideo = (asset.mediaType == PHAssetMediaTypeVideo);
+            out.duration = asset.duration;
             result = out;
         }];
         return result;
@@ -270,21 +288,63 @@ LPImage *LPPhotoDecode(NSString *uri, BOOL full) {
     return result;
 }
 
+void LPPhotoRequestPlayerItem(NSString *uri, void (^completion)(AVPlayerItem *item)) {
+    PHAsset *asset = AssetForURI(uri);
+    if (!asset || asset.mediaType != PHAssetMediaTypeVideo) { completion(nil); return; }
+    PHVideoRequestOptions *opts = [PHVideoRequestOptions new];
+    opts.networkAccessAllowed = YES;
+    opts.deliveryMode = PHVideoRequestOptionsDeliveryModeAutomatic;
+    [PHImageManager.defaultManager requestPlayerItemForVideo:asset options:opts
+                                               resultHandler:^(AVPlayerItem *item, NSDictionary *info) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(item); });
+    }];
+}
+
+void LPPhotoRequestLiveVideo(NSString *uri, void (^completion)(AVPlayerItem *item)) {
+    PHAsset *asset = AssetForURI(uri);
+    if (!asset || !(asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive)) { completion(nil); return; }
+    PHAssetResource *paired = nil;
+    for (PHAssetResource *r in [PHAssetResource assetResourcesForAsset:asset]) {
+        if (r.type == PHAssetResourceTypePairedVideo || r.type == PHAssetResourceTypeFullSizePairedVideo) {
+            paired = r;
+            if (r.type == PHAssetResourceTypeFullSizePairedVideo) break;
+        }
+    }
+    if (!paired) { completion(nil); return; }
+    NSURL *tmp = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+                                         [NSString stringWithFormat:@"loupe-live-%@.mov", NSUUID.UUID.UUIDString]]];
+    PHAssetResourceRequestOptions *opts = [PHAssetResourceRequestOptions new];
+    opts.networkAccessAllowed = YES;
+    [PHAssetResourceManager.defaultManager writeDataForAssetResource:paired toFile:tmp options:opts
+                                                   completionHandler:^(NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err) {
+                [NSFileManager.defaultManager removeItemAtURL:tmp error:nil];
+                completion(nil);
+                return;
+            }
+            completion([AVPlayerItem playerItemWithURL:tmp]);
+        });
+    }];
+}
+
 NSData *LPPhotoMetadata(NSString *uri) {
     PHAsset *asset = AssetForURI(uri);
     if (!asset) return [NSData data];
     __block NSData *rawData = nil;
     __block NSString *uti = nil;
-    PHImageRequestOptions *opts = [PHImageRequestOptions new];
-    opts.synchronous = YES;
-    opts.networkAccessAllowed = YES;
-    opts.version = PHImageRequestOptionsVersionCurrent;
-    opts.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
-    [PHImageManager.defaultManager requestImageDataAndOrientationForAsset:asset options:opts
-        resultHandler:^(NSData *data, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
-        rawData = data;
-        uti = dataUTI;
-    }];
+    if (asset.mediaType == PHAssetMediaTypeImage) {
+        PHImageRequestOptions *opts = [PHImageRequestOptions new];
+        opts.synchronous = YES;
+        opts.networkAccessAllowed = YES;
+        opts.version = PHImageRequestOptionsVersionCurrent;
+        opts.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+        [PHImageManager.defaultManager requestImageDataAndOrientationForAsset:asset options:opts
+            resultHandler:^(NSData *data, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+            rawData = data;
+            uti = dataUTI;
+        }];
+    }
     NSString *name = LPPhotoTitle(uri, YES);
     CLLocation *loc = asset.location;
     return LPPackPhotoMetadata(uri, name, rawData, uti,
@@ -294,36 +354,42 @@ NSData *LPPhotoMetadata(NSString *uri) {
 }
 
 void LPPhotoCopy(NSString *uri) {
-    LPImage *cached = [host.images cached:uri full:YES];
+    LPHost *target = host;
+    LPImage *cached = [target.images cached:uri full:YES];
     void (^writeImage)(NSImage *) = ^(NSImage *img) {
-        if (!img) { LPToast(@"Couldn’t copy photo"); return; }
-        NSData *tiff = img.TIFFRepresentation;
-        if (!tiff) { LPToast(@"Couldn’t copy photo"); return; }
-        NSPasteboard *pb = NSPasteboard.generalPasteboard;
-        [pb clearContents];
-        [pb setData:tiff forType:NSPasteboardTypeTIFF];
-        LPToast(@"Copied");
+        LPRunOnHost(target, ^BOOL {
+            if (!img) { LPToast(@"Couldn’t copy photo"); return YES; }
+            NSData *tiff = img.TIFFRepresentation;
+            if (!tiff) { LPToast(@"Couldn’t copy photo"); return YES; }
+            NSPasteboard *pb = NSPasteboard.generalPasteboard;
+            [pb clearContents];
+            [pb setData:tiff forType:NSPasteboardTypeTIFF];
+            LPToast(@"Copied");
+            return YES;
+        });
     };
     if (cached.image) { writeImage(cached.image); return; }
-    [host.images request:uri full:YES priority:NSOperationQueuePriorityVeryHigh completion:^(LPImage *img) {
+    [target.images request:uri full:YES priority:NSOperationQueuePriorityVeryHigh completion:^(LPImage *img) {
         writeImage(img.image);
     }];
 }
 
 void LPPhotoShare(NSString *uri, NSView *anchor) {
+    LPHost *target = host;
     void (^present)(NSImage *) = ^(NSImage *img) {
         if (!img) return;
         NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:@[img]];
         [picker showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSRectEdgeMinY];
     };
-    LPImage *cached = [host.images cached:uri full:YES];
+    LPImage *cached = [target.images cached:uri full:YES];
     if (cached.image) { present(cached.image); return; }
-    [host.images request:uri full:YES priority:NSOperationQueuePriorityVeryHigh completion:^(LPImage *img) {
+    [target.images request:uri full:YES priority:NSOperationQueuePriorityVeryHigh completion:^(LPImage *img) {
         present(img.image);
     }];
 }
 
 void LPPhotoDelete(NSString *uri) {
+    LPHost *target = host;
     PHAsset *asset = AssetForURI(uri);
     if (!asset) return;
     [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
@@ -331,40 +397,69 @@ void LPPhotoDelete(NSString *uri) {
     } completionHandler:^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (success) {
-                [host.images invalidate:uri];
-                LPEvent(@"changed", @"", 0);
-                LPToast(@"Moved to Recently Deleted in Photos");
+                [target.images invalidate:uri];
+                [target dispatch:@"changed" value:@"" number:0];
+                LPRunOnHost(target, ^BOOL { LPToast(@"Moved to Recently Deleted in Photos"); return YES; });
             }
         });
     }];
 }
 
+void LPPhotoToggleFavorite(NSString *uri) {
+    LPHost *target = host;
+    PHAsset *asset = AssetForURI(uri);
+    if (!asset) return;
+    BOOL nextFav = !asset.isFavorite;
+    NSString *key = uri.lastPathComponent;
+    [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
+        PHAssetChangeRequest *req = [PHAssetChangeRequest changeRequestForAsset:asset];
+        req.favorite = nextFav;
+    } completionHandler:^(BOOL success, NSError *error) {
+        if (!success) return;
+        PHAsset *refreshed = [PHAsset fetchAssetsWithLocalIdentifiers:@[DecodeID(key)] options:nil].firstObject;
+        if (refreshed) {
+            EnsureCaches();
+            os_unfair_lock_lock(&photoLock);
+            assetCache[key] = refreshed;
+            os_unfair_lock_unlock(&photoLock);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPRunOnHost(target, ^BOOL {
+                LPToast(nextFav ? @"Added to Favorites" : @"Removed from Favorites");
+                return YES;
+            });
+            [target dispatch:@"sync" value:@"" number:0];
+        });
+    }];
+}
+
 @interface LPPhotoObserver : NSObject <PHPhotoLibraryChangeObserver>
+@property (weak) LPHost *target;
 @end
-static LPPhotoObserver *photoObserver;
 @implementation LPPhotoObserver
 - (void)photoLibraryDidChange:(PHChange *)changeInstance {
+    LPHost *t = _target;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (photoObserver) LPEvent(@"changed", @"", 0);
+        if (t && t.photoObserver == self) [t dispatch:@"changed" value:@"" number:0];
     });
 }
 @end
 
-void LPPhotoWatch(void) {
-    if (photoObserver || !IsAuthorized()) return;
-    photoObserver = [LPPhotoObserver new];
-    [PHPhotoLibrary.sharedPhotoLibrary registerChangeObserver:photoObserver];
+void LPPhotoWatchHost(LPHost *target) {
+    if (!target || target.photoObserver || !IsAuthorized()) return;
+    LPPhotoObserver *obs = [LPPhotoObserver new];
+    obs.target = target;
+    target.photoObserver = obs;
+    [PHPhotoLibrary.sharedPhotoLibrary registerChangeObserver:obs];
 }
 
-void LPPhotoStopWatch(void) {
-    if (!photoObserver) return;
-    [PHPhotoLibrary.sharedPhotoLibrary unregisterChangeObserver:photoObserver];
-    photoObserver = nil;
+void LPPhotoStopWatchHost(LPHost *target) {
+    if (!target || !target.photoObserver) return;
+    [PHPhotoLibrary.sharedPhotoLibrary unregisterChangeObserver:target.photoObserver];
+    target.photoObserver = nil;
 }
 
 void LPPhotoPopulateMenu(NSMenu *menu) {
-    // Keep the static top items (All Photos, Favorites, Screenshots) and append
-    // user albums only once Photos permission has already been granted.
     while (menu.numberOfItems > 3) [menu removeItemAtIndex:menu.numberOfItems - 1];
     if (!IsAuthorized()) return;
     PHFetchOptions *opts = [PHFetchOptions new];
@@ -379,7 +474,8 @@ void LPPhotoPopulateMenu(NSMenu *menu) {
     for (PHAssetCollection *col in albums) {
         if (!col.localizedTitle.length) continue;
         PHFetchOptions *countOpts = [PHFetchOptions new];
-        countOpts.predicate = [NSPredicate predicateWithFormat:@"mediaType == %d", PHAssetMediaTypeImage];
+        countOpts.predicate = [NSPredicate predicateWithFormat:@"mediaType == %d OR mediaType == %d",
+                               PHAssetMediaTypeImage, PHAssetMediaTypeVideo];
         countOpts.fetchLimit = 1;
         if (![PHAsset fetchAssetsInAssetCollection:col options:countOpts].count) continue;
         if (!addedSep) { [menu addItem:NSMenuItem.separatorItem]; addedSep = YES; }
@@ -390,7 +486,7 @@ void LPPhotoPopulateMenu(NSMenu *menu) {
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:col.localizedTitle action:@selector(send:) keyEquivalent:@""];
         item.identifier = @"photos";
         item.representedObject = [@"ph://album/" stringByAppendingString:key];
-        item.target = host;
+        item.target = appDelegate;
         [menu addItem:item];
     }
 }

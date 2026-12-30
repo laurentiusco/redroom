@@ -27,7 +27,7 @@ static void CheckWindow(NSURL *folder) {
     NSURL *second = [folder URLByAppendingPathComponent:@"photo10.png"];
     NSURL *nested = [folder URLByAppendingPathComponent:@"Trip/nested.png"];
     CHECK(host.window.contentView != nil);
-    CHECK(host.window.toolbar.items.count == 8);
+    CHECK(host.window.toolbar.items.count == 9);
     CHECK(host.pane.canvas.bounds.size.width > 100);
     CHECK(host.table.bounds.size.width >= 100);
     CHECK(host.inspector.collapsed);
@@ -46,16 +46,55 @@ static void CheckWindow(NSURL *folder) {
     CHECK(LPEvent(@"info", @"", 0));
     CHECK(!host.inspector.collapsed);
     CHECK(LPEvent(@"right", @"", 0));
-    CHECK([host.commands[@"undo"].title isEqual:@"Undo Rotate"]);
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo Rotate"]);
     WAIT_FOR([host.window.subtitle containsString:@"480 × 800"] && [host.info.string containsString:@"480 × 800"]);
     CHECK(LPEvent(@"undo", @"", 0));
-    CHECK([host.commands[@"undo"].title isEqual:@"Undo"]);
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo"]);
     WAIT_FOR([host.window.subtitle containsString:@"800 × 480"]);
+
+    // Lock zoom preserves magnification when stepping to the next photo
     CHECK(LPEvent(@"100", @"", 0));
     WAIT_FOR(fabs(host.window.backingScaleFactor * host.pane.canvas.magnification - 1.0) < 0.001);
+    CHECK(LPEvent(@"lockZoom", @"", 0));
+    CHECK(host.pane.canvas.zoomLocked);
+    CHECK(LPEvent(@"next", @"", 0));
+    WAIT_FOR([host.pane.canvas.path.lastPathComponent isEqual:@"photo10.png"]);
+    CHECK(fabs(host.window.backingScaleFactor * host.pane.canvas.magnification - 1.0) < 0.01);
+    CHECK(LPEvent(@"lockZoom", @"", 0));
+    CHECK(!host.pane.canvas.zoomLocked);
+    CHECK(LPEvent(@"first", @"", 0));
 
+    // Background cycle, HUD overlay, Grid view, Search filter, Reverse sort
+    CHECK(LPEvent(@"cycleBg", @"", 0));
+    CHECK([host.pane.backgroundMode isEqual:@"black"]);
+    CHECK(LPEvent(@"bgChecker", @"", 0));
+    CHECK([host.pane.backgroundMode isEqual:@"checker"]);
+    CHECK(LPEvent(@"bgDark", @"", 0));
+
+    CHECK(LPEvent(@"hud", @"", 0));
+    CHECK(host.pane.hudVisible);
+    WAIT_FOR(host.pane.hud.stringValue.length > 0);
+    CHECK(LPEvent(@"hud", @"", 0));
+
+    CHECK(LPEvent(@"grid", @"", 0));
+    CHECK(host.pane.gridVisible && !host.pane.grid.hidden);
+    CHECK(LPEvent(@"openSelected", @"", 0));
+    CHECK(!host.pane.gridVisible && host.pane.grid.hidden);
+
+    CHECK(LPEvent(@"filter", @"trip", 0));
+    CHECK(host.table.photoCount == 1);
+    CHECK([host.window.title isEqual:@"nested.png"]);
+    CHECK(LPEvent(@"filter", @"", 0));
+    CHECK(host.table.photoCount == 3);
+
+    CHECK(LPEvent(@"reverse", @"", 0));
+    CHECK([host.table.rows.lastObject isEqual:first.path.stringByStandardizingPath]);
+    CHECK(LPEvent(@"reverse", @"", 0));
+    CHECK(LPEvent(@"first", @"", 0));
+
+    // Trash & undo
     CHECK(LPEvent(@"trash", @"", 0));
-    CHECK([host.commands[@"undo"].title isEqual:@"Undo Move to Trash"]);
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo Move to Trash"]);
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:first.path]);
     CHECK([host.window.title isEqual:@"photo10.png"]);
     CHECK(LPEvent(@"undo", @"", 0));
@@ -67,6 +106,17 @@ static void CheckWindow(NSURL *folder) {
     CHECK([host.window.title isEqual:@"photo2.jpg"]);
     CHECK(LPEvent(@"recursive", @"", 0));
     WAIT_FOR(host.table.photoCount == 3);
+
+    // Multi-window creation & teardown
+    CHECK(appDelegate.windows.count == 1);
+    LPHost *primary = host;
+    CHECK(LPEvent(@"newWindow", @"", 0));
+    CHECK(appDelegate.windows.count == 2);
+    LPHost *secondWin = appDelegate.windows.lastObject;
+    [secondWin.window close];
+    CHECK(appDelegate.windows.count == 1);
+    host = primary;
+    appDelegate.active = primary;
 
     // A single file shows siblings. A later Finder selection wins over a
     // pending scan, and a folder refresh preserves the current path.
@@ -92,13 +142,22 @@ uint8_t loupe_smoke(uint64_t handle) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        appDelegate = [LPApp new];
+        appDelegate.windows = [NSMutableArray array];
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"includeSubfolders"];
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"sidebarCollapsed"];
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"sortDescending"];
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"showHud"];
+        [NSUserDefaults.standardUserDefaults setObject:@"dark" forKey:@"background"];
         host = [LPHost new];
         host.handle = handle;
-        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"includeSubfolders"];
-        [host prepareWindow];
+        [appDelegate.windows addObject:host];
+        appDelegate.active = host;
+        [host prepareWindow:YES];
         [host.window.contentView layoutSubtreeIfNeeded];
         CheckWindow([NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments.lastObject]);
-        LPStopWatch();
+        [host stopWatch];
+        appDelegate = nil;
         host = nil;
         fprintf(stderr, "Loupe window checks passed\n");
     }

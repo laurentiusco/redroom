@@ -10,16 +10,47 @@ priv fn parse_interval(raw: str) -> i64 {
     }
 }
 
-priv fn configure(mut v: Viewer) needs { Mac } {
+priv fn parse_bg(raw: str) -> str {
+    match raw {
+        "black" | "light" | "checker" => raw.clone(),
+        _ => "dark",
+    }
+}
+
+priv fn next_bg(current: str) -> str {
+    match current {
+        "dark" => "black",
+        "black" => "light",
+        "light" => "checker",
+        _ => "dark",
+    }
+}
+
+priv fn bg_label(bg: str) -> str {
+    match bg {
+        "black" => "Black",
+        "light" => "Light",
+        "checker" => "Checkerboard",
+        _ => "Dark",
+    }
+}
+
+priv fn configure(mut v: Viewer, build_menus: bool) needs { Mac } {
     v.recursive = preference("includeSubfolders") != "0"
     v.order = sort_order(preference("sortOrder"))
+    v.descending = preference("sortDescending") == "1"
+    v.background = parse_bg(preference("background"))
+    v.hud = preference("showHud") == "1"
     v.seconds = parse_interval(preference("slideshowInterval"))
     let recent = decode_paths(preference_bytes("recents"))
     for folder in recent {
         if Mac.kind(folder) == 2 { v.recents.push(folder.clone()) }
     }
-    menu_bar()
-    recent_menu(v.recents)
+    if build_menus { menu_bar() }
+    toolbar()
+    if build_menus { recent_menu(v.recents) }
+    Mac.action("bg", v.background)
+    Mac.action("hud", if v.hud { "1" } else { "0" })
     controls(v)
 }
 
@@ -36,10 +67,19 @@ priv fn restore_session(mut v: Viewer) needs { Mac } {
     }
 }
 
+priv fn set_background(mut v: Viewer, bg: str, announce: bool) needs { Mac } {
+    v.background = bg.clone()
+    Mac.save("background", v.background)
+    Mac.action("bg", v.background)
+    if announce { Mac.toast("Background · ${bg_label(v.background)}") }
+    controls(v)
+}
+
 priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs { Mac } {
     let i = v.album.index.to_i64()
     match cmd {
-        "configure" => configure(mut v),
+        "configure" => configure(mut v, number == 0),
+        "sync" => controls(v),
         "restore" => restore_session(mut v),
         "open" => open_paths(mut v, decode_paths(data), ""),
         "photosAll" => open_photos(mut v, "ph://all", ""),
@@ -54,6 +94,11 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         "decoded" | "preview" => image_ready(mut v, cmd, std.bytes.to_str(data) ?? "", number),
         "changed" => refresh_album(mut v),
         "metadata" => inspect(v, data, number),
+        "filter" => apply_filter(mut v, std.bytes.to_str(data) ?? ""),
+        "renamed" => {
+            let pair = decode_paths(data)
+            if pair.len() == 2 { handle_renamed(mut v, pair[0].clone(), pair[1].clone()) }
+        },
         "next" => navigate(mut v, i + 1, false),
         "previous" => navigate(mut v, i - 1, false),
         "first" => navigate(mut v, 0, false),
@@ -61,9 +106,36 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         "select" => {
             if number >= 0 && number.to_u64() < v.album.items.len() { navigate(mut v, number, false) }
         },
+        "openSelected" => {
+            if !v.grid { return false }
+            set_grid(mut v, false)
+        },
         "tick" => if v.playing { navigate(mut v, i + 1, true) },
         "play" => play(mut v, !v.playing),
-        "escape" => if v.playing { play(mut v, false) } else { Mac.action("exitFullscreen", "") },
+        "grid" => set_grid(mut v, !v.grid),
+        "hud" => {
+            v.hud = !v.hud
+            Mac.save("showHud", if v.hud { "1" } else { "0" })
+            Mac.action("hud", if v.hud { "1" } else { "0" })
+            update_info(mut v)
+            controls(v)
+        },
+        "lockZoom" => {
+            v.lock_zoom = !v.lock_zoom
+            Mac.action("lockZoom", if v.lock_zoom { "1" } else { "0" })
+            Mac.toast(if v.lock_zoom { "Zoom locked" } else { "Zoom unlocked" })
+            controls(v)
+        },
+        "bgDark" => set_background(mut v, "dark", false),
+        "bgBlack" => set_background(mut v, "black", false),
+        "bgLight" => set_background(mut v, "light", false),
+        "bgChecker" => set_background(mut v, "checker", false),
+        "cycleBg" => set_background(mut v, next_bg(v.background), true),
+        "escape" => {
+            if v.playing { play(mut v, false) }
+            else if v.grid { set_grid(mut v, false) }
+            else { Mac.action("exitFullscreen", "") }
+        },
         "time2" | "time3" | "time5" | "time10" => {
             v.seconds = parse_interval(cmd[4..cmd.len()])
             Mac.save("slideshowInterval", "${v.seconds}")
@@ -91,13 +163,20 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
             let keep = v.album.current()
             resort(mut v, keep, 0)
         },
+        "reverse" => {
+            v.descending = !v.descending
+            Mac.save("sortDescending", if v.descending { "1" } else { "0" })
+            let keep = v.album.current()
+            resort(mut v, keep, 0)
+        },
         "clear" => {
             v.recents.clear()
             Mac.save("recents", "")
             recent_menu(v.recents)
         },
         "undo" => undo(mut v),
-        "left" | "right" | "trash" | "copy" | "reveal" | "share" => {
+        "left" | "right" | "trash" | "copy" | "reveal" | "share" | "favorite" |
+        "rename" | "copyTo" | "moveTo" | "print" => {
             let value = if data.is_empty() { "" } else { std.bytes.to_str(data) ?? "" }
             let path = if value.is_empty() { v.album.current() } else { value.clone() }
             if path.is_empty() || (!value.is_empty() && v.album.find(path).is_none()) { return true }
@@ -108,7 +187,7 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
             }
         },
         "zoomIn" | "zoomOut" | "fit" | "25" | "50" | "100" | "200" | "400" |
-        "sidebar" | "fullscreen" | "openPanel" => Mac.action(cmd, ""),
+        "sidebar" | "fullscreen" | "openPanel" | "newWindow" | "search" => Mac.action(cmd, ""),
         _ => {
             if !cmd.starts_with("recent") || cmd.len() != 7 { return false }
             let digit = cmd.byte(6)
@@ -121,6 +200,17 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         },
     }
     true
+}
+
+@export("loupe_new_viewer")
+pub fn new_viewer() -> u64 {
+    let .Ok(handle) = std.hot.try_box_new(Viewer {}) else { return 0 }
+    handle
+}
+
+@export("loupe_drop_viewer")
+pub fn drop_viewer(handle: u64) {
+    let _ = std.hot.try_box_drop<Viewer>(handle)
 }
 
 // AppKit serializes callbacks on the main thread. Keep the owning Blood state
@@ -140,7 +230,8 @@ pub fn event(handle: u64, action: [u8], data: [u8], number: i64) -> bool {
 }
 
 pub fn main() -> u8 {
-    let .Ok(handle) = std.hot.try_box_new(Viewer {}) else { return 1 }
-    defer { let _ = std.hot.try_box_drop<Viewer>(handle) }
+    let handle = new_viewer()
+    if handle == 0 { return 1 }
+    defer { drop_viewer(handle) }
     provide { Mac } { Mac.run(handle) }
 }

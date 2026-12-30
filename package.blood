@@ -6,14 +6,15 @@ Package {
         symbols: ["loupe_*"]
         macos: Link {
             c_sources: [
-                "macos/App.m", "macos/Canvas.m", "macos/Images.m", "macos/Menus.m",
-                "macos/Photos.m", "macos/Platform.m", "macos/Sidebar.m", "macos/Window.m",
+                "macos/App.m", "macos/Canvas.m", "macos/Grid.m", "macos/Images.m",
+                "macos/Menus.m", "macos/Photos.m", "macos/Platform.m", "macos/Sidebar.m",
+                "macos/Window.m",
             ]
             c_flags: ["-fobjc-arc", "-Oz"]
             frameworks: [
                 "AppKit", "Foundation", "ImageIO", "CoreGraphics",
                 "CoreServices", "QuartzCore", "UniformTypeIdentifiers",
-                "Photos", "CoreLocation",
+                "Photos", "CoreLocation", "AVFoundation", "AVKit", "CoreMedia",
             ]
         }
     }

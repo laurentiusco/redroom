@@ -152,11 +152,21 @@ priv fn info_row(label: str, text: str) needs { Mac } {
 }
 
 priv fn inspect(v: Viewer, data: [u8], ticket: i64) needs { Mac } {
-    if !v.info || ticket != v.ticket { return }
+    if (!v.info && !v.hud) || ticket != v.ticket { return }
     let .Some(meta) = decode_metadata(data) else { return }
     if meta.path != v.album.current() { return }
+    let display_name = if meta.name.is_empty() { file_name(meta.path) } else { meta.name.clone() }
+    let settings = exposure(meta)
+    if v.hud {
+        let hud = std.bytes.Bytes.with_capacity(96)
+        push_part(mut hud, display_name)
+        if meta.width > 0 && meta.height > 0 { push_part(mut hud, "${meta.width} × ${meta.height}") }
+        if !settings.is_empty() { push_part(mut hud, settings) }
+        Mac.info("hud", std.bytes.Bytes.into_str(move hud) ?? "")
+    }
+    if !v.info { return }
     Mac.info("section", "File")
-    info_row("Name", if meta.name.is_empty() { file_name(meta.path) } else { meta.name })
+    info_row("Name", display_name)
     info_row("Kind", meta.kind)
     if meta.width > 0 && meta.height > 0 {
         let size = "${meta.width} × ${meta.height}"
@@ -169,7 +179,6 @@ priv fn inspect(v: Viewer, data: [u8], ticket: i64) needs { Mac } {
     info_row("Created", meta.created)
     info_row("Modified", meta.modified)
     let device = camera(meta)
-    let settings = exposure(meta)
     let location = coordinates(meta)
     if !meta.taken.is_empty() || !device.is_empty() || !meta.lens.is_empty() || !settings.is_empty() || meta.gps {
         Mac.info("section", "Capture")
@@ -184,8 +193,8 @@ priv fn inspect(v: Viewer, data: [u8], ticket: i64) needs { Mac } {
 
 priv fn update_info(mut v: Viewer) needs { Mac } {
     v.ticket += 1
-    if !v.info { return }
     let path = v.album.current()
-    Mac.info("clear", if path.is_empty() { "No Photo" } else { "" })
-    if !path.is_empty() { Mac.metadata(path, v.ticket) }
+    if v.info { Mac.info("clear", if path.is_empty() { "No Photo" } else { "" }) }
+    if v.hud && path.is_empty() { Mac.info("hud", "") }
+    if (v.info || v.hud) && !path.is_empty() { Mac.metadata(path, v.ticket) }
 }

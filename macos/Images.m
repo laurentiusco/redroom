@@ -1,9 +1,17 @@
-#import "Host.h"
+#import "Window.h"
+#import <CoreMedia/CoreMedia.h>
 
 @implementation LPImage
 @end
 
 #define KEY(name) ((__bridge NSString *)kCGImageProperty##name)
+
+NSString *LPFormatDuration(double seconds) {
+    NSInteger total = (NSInteger)llround(MAX(0, seconds));
+    NSInteger m = total / 60, s = total % 60;
+    if (m >= 60) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)(m / 60), (long)(m % 60), (long)s];
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)m, (long)s];
+}
 
 static NSSize Dimensions(NSDictionary *props, NSInteger *outTag) {
     CGFloat w = [props[KEY(PixelWidth)] doubleValue], h = [props[KEY(PixelHeight)] doubleValue];
@@ -21,6 +29,18 @@ static CGImageSourceRef Source(NSURL *url) {
     return CGImageSourceCreateWithURL((__bridge CFURLRef)url, options);
 }
 
+static double FrameDelay(CGImageSourceRef src, size_t idx) {
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, idx, NULL));
+    NSDictionary *webp = props[KEY(WebPDictionary)];
+    NSDictionary *png = props[KEY(PNGDictionary)];
+    NSDictionary *gif = props[KEY(GIFDictionary)];
+    NSNumber *d = webp[KEY(WebPUnclampedDelayTime)] ?: webp[KEY(WebPDelayTime)]
+               ?: png[KEY(APNGUnclampedDelayTime)] ?: png[KEY(APNGDelayTime)]
+               ?: gif[KEY(GIFUnclampedDelayTime)] ?: gif[KEY(GIFDelayTime)];
+    double v = d ? d.doubleValue : 0.1;
+    return v >= 0.02 ? v : 0.1;
+}
+
 static LPImage *DecodeSource(CGImageSourceRef src, NSURL *url, NSData *data, NSString *hintUTI, BOOL full) {
     LPImage *result = [LPImage new];
     if (src) {
@@ -29,28 +49,62 @@ static LPImage *DecodeSource(CGImageSourceRef src, NSURL *url, NSData *data, NSS
         result.pixels = Dimensions(props, &tag);
         NSString *uti = (__bridge NSString *)CGImageSourceGetType(src) ?: hintUTI;
         UTType *type = uti ? [UTType typeWithIdentifier:uti] : nil;
-        if (full && [type isEqual:UTTypeGIF] && CGImageSourceGetCount(src) > 1) {
+        size_t count = CGImageSourceGetCount(src);
+        if (full && count > 1 && [type isEqual:UTTypeGIF]) {
             result.image = url ? [[NSImage alloc] initWithContentsOfURL:url] : [[NSImage alloc] initWithData:data];
+        } else if (full && count > 1 && ([type isEqual:UTTypeWebP] || [type isEqual:UTTypePNG])) {
+            size_t cap = MIN(count, (size_t)240);
+            NSMutableArray<NSImage *> *frames = [NSMutableArray arrayWithCapacity:cap];
+            NSMutableArray<NSNumber *> *delays = [NSMutableArray arrayWithCapacity:cap];
+            NSDictionary *opts = @{(__bridge id)kCGImageSourceShouldCacheImmediately: @YES};
+            for (size_t i = 0; i < cap; i++) {
+                CGImageRef cg = CGImageSourceCreateImageAtIndex(src, i, (__bridge CFDictionaryRef)opts);
+                if (!cg) continue;
+                NSSize px = NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg));
+                [frames addObject:[[NSImage alloc] initWithCGImage:cg size:px]];
+                [delays addObject:@(FrameDelay(src, i))];
+                if (i == 0) result.pixels = px;
+                CGImageRelease(cg);
+            }
+            if (frames.count) {
+                result.image = frames[0];
+                if (frames.count > 1) {
+                    result.frames = frames;
+                    result.delays = delays;
+                }
+            }
         } else if (result.pixels.width > 0 && result.pixels.height > 0) {
             CGImageRef cg = NULL;
             if (full && tag <= 1) {
-                static CFDictionaryRef directOpts;
+                // Direct decode with HDR request preserves Gain Map / PQ / HLG on XDR displays
+                // while decoding SDR images at full speed without resampling.
+                static CFDictionaryRef hdrOpts, directOpts;
                 static dispatch_once_t once;
                 dispatch_once(&once, ^{
+                    hdrOpts = CFBridgingRetain(@{
+                        (__bridge id)kCGImageSourceShouldCacheImmediately: @YES,
+                        (__bridge id)kCGImageSourceDecodeRequest: (__bridge id)kCGImageSourceDecodeToHDR,
+                    });
                     directOpts = CFBridgingRetain(@{(__bridge id)kCGImageSourceShouldCacheImmediately: @YES});
                 });
-                cg = CGImageSourceCreateImageAtIndex(src, 0, directOpts);
+                cg = CGImageSourceCreateImageAtIndex(src, 0, hdrOpts);
+                if (!cg) cg = CGImageSourceCreateImageAtIndex(src, 0, directOpts);
             }
             if (!cg) {
                 BOOL embedded = !full && [type conformsToType:UTTypeRAWImage];
                 CFStringRef key = embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent :
                                              kCGImageSourceCreateThumbnailFromImageAlways;
                 CGFloat size = full ? MAX(result.pixels.width, result.pixels.height) : 360;
-                NSDictionary *options = @{(__bridge id)key: @YES,
+                NSMutableDictionary *options = [@{(__bridge id)key: @YES,
                     (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
                     (__bridge id)kCGImageSourceShouldCacheImmediately: @YES,
-                    (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(size)};
+                    (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(size)} mutableCopy];
+                if (full) options[(__bridge id)kCGImageSourceDecodeRequest] = (__bridge id)kCGImageSourceDecodeToHDR;
                 cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)options);
+                if (!cg && full) {
+                    [options removeObjectForKey:(__bridge id)kCGImageSourceDecodeRequest];
+                    cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)options);
+                }
             }
             if (cg) {
                 NSSize pixels = NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg));
@@ -82,8 +136,27 @@ LPImage *LPDecodeData(NSData *data, NSString *uti) {
     return res;
 }
 
+static LPImage *DecodeVideoThumb(NSURL *url) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(360, 360);
+    CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600) actualTime:NULL error:nil];
+    if (!cg) cg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:nil];
+    if (!cg) return nil;
+    LPImage *res = [LPImage new];
+    NSSize px = NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg));
+    res.image = [[NSImage alloc] initWithCGImage:cg size:px];
+    res.pixels = px;
+    res.isVideo = YES;
+    res.duration = CMTimeGetSeconds(asset.duration);
+    CGImageRelease(cg);
+    return res;
+}
+
 static LPImage *Decode(NSString *path, BOOL full) {
     if (LPIsPhotoURI(path)) return LPPhotoDecode(path, full);
+    if (LPIsVideoPath(path)) return DecodeVideoThumb([NSURL fileURLWithPath:path]);
     NSURL *url = [NSURL fileURLWithPath:path];
     CGImageSourceRef src = Source(url);
     LPImage *result = DecodeSource(src, url, nil, nil, full);
@@ -98,7 +171,7 @@ static LPImage *Decode(NSString *path, BOOL full) {
 @implementation LPRequest
 @end
 
-// Separate queues prevent sidebar thumbnail floods from stalling full-res
+// Separate queues prevent sidebar/grid thumbnail floods from stalling full-res
 // decodes for the active photo. Stale operations are canceled before decode.
 @implementation LPImages {
     NSCache<NSString *, LPImage *> *_thumbs;
@@ -211,6 +284,41 @@ static LPImage *Decode(NSString *path, BOOL full) {
 }
 @end
 
+void LPComputeHistogram(NSImage *image, void (^completion)(NSData *bins)) {
+    if (!image) { completion(nil); return; }
+    CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!cg) { completion(nil); return; }
+    CGImageRetain(cg);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        const int dim = 160;
+        uint8_t *rgba = calloc((size_t)(dim * dim * 4), 1);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(rgba, dim, dim, 8, dim * 4, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, dim, dim), cg);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+        CGImageRelease(cg);
+
+        uint32_t bins[4 * 256];
+        memset(bins, 0, sizeof(bins));
+        for (int i = 0; i < dim * dim; i++) {
+            uint8_t a = rgba[i * 4 + 3];
+            if (a < 8) continue;
+            uint8_t r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+            uint8_t l = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
+            bins[r]++;
+            bins[256 + g]++;
+            bins[512 + b]++;
+            bins[768 + l]++;
+        }
+        free(rgba);
+        NSData *data = [NSData dataWithBytes:bins length:sizeof(bins)];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(data); });
+    });
+}
+
 static void AppendStr(NSMutableData *buf, NSString *text) {
     const char *utf8 = text.length ? text.UTF8String : "";
     uint32_t len = text.length ? (uint32_t)strlen(utf8) : 0;
@@ -303,6 +411,14 @@ static NSData *Metadata(NSString *path) {
     NSDictionary *file = [url resourceValuesForKeys:@[NSURLLocalizedTypeDescriptionKey,
         NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey] error:nil];
     NSString *kind = file[NSURLLocalizedTypeDescriptionKey] ?: url.pathExtension.uppercaseString;
+    if (LPIsVideoPath(path)) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+        AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        CGSize nat = track ? CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform) : CGSizeZero;
+        return PackMetadata(path, @"", kind, nil, (NSUInteger)fabs(nat.width), (NSUInteger)fabs(nat.height),
+                            file[NSURLFileSizeKey], file[NSURLCreationDateKey], file[NSURLContentModificationDateKey],
+                            NO, 0.0, 0.0);
+    }
     CGImageSourceRef src = Source(url);
     NSDictionary *props = src ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL)) : nil;
     if (src) CFRelease(src);
@@ -318,11 +434,12 @@ void loupe_metadata(TEXT(file), int64_t ticket) {
         metaQueue = dispatch_queue_create("app.loupe.metadata",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     });
+    LPHost *target = host;
     NSString *path = STRING(file);
     dispatch_async(metaQueue, ^{
         @autoreleasepool {
             NSData *data = Metadata(path);
-            dispatch_async(dispatch_get_main_queue(), ^{ LPEventData(@"metadata", data, ticket); });
+            dispatch_async(dispatch_get_main_queue(), ^{ [target dispatchData:@"metadata" data:data number:ticket]; });
         }
     });
 }

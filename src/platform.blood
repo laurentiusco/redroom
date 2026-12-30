@@ -28,13 +28,22 @@ extern service Mac {
     fn toast(text: [u8]) = "loupe_toast"
     fn menu(parent: [u8], id: [u8], title: [u8], shortcut: [u8]) = "loupe_menu"
     fn tool(id: [u8], title: [u8], symbol: [u8]) = "loupe_tool"
-    fn controls(undo: [u8], playing: bool, recursive: bool, order: [u8], seconds: i64, info: bool) = "loupe_controls"
+    fn controls(undo: [u8], flags: u64, order: [u8], seconds: i64, bg: [u8]) = "loupe_controls"
     fn action(cmd: [u8], path: [u8]) = "loupe_action"
     fn timer(seconds: i64) = "loupe_timer"
     fn rotate(path: [u8], clockwise: bool) -> bool = "loupe_rotate"
     fn trash(path: [u8], mut destination: [u8]) -> u64 = "loupe_trash"
     fn restore(trashed: [u8], original: [u8]) -> bool = "loupe_restore"
 }
+
+// Bitmask flags passed to Mac.controls to keep the FFI compact.
+priv const CTRL_PLAYING: u64   = 1
+priv const CTRL_RECURSIVE: u64 = 2
+priv const CTRL_INFO: u64      = 4
+priv const CTRL_REVERSE: u64   = 8
+priv const CTRL_HUD: u64       = 16
+priv const CTRL_LOCK_ZOOM: u64 = 32
+priv const CTRL_GRID: u64      = 64
 
 priv fn preference_bytes(key: str) -> Vec<u8> needs { Mac } {
     let buffer = Vec.filled<u8>(1024, 0)

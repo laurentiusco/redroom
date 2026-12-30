@@ -3,6 +3,8 @@
 @interface LPThumb : NSImageView
 @property NSString *path;
 @property id pendingToken;
+@property (weak) LPHost *owner;
+@property NSTextField *badge;
 @end
 @implementation LPThumb
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -11,15 +13,37 @@
         self.layer.cornerRadius = 7;
         self.layer.borderColor = NSColor.controlAccentColor.CGColor;
         self.imageScaling = NSImageScaleProportionallyUpOrDown;
+        NSTextField *badge = [NSTextField labelWithString:@""];
+        badge.font = [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightSemibold];
+        badge.textColor = NSColor.whiteColor;
+        badge.alignment = NSTextAlignmentCenter;
+        badge.wantsLayer = YES;
+        badge.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.72].CGColor;
+        badge.layer.cornerRadius = 4;
+        badge.hidden = YES;
+        [self addSubview:badge];
+        self.badge = badge;
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
             owner:self userInfo:nil]];
     }
     return self;
 }
+- (void)layout {
+    [super layout];
+    if (!_badge.hidden) {
+        NSSize s = _badge.fittingSize;
+        CGFloat w = s.width + 8, h = s.height + 2;
+        _badge.frame = NSMakeRect(self.bounds.size.width - w - 5, 5, w, h);
+    }
+}
 - (void)mouseEntered:(NSEvent *)event { self.animator.alphaValue = 1; }
 - (void)mouseExited:(NSEvent *)event { self.animator.alphaValue = self.layer.borderWidth > 0 ? 1 : 0.8; }
-- (NSMenu *)menuForEvent:(NSEvent *)event { return LPContextMenu(self.path); }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    __block NSMenu *menu = nil;
+    LPRunOnHost(_owner, ^BOOL { menu = LPContextMenu(self.path); return YES; });
+    return menu;
+}
 @end
 
 @implementation LPSidebar {
@@ -112,6 +136,7 @@
     }
     LPThumb *thumb = [self makeViewWithIdentifier:@"photo" owner:self] ?: [LPThumb new];
     thumb.identifier = @"photo";
+    thumb.owner = _owner;
     if (thumb.pendingToken) {
         [_images cancelThumbnail:thumb.path token:thumb.pendingToken];
         thumb.pendingToken = nil;
@@ -123,9 +148,15 @@
     thumb.path = path;
     thumb.toolTip = LPIsPhotoURI(path) ? LPPhotoTitle(path, NO) : path.lastPathComponent;
     [thumb setAccessibilityLabel:thumb.toolTip];
+    thumb.badge.hidden = YES;
     LPImage *cached = [_images cached:path full:NO];
     if (cached) {
         thumb.image = cached.image;
+        if (cached.isVideo && cached.duration > 0) {
+            thumb.badge.stringValue = LPFormatDuration(cached.duration);
+            thumb.badge.hidden = NO;
+            thumb.needsLayout = YES;
+        }
         return thumb;
     }
     thumb.image = nil;
@@ -134,6 +165,11 @@
         if ([cell.path isEqual:path]) {
             cell.pendingToken = nil;
             cell.image = result.image;
+            if (result.isVideo && result.duration > 0) {
+                cell.badge.stringValue = LPFormatDuration(result.duration);
+                cell.badge.hidden = NO;
+                cell.needsLayout = YES;
+            }
         }
     }];
     return thumb;
@@ -148,7 +184,7 @@
         uint32_t v = _photoRows[mid];
         if (v < (uint32_t)row) lo = mid + 1;
         else if (v > (uint32_t)row) hi = mid;
-        else { LPEvent(@"select", @"", (int64_t)mid); return; }
+        else { [_owner dispatch:@"select" value:@"" number:(int64_t)mid]; return; }
     }
 }
 - (void)selectPhoto:(NSUInteger)index {
@@ -185,15 +221,18 @@ void loupe_end_rows(TEXT(footer)) {
     }
     host.table.footer.stringValue = text;
     [host.table reloadData];
+    [host.pane.grid reloadFromRows:host.table.rows photoCount:host.table.photoCount];
 }
 void loupe_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
-    NSString *t = STRING(title);
-    if (LPIsPhotoURI(t)) t = LPPhotoTitle(t, YES);
-    host.window.title = t;
+    NSString *raw = STRING(title);
+    BOOL isLive = LPIsPhotoURI(raw) && LPPhotoIsLive(raw);
+    host.window.title = LPIsPhotoURI(raw) ? LPPhotoTitle(raw, YES) : raw;
     host.subtitle = STRING(subtitle);
     host.window.subtitle = host.subtitle;
     [host.table selectPhoto:index];
+    [host.pane.grid selectPhoto:index];
     [host.pane updateArrows:index count:host.table.photoCount];
+    [host.pane updateLiveBadge:isLive];
 }
 
 void loupe_scroll(uint64_t index, uint64_t ahead) {

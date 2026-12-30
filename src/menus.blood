@@ -3,10 +3,10 @@ namespace loupe
 // Compact table: each line is parent|id|title|shortcut (empty id = separator,
 // leading '>' = submenu, trailing ':' = AppKit selector).
 priv const MENU_SPEC: str =
-    "|>app|Loupe|\napp|orderFrontStandardAboutPanel:|About Loupe|\napp|||\napp|>services|Services|\napp|||\napp|hide:|Hide Loupe|⌘h\napp|hideOtherApplications:|Hide Others|⌥⌘h\napp|unhideAllApplications:|Show All|\napp|||\napp|terminate:|Quit Loupe|⌘q\n|>file|File|\nfile|openPanel|Open…|⌘o\nfile|>recent|Open Recent|\nfile|>photos|Photos Library|\nphotos|photosAll|All Photos|⇧⌘p\nphotos|photosFavorites|Favorites|\nphotos|photosScreenshots|Screenshots|\nfile|||\nfile|reveal|Show in Finder|⇧⌘r\nfile|trash|Move to Trash|⌘⌫\nfile|||\nfile|performClose:|Close Window|⌘w\n|>edit|Edit|\nedit|undo|Undo|⌘z\nedit|copy|Copy|⌘c\n|>view|View|\nview|sidebar|Toggle Sidebar|⌃⌘s\nview|info|Show Info|⌘i\nview|||\nview|zoomIn|Zoom In|⌘=\nview|zoomOut|Zoom Out|⌘-\nview|fit|Zoom to Fit|⌘0\nview|100|Actual Size|⌘1\nview|||\nview|recursive|Include Subfolders|\nview|>sort|Sort By|\nsort|name|Name|\nsort|dateCreated|Date Created|\nsort|dateModified|Date Modified|\nview|||\nview|fullscreen|Toggle Full Screen|⌃⌘f\n|>image|Image|\nimage|left|Rotate Left|⌘l\nimage|right|Rotate Right|⌘r\nimage|||\nimage|play|Play Slideshow|p\nimage|>duration|Slide Duration|\nduration|time2|2 seconds|\nduration|time3|3 seconds|\nduration|time5|5 seconds|\nduration|time10|10 seconds|\n|>go|Go|\ngo|previous|Previous Photo|←\ngo|next|Next Photo|→\ngo|||\ngo|first|First Photo|↖\ngo|last|Last Photo|↘\n|>window|Window|\nwindow|performMiniaturize:|Minimize|⌘m\nwindow|performZoom:|Zoom|\nzoom|fit|Zoom to Fit|\nzoom|||\nzoom|25|25%|\nzoom|50|50%|\nzoom|100|100%|\nzoom|200|200%|\nzoom|400|400%\n"
+    "|>app|Loupe|\napp|orderFrontStandardAboutPanel:|About Loupe|\napp|||\napp|>services|Services|\napp|||\napp|hide:|Hide Loupe|⌘h\napp|hideOtherApplications:|Hide Others|⌥⌘h\napp|unhideAllApplications:|Show All|\napp|||\napp|terminate:|Quit Loupe|⌘q\n|>file|File|\nfile|newWindow|New Window|⌘n\nfile|openPanel|Open…|⌘o\nfile|>recent|Open Recent|\nfile|>photos|Photos Library|\nphotos|photosAll|All Photos|⇧⌘p\nphotos|photosFavorites|Favorites|\nphotos|photosScreenshots|Screenshots|\nfile|||\nfile|rename|Rename…|⇧⌘e\nfile|copyTo|Copy to Folder…|\nfile|moveTo|Move to Folder…|\nfile|||\nfile|reveal|Show in Finder|⇧⌘r\nfile|trash|Move to Trash|⌘⌫\nfile|||\nfile|print|Print…|⌘p\nfile|performClose:|Close Window|⌘w\n|>edit|Edit|\nedit|undo|Undo|⌘z\nedit|copy|Copy|⌘c\nedit|||\nedit|search|Find…|⌘f\n|>view|View|\nview|sidebar|Toggle Sidebar|⌃⌘s\nview|grid|Grid View|g\nview|info|Show Info|⌘i\nview|hud|Show Exposure Overlay|h\nview|||\nview|zoomIn|Zoom In|⌘=\nview|zoomOut|Zoom Out|⌘-\nview|fit|Zoom to Fit|⌘0\nview|100|Actual Size|⌘1\nview|lockZoom|Lock Zoom|⇧⌘l\nview|||\nview|>bg|Background|\nbg|bgDark|Dark|\nbg|bgBlack|Black|\nbg|bgLight|Light|\nbg|bgChecker|Checkerboard|\nbg|||\nbg|cycleBg|Cycle Background|b\nview|||\nview|recursive|Include Subfolders|\nview|>sort|Sort By|\nsort|name|Name|\nsort|dateCreated|Date Created|\nsort|dateModified|Date Modified|\nsort|||\nsort|reverse|Reverse Order|\nview|||\nview|fullscreen|Toggle Full Screen|⌃⌘f\n|>image|Image|\nimage|left|Rotate Left|⌘l\nimage|right|Rotate Right|⌘r\nimage|favorite|Favorite|.|\nimage|||\nimage|play|Play Slideshow|p\nimage|>duration|Slide Duration|\nduration|time2|2 seconds|\nduration|time3|3 seconds|\nduration|time5|5 seconds|\nduration|time10|10 seconds|\n|>go|Go|\ngo|previous|Previous Photo|←\ngo|next|Next Photo|→\ngo|||\ngo|first|First Photo|↖\ngo|last|Last Photo|↘\n|>window|Window|\nwindow|performMiniaturize:|Minimize|⌘m\nwindow|performZoom:|Zoom|\nzoom|fit|Zoom to Fit|\nzoom|||\nzoom|25|25%|\nzoom|50|50%|\nzoom|100|100%|\nzoom|200|200%|\nzoom|400|400%\n"
 
 priv const TOOL_SPEC: str =
-    "sidebar|Toggle Sidebar|sidebar.left\nspace||\nzoomOut|Zoom Out (⌘−)|minus.magnifyingglass\nzoom|Zoom level|\nzoomIn|Zoom In (⌘=)|plus.magnifyingglass\nplay|Play Slideshow (P)|play.fill\nshare|Share|square.and.arrow.up\ninfo|Show Info (⌘I)|info.circle\n"
+    "sidebar|Toggle Sidebar|sidebar.left\ngrid|Grid View (G)|square.grid.2x2\nspace||\nzoomOut|Zoom Out (⌘−)|minus.magnifyingglass\nzoom|Zoom level|\nzoomIn|Zoom In (⌘=)|plus.magnifyingglass\nplay|Play Slideshow (P)|play.fill\nshare|Share|square.and.arrow.up\ninfo|Show Info (⌘I)|info.circle\n"
 
 priv fn menu_bar() needs { Mac } {
     let mb: [u8] = MENU_SPEC
@@ -23,8 +23,11 @@ priv fn menu_bar() needs { Mac } {
         Mac.menu(parent, id, title, key)
         pos = eol + 1
     }
+}
+
+priv fn toolbar() needs { Mac } {
     let tb: [u8] = TOOL_SPEC
-    pos = 0
+    let pos: u64 = 0
     while pos < tb.len() {
         let eol = find_byte(tb, pos, tb.len(), '\n')
         let s1 = find_byte(tb, pos, eol, '|')
@@ -56,7 +59,12 @@ priv fn shortcut(code: i64, modifiers: str) -> str {
         115 => "first",
         119 => "last",
         3 => "fullscreen",
+        4 => "hud",
+        5 => "grid",
+        11 => "cycleBg",
         35 => "play",
+        36 => "openSelected",
+        47 => "favorite",
         53 => "escape",
         _ => "",
     }

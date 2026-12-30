@@ -1,7 +1,31 @@
 #!/bin/zsh
-# Builds Loupe.app into ./build. Pass --install to copy it to ~/Applications.
+# Builds Loupe.app into ./build.
+# Flags:
+#   --install            Copy built Loupe.app to ~/Applications and register with Launch Services.
+#   --notarize [PROFILE] Sign with $SIGN_IDENTITY (Hardened Runtime), notarize via notarytool,
+#                        staple ticket, and write build/Loupe-<version>-macos-arm64.zip.
 set -euo pipefail
 cd "$(dirname "$0")"
+
+INSTALL=0
+NOTARIZE=0
+NOTARY_PROFILE="${NOTARY_PROFILE:-nox-notary}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --install) INSTALL=1 ;;
+    --notarize)
+      NOTARIZE=1
+      if [[ $# -gt 1 && "${2}" != --* ]]; then
+        NOTARY_PROFILE="$2"
+        shift
+      fi
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 mkdir -p build
 blood build --release --opt z --lto full -o build/Loupe
@@ -13,14 +37,40 @@ cp build/Loupe "$APP/Contents/MacOS/Loupe"
 cp Support/Info.plist "$APP/Contents/Info.plist"
 # The pinned Blood toolchain emits Mach-O binaries with LC_BUILD_VERSION 15.0.
 plutil -replace LSMinimumSystemVersion -string 15.0 "$APP/Contents/Info.plist"
+VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")
 plutil -convert binary1 "$APP/Contents/Info.plist"
 
 cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-codesign --force --sign - "$APP" >/dev/null
-echo "Built $APP"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  if [[ "$NOTARIZE" -eq 1 ]]; then
+    echo "Set SIGN_IDENTITY='Developer ID Application: ...' when using --notarize" >&2
+    exit 1
+  fi
+  codesign --force --sign - "$APP" >/dev/null
+else
+  codesign --force --deep --options runtime --timestamp \
+    --entitlements Support/Loupe.entitlements \
+    --sign "$SIGN_IDENTITY" "$APP"
+fi
+codesign --verify --deep --strict "$APP"
+echo "Built $APP ($VERSION)"
 
-if [[ "${1:-}" == "--install" ]]; then
+if [[ "$NOTARIZE" -eq 1 ]]; then
+  ZIP="build/Loupe-${VERSION}-macos-arm64.zip"
+  rm -f "$ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+  xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
+  spctl --assess --type execute --verbose=4 "$APP"
+  rm -f "$ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+  echo "Notarized and packaged $ZIP"
+  shasum -a 256 "$ZIP"
+fi
+
+if [[ "$INSTALL" -eq 1 ]]; then
   mkdir -p ~/Applications
   rm -rf ~/Applications/Loupe.app
   ditto "$APP" ~/Applications/Loupe.app

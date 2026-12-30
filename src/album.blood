@@ -239,19 +239,20 @@ priv fn compare_folders(a: Folder, b: Folder) -> Ordering needs { Mac } {
     ab.len().cmp(bb.len())
 }
 
-priv fn compare_photos(a: Photo, b: Photo, order: Sort, photos_lib: bool) -> Ordering needs { Mac } {
+priv fn compare_photos(a: Photo, b: Photo, order: Sort, photos_lib: bool, descending: bool) -> Ordering needs { Mac } {
+    let rev = photos_lib != descending
     if photos_lib {
         let x = if order == .Modified { a.modified } else { a.created }
         let y = if order == .Modified { b.modified } else { b.created }
-        if x > y { return .Less }
-        if x < y { return .Greater }
+        if x < y { return if rev { .Greater } else { .Less } }
+        if x > y { return if rev { .Less } else { .Greater } }
         return bytes_cmp(a.path, b.path)
     }
     if order != .Name {
         let x = if order == .Created { a.created } else { a.modified }
         let y = if order == .Created { b.created } else { b.modified }
-        if x < y { return .Less }
-        if x > y { return .Greater }
+        if x < y { return if rev { .Greater } else { .Less } }
+        if x > y { return if rev { .Less } else { .Greater } }
     }
     let ab: [u8] = a.path
     let bb: [u8] = b.path
@@ -259,7 +260,16 @@ priv fn compare_photos(a: Photo, b: Photo, order: Sort, photos_lib: bool) -> Ord
     let sb = b.name_at.to_u64()
     let left = if sa <= ab.len() { ab[sa..ab.len()] } else { ab }
     let right = if sb <= bb.len() { bb[sb..bb.len()] } else { bb }
-    compare_natural(left, right)
+    let ord = compare_natural(left, right)
+    if rev {
+        match ord {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal,
+        }
+    } else {
+        ord
+    }
 }
 
 // Binary scan stream: u32 count, then (f64 created, f64 modified, u32 len, utf8 path)*.
@@ -318,9 +328,61 @@ priv fn sort_folders(mut groups: Vec<Folder>, reverse: bool) needs { Mac } {
     }
 }
 
-priv fn make_album_opt(move photos: Vec<Photo>, root: str, order: Sort, keep: str, fallback: u64, dedup: bool) -> Album needs { Mac } {
+priv fn contains_ci(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1
+    let first = ascii_lower(needle[0])
+    for i in 0..limit {
+        if ascii_lower(haystack[i]) == first {
+            let matched = for j in 1..needle.len() {
+                if ascii_lower(haystack[i + j]) != ascii_lower(needle[j]) { break false }
+            } else { true }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+priv fn matches_query(photo: Photo, root: str, query: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < query.len() {
+        while pos < query.len() && query[pos] == ' ' { pos += 1 }
+        if pos >= query.len() { break }
+        let end = pos
+        while end < query.len() && query[end] != ' ' { end += 1 }
+        let term = query[pos..end]
+        let hit = contains_ci(photo.path, term)
+        if !hit && is_photos(photo.path) {
+            let dir_bytes = parent_view(photo.path)
+            let rb: [u8] = root
+            if dir_bytes.len() > rb.len() && dir_bytes[rb.len()] == '/' {
+                if month_name(dir_bytes[(rb.len() + 1)..dir_bytes.len()]) is .Some(label) {
+                    hit = contains_ci(label, term)
+                }
+            }
+        }
+        if !hit { return false }
+        pos = end
+    }
+    true
+}
+
+priv fn filter_photos(all: Vec<Photo>, root: str, query: str) -> Vec<Photo> {
+    let qb: [u8] = query
+    let out = Vec.with_capacity<Photo>(all.len())
+    for p in all {
+        if matches_query(p, root, qb) {
+            out.push(Photo { path: p.path.clone(), created: p.created, modified: p.modified, name_at: p.name_at })
+        }
+    }
+    out
+}
+
+priv fn make_album_full(move photos: Vec<Photo>, root: str, order: Sort, keep: str, fallback: u64, dedup: bool, descending: bool) -> Album needs { Mac } {
     let total = photos.len()
     let photos_lib = is_photos(root)
+    let rev = photos_lib != descending
     let groups: Vec<Folder> = []
     let lookup = Map.new<str, u64>()
     let seen = Map.new<str, u64>()
@@ -352,12 +414,12 @@ priv fn make_album_opt(move photos: Vec<Photo>, root: str, order: Sort, keep: st
         }
         groups[at].photos.push(move photo)
     }
-    sort_folders(mut groups, photos_lib)
+    sort_folders(mut groups, rev)
     let album = Album { items: Vec.with_capacity<Photo>(total) }
     for group in move groups {
         let sorted = group.photos
         if sorted.len() > 1 {
-            sorted.sort_by { a, b => compare_photos(a, b, order, photos_lib) }
+            sorted.sort_by { a, b => compare_photos(a, b, order, photos_lib, descending) }
         }
         album.sections.push(Section {
             title: group.title, start: album.items.len(), count: sorted.len(),
@@ -368,6 +430,10 @@ priv fn make_album_opt(move photos: Vec<Photo>, root: str, order: Sort, keep: st
         album.index = album.find(keep) ?? std.num.min(fallback, album.items.len() - 1)
     }
     album
+}
+
+priv fn make_album_opt(move photos: Vec<Photo>, root: str, order: Sort, keep: str, fallback: u64, dedup: bool) -> Album needs { Mac } {
+    make_album_full(move photos, root, order, keep, fallback, dedup, false)
 }
 
 // A selection can contain both a folder and some of its contents.

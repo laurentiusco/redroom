@@ -1,6 +1,39 @@
-#import "Host.h"
+#import "Window.h"
 #import <CoreServices/CoreServices.h>
-#import <stdatomic.h>
+#import <os/lock.h>
+
+extern BOOL LPPhotoIsVideo(NSString *uri);
+
+static os_unfair_lock scanLock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<LPHost *, NSNumber *> *scanGenerations;
+
+int64_t LPNextScanGen(LPHost *target, int64_t gen) {
+    os_unfair_lock_lock(&scanLock);
+    if (!scanGenerations) scanGenerations = [NSMapTable weakToStrongObjectsMapTable];
+    [scanGenerations setObject:@(gen) forKey:target];
+    os_unfair_lock_unlock(&scanLock);
+    return gen;
+}
+
+int64_t LPCurrentScanGen(LPHost *target) {
+    os_unfair_lock_lock(&scanLock);
+    NSNumber *n = [scanGenerations objectForKey:target];
+    os_unfair_lock_unlock(&scanLock);
+    return n ? n.longLongValue : 0;
+}
+
+BOOL LPIsVideoPath(NSString *path) {
+    if (!path.length) return NO;
+    if (LPIsPhotoURI(path)) return LPPhotoIsVideo(path);
+    NSString *ext = path.pathExtension.lowercaseString;
+    if (!ext.length) return NO;
+    static NSSet<NSString *> *videoExts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        videoExts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"mkv", @"avi", @"mts", @"m2ts"]];
+    });
+    return [videoExts containsObject:ext];
+}
 
 NSData *LPEncodePaths(NSArray<NSString *> *paths) {
     if (!paths.count) return [NSData data];
@@ -69,15 +102,16 @@ void loupe_save(TEXT(key), TEXT(data)) {
         return;
     }
     NSString *value = STRING(data);
-    if ([name isEqual:@"lastOpenWasFolder"] || [name isEqual:@"includeSubfolders"])
+    if ([name isEqual:@"lastOpenWasFolder"] || [name isEqual:@"includeSubfolders"] ||
+        [name isEqual:@"sortDescending"] || [name isEqual:@"showHud"])
         [prefs setBool:value.boolValue forKey:name];
     else if ([name isEqual:@"slideshowInterval"]) [prefs setDouble:value.doubleValue forKey:name];
     else [prefs setObject:value forKey:name];
 }
 
-// Cache known extension -> image conformance to avoid calling Launch Services
-// on every file in large folders. Unknown/extensionless files still probe fully.
-static BOOL IsPhoto(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *extCache) {
+// Cache known extension -> image/video conformance to avoid calling Launch
+// Services on every file in large folders. Unknown/extensionless files still probe.
+static BOOL IsMedia(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *extCache) {
     NSString *ext = url.pathExtension;
     if (ext.length) {
         NSString *lower = ext.lowercaseString;
@@ -85,14 +119,14 @@ static BOOL IsPhoto(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *ext
         if (cached) return cached.boolValue;
         UTType *extType = [UTType typeWithFilenameExtension:lower];
         if (extType && !extType.isDynamic) {
-            BOOL isImg = [extType conformsToType:UTTypeImage];
-            extCache[lower] = @(isImg);
-            return isImg;
+            BOOL ok = [extType conformsToType:UTTypeImage] || [extType conformsToType:UTTypeMovie];
+            extCache[lower] = @(ok);
+            return ok;
         }
     }
     UTType *type = nil;
     [url getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
-    if (type) return [type conformsToType:UTTypeImage];
+    if (type) return [type conformsToType:UTTypeImage] || [type conformsToType:UTTypeMovie];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
     if (!src) return NO;
     BOOL recognized = CGImageSourceGetType(src) != NULL;
@@ -100,16 +134,15 @@ static BOOL IsPhoto(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *ext
     return recognized;
 }
 
-static _Atomic(int64_t) latestScan;
-
 void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation) {
+    LPHost *target = host;
     NSArray<NSString *> *paths = LPDecodePaths(packed, packedLength);
-    latestScan = generation;
+    LPNextScanGen(target, generation);
     if (paths.count == 1 && LPIsPhotoURI(paths[0])) {
         NSString *source = paths[0];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                LPPhotoScan(source, limit, generation, ^bool { return latestScan == generation; });
+                LPPhotoScan(source, limit, generation, ^bool { return LPCurrentScanGen(target) == generation; });
             }
         });
         return;
@@ -126,7 +159,7 @@ void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation
             if (!recursive) options |= NSDirectoryEnumerationSkipsSubdirectoryDescendants;
             NSFileManager *fm = NSFileManager.defaultManager;
             for (NSString *rawPath in paths) {
-                if (count >= limit || latestScan != generation) break;
+                if (count >= limit || LPCurrentScanGen(target) != generation) break;
                 NSString *rootPath = rawPath.stringByStandardizingPath;
                 const char *rootUtf8 = rootPath.UTF8String;
                 size_t rootLen = rootUtf8 ? strlen(rootUtf8) : 0;
@@ -134,12 +167,12 @@ void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation
                 id entries = url.hasDirectoryPath ?
                     [fm enumeratorAtURL:url includingPropertiesForKeys:keys options:options errorHandler:nil] : @[url];
                 for (NSURL *entry in entries) {
-                    if (latestScan != generation) return;
+                    if (LPCurrentScanGen(target) != generation) return;
                     if (count >= limit) break;
                     @autoreleasepool {
                         NSNumber *isReg = nil;
                         [entry getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
-                        if (!isReg.boolValue || !IsPhoto(entry, extCache)) continue;
+                        if (!isReg.boolValue || !IsMedia(entry, extCache)) continue;
                         NSDate *created = nil, *modified = nil;
                         [entry getResourceValue:&created forKey:NSURLCreationDateKey error:nil];
                         [entry getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
@@ -158,38 +191,34 @@ void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation
                     }
                 }
             }
-            if (latestScan != generation) return;
+            if (LPCurrentScanGen(target) != generation) return;
             memcpy(buf.mutableBytes, &count, sizeof(count));
-            dispatch_async(dispatch_get_main_queue(), ^{ LPEventData(@"scanned", buf, generation); });
+            dispatch_async(dispatch_get_main_queue(), ^{ [target dispatchData:@"scanned" data:buf number:generation]; });
         }
     });
 }
 
-static FSEventStreamRef stream;
 static void Changed(ConstFSEventStreamRef source, void *info, size_t count, void *paths,
                     const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
-    if (source == stream) LPEvent(@"changed", @"", 0);
+    LPHost *target = (__bridge LPHost *)info;
+    if (target && source == target.watchStream) [target dispatch:@"changed" value:@"" number:0];
 }
 
-void LPStopWatch(void) {
-    LPPhotoStopWatch();
-    if (!stream) return;
-    FSEventStreamStop(stream);
-    FSEventStreamInvalidate(stream);
-    FSEventStreamRelease(stream);
-    stream = NULL;
-}
+void LPStopWatch(void) { [host stopWatch]; }
 
 void loupe_watch(TEXT(path)) {
-    LPStopWatch();
+    LPHost *target = host;
+    [target stopWatch];
     if (!pathLength) return;
     NSString *p = STRING(path);
-    if (LPIsPhotoURI(p)) { LPPhotoWatch(); return; }
-    stream = FSEventStreamCreate(NULL, Changed, NULL, (__bridge CFArrayRef)@[p],
-                                 kFSEventStreamEventIdSinceNow, 0.4, kFSEventStreamCreateFlagNone);
-    if (stream) {
-        FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());
-        if (!FSEventStreamStart(stream)) LPStopWatch();
+    if (LPIsPhotoURI(p)) { LPPhotoWatchHost(target); return; }
+    FSEventStreamContext ctx = {0, (__bridge void *)target, NULL, NULL, NULL};
+    FSEventStreamRef st = FSEventStreamCreate(NULL, Changed, &ctx, (__bridge CFArrayRef)@[p],
+                                              kFSEventStreamEventIdSinceNow, 0.4, kFSEventStreamCreateFlagNone);
+    if (st) {
+        target.watchStream = st;
+        FSEventStreamSetDispatchQueue(st, dispatch_get_main_queue());
+        if (!FSEventStreamStart(st)) [target stopWatch];
     }
 }
 
