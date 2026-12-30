@@ -1,5 +1,5 @@
 // Renders the app icon as a compressed PNG or multi-resolution .icns:
-//   swift Support/make-icon.swift out.png
+//   swift Support/make-icon.swift out.png [size]
 //   swift Support/make-icon.swift Support/AppIcon.icns
 import AppKit
 import Foundation
@@ -301,6 +301,7 @@ if outPath.hasSuffix(".icns") {
     icns.append(body)
     try! icns.write(to: URL(fileURLWithPath: outPath))
 } else {
-    let png = optimizePNG(encodeIndexedPNG(cg: renderIcon(px: 1024)))
+    let px = CommandLine.arguments.count > 2 ? (Int(CommandLine.arguments[2]) ?? 1024) : 1024
+    let png = optimizePNG(encodeIndexedPNG(cg: renderIcon(px: px)))
     try! png.write(to: URL(fileURLWithPath: outPath))
 }
