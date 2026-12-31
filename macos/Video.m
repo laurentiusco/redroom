@@ -774,76 +774,104 @@ BOOL LPRemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
         }
         if ((vIn || aIn) && [writer startWriting]) {
             [writer startSessionAtSourceTime:kCMTimeZero];
+            NSMutableArray *vBufs = [NSMutableArray array];
+            NSMutableArray *aBufs = [NSMutableArray array];
+            NSUInteger vHead = 0, aHead = 0;
+            BOOL eof = NO;
             LPMkvPacket pkt;
             size_t vIdx = 0;
             int64_t lastVDts90 = -1;
             int64_t lastAPts90 = -1;
-            while (redroom_media_next(handle, bytes, len, &pkt, scratch, scratchCap)) {
-                const uint8_t *p = PacketPtr(&pkt, bytes, len, scratch, scratchCap);
-                if (!pkt.length || !p) continue;
-                if (vIn && pkt.track_num == vTrack.number) {
-                    while (!vIn.isReadyForMoreMediaData && writer.status == AVAssetWriterStatusWriting) usleep(1000);
-                    if (writer.status != AVAssetWriterStatusWriting) break;
-                    CMBlockBufferRef bb = NULL;
-                    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt.length,
-                            kCFAllocatorDefault, NULL, 0, (size_t)pkt.length, 0, &bb) == noErr && bb) {
-                        CMBlockBufferReplaceDataBytes(p, bb, 0, (size_t)pkt.length);
-                        int64_t rawPtsNs = MAX((int64_t)0, pkt.pts_ns);
-                        int64_t dtsNs = (vSortedPts && vIdx < vCount) ? vSortedPts[vIdx] : rawPtsNs;
-                        int64_t ptsNs = rawPtsNs + reorderLagNs;
-                        if (ptsNs < dtsNs) ptsNs = dtsNs;
-                        int64_t dts90 = (int64_t)llround((double)dtsNs * 90000.0 / 1e9);
-                        if (dts90 <= lastVDts90) dts90 = lastVDts90 + 1;
-                        lastVDts90 = dts90;
-                        int64_t pts90 = (int64_t)llround((double)ptsNs * 90000.0 / 1e9);
-                        if (pts90 < dts90) pts90 = dts90;
-                        int64_t dur90 = 0;
-                        if (vSortedPts && vIdx + 1 < vCount && vSortedPts[vIdx + 1] > vSortedPts[vIdx]) {
-                            dur90 = (int64_t)llround((double)(vSortedPts[vIdx + 1] - vSortedPts[vIdx]) * 90000.0 / 1e9);
-                        } else if (pkt.duration_ns > 0) {
-                            dur90 = (int64_t)llround((double)pkt.duration_ns * 90000.0 / 1e9);
-                        } else if (vTrack.defaultDurationNs > 0) {
-                            dur90 = (int64_t)llround((double)vTrack.defaultDurationNs * 90000.0 / 1e9);
-                        }
-                        vIdx++;
-                        CMSampleTimingInfo ti = {
-                            .duration = dur90 > 0 ? CMTimeMake(dur90, 90000) : kCMTimeInvalid,
-                            .presentationTimeStamp = CMTimeMake(pts90, 90000),
-                            .decodeTimeStamp = reorderLagNs > 0 ? CMTimeMake(dts90, 90000) : kCMTimeInvalid,
-                        };
-                        size_t sz = (size_t)pkt.length;
-                        CMSampleBufferRef sb = NULL;
-                        if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, vFmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
-                            if (!(pkt.flags & 1)) {
-                                CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
-                                if (att && CFArrayGetCount(att) > 0)
-                                    CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0),
-                                                         kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+
+            while (writer.status == AVAssetWriterStatusWriting) {
+                BOOL progressed = NO;
+                while (vIn && vHead < vBufs.count && vIn.isReadyForMoreMediaData) {
+                    CMSampleBufferRef sb = (__bridge CMSampleBufferRef)vBufs[vHead++];
+                    [vIn appendSampleBuffer:sb];
+                    progressed = YES;
+                }
+                if (vHead > 0 && vHead == vBufs.count) { [vBufs removeAllObjects]; vHead = 0; }
+
+                while (aIn && aHead < aBufs.count && aIn.isReadyForMoreMediaData) {
+                    CMSampleBufferRef sb = (__bridge CMSampleBufferRef)aBufs[aHead++];
+                    [aIn appendSampleBuffer:sb];
+                    progressed = YES;
+                }
+                if (aHead > 0 && aHead == aBufs.count) { [aBufs removeAllObjects]; aHead = 0; }
+
+                if (eof && vHead == vBufs.count && aHead == aBufs.count) break;
+
+                BOOL wantMore = (!eof) && (
+                    (vIn && vHead == vBufs.count && vIn.isReadyForMoreMediaData) ||
+                    (aIn && aHead == aBufs.count && aIn.isReadyForMoreMediaData)
+                );
+                if (wantMore) {
+                    if (!redroom_media_next(handle, bytes, len, &pkt, scratch, scratchCap)) {
+                        eof = YES;
+                        continue;
+                    }
+                    const uint8_t *p = PacketPtr(&pkt, bytes, len, scratch, scratchCap);
+                    if (!pkt.length || !p) continue;
+                    if (vIn && pkt.track_num == vTrack.number) {
+                        CMBlockBufferRef bb = NULL;
+                        if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt.length,
+                                kCFAllocatorDefault, NULL, 0, (size_t)pkt.length, 0, &bb) == noErr && bb) {
+                            CMBlockBufferReplaceDataBytes(p, bb, 0, (size_t)pkt.length);
+                            int64_t rawPtsNs = MAX((int64_t)0, pkt.pts_ns);
+                            int64_t dtsNs = (vSortedPts && vIdx < vCount) ? vSortedPts[vIdx] : rawPtsNs;
+                            int64_t ptsNs = rawPtsNs + reorderLagNs;
+                            if (ptsNs < dtsNs) ptsNs = dtsNs;
+                            int64_t dts90 = (int64_t)llround((double)dtsNs * 90000.0 / 1e9);
+                            if (dts90 <= lastVDts90) dts90 = lastVDts90 + 1;
+                            lastVDts90 = dts90;
+                            int64_t pts90 = (int64_t)llround((double)ptsNs * 90000.0 / 1e9);
+                            if (pts90 < dts90) pts90 = dts90;
+                            int64_t dur90 = 0;
+                            if (vSortedPts && vIdx + 1 < vCount && vSortedPts[vIdx + 1] > vSortedPts[vIdx]) {
+                                dur90 = (int64_t)llround((double)(vSortedPts[vIdx + 1] - vSortedPts[vIdx]) * 90000.0 / 1e9);
+                            } else if (pkt.duration_ns > 0) {
+                                dur90 = (int64_t)llround((double)pkt.duration_ns * 90000.0 / 1e9);
+                            } else if (vTrack.defaultDurationNs > 0) {
+                                dur90 = (int64_t)llround((double)vTrack.defaultDurationNs * 90000.0 / 1e9);
                             }
-                            [vIn appendSampleBuffer:sb];
-                            CFRelease(sb);
+                            vIdx++;
+                            CMSampleTimingInfo ti = {
+                                .duration = dur90 > 0 ? CMTimeMake(dur90, 90000) : kCMTimeInvalid,
+                                .presentationTimeStamp = CMTimeMake(pts90, 90000),
+                                .decodeTimeStamp = reorderLagNs > 0 ? CMTimeMake(dts90, 90000) : kCMTimeInvalid,
+                            };
+                            size_t sz = (size_t)pkt.length;
+                            CMSampleBufferRef sb = NULL;
+                            if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, vFmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
+                                if (!(pkt.flags & 1)) {
+                                    CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
+                                    if (att && CFArrayGetCount(att) > 0)
+                                        CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0),
+                                                             kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+                                }
+                                [vBufs addObject:CFBridgingRelease(sb)];
+                            }
+                            CFRelease(bb);
                         }
-                        CFRelease(bb);
-                    }
-                } else if (aIn && pkt.track_num == aTrack.number) {
-                    while (!aIn.isReadyForMoreMediaData && writer.status == AVAssetWriterStatusWriting) usleep(1000);
-                    if (writer.status != AVAssetWriterStatusWriting) break;
-                    CMBlockBufferRef bb = NULL;
-                    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt.length,
-                            kCFAllocatorDefault, NULL, 0, (size_t)pkt.length, 0, &bb) == noErr && bb) {
-                        CMBlockBufferReplaceDataBytes(p, bb, 0, (size_t)pkt.length);
-                        int64_t aPts90 = (int64_t)llround((double)(MAX((int64_t)0, pkt.pts_ns) + reorderLagNs) * 90000.0 / 1e9);
-                        if (aPts90 <= lastAPts90) aPts90 = lastAPts90 + 1;
-                        lastAPts90 = aPts90;
-                        AudioStreamPacketDescription aspd = { .mStartOffset = 0, .mVariableFramesInPacket = 0, .mDataByteSize = (UInt32)pkt.length };
-                        CMSampleBufferRef sb = NULL;
-                        if (CMAudioSampleBufferCreateReadyWithPacketDescriptions(kCFAllocatorDefault, bb, aFmt, 1,
-                                CMTimeMake(aPts90, 90000), &aspd, &sb) == noErr && sb) {
-                            [aIn appendSampleBuffer:sb];
-                            CFRelease(sb);
+                    } else if (aIn && pkt.track_num == aTrack.number) {
+                        CMBlockBufferRef bb = NULL;
+                        if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt.length,
+                                kCFAllocatorDefault, NULL, 0, (size_t)pkt.length, 0, &bb) == noErr && bb) {
+                            CMBlockBufferReplaceDataBytes(p, bb, 0, (size_t)pkt.length);
+                            int64_t aPts90 = (int64_t)llround((double)(MAX((int64_t)0, pkt.pts_ns) + reorderLagNs) * 90000.0 / 1e9);
+                            if (aPts90 <= lastAPts90) aPts90 = lastAPts90 + 1;
+                            lastAPts90 = aPts90;
+                            AudioStreamPacketDescription aspd = { .mStartOffset = 0, .mVariableFramesInPacket = 0, .mDataByteSize = (UInt32)pkt.length };
+                            CMSampleBufferRef sb = NULL;
+                            if (CMAudioSampleBufferCreateReadyWithPacketDescriptions(kCFAllocatorDefault, bb, aFmt, 1,
+                                    CMTimeMake(aPts90, 90000), &aspd, &sb) == noErr && sb) {
+                                [aBufs addObject:CFBridgingRelease(sb)];
+                            }
+                            CFRelease(bb);
                         }
-                        CFRelease(bb);
                     }
+                } else if (!progressed) {
+                    usleep(500);
                 }
             }
             [vIn markAsFinished];
