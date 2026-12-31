@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 priv struct Source {
     paths: Vec<str> = []
@@ -120,7 +120,7 @@ priv fn show(mut v: Viewer, sync_controls: bool) needs { Mac } {
     let path = v.album.current()
     let i = v.album.index
     if !path.is_empty() { Mac.save("lastPhoto", path) }
-    let title = if path.is_empty() { "Loupe" } else if is_photos(path) { path.clone() } else { file_name(path) }
+    let title = if path.is_empty() { "Redroom" } else if is_photos(path) { path.clone() } else { file_name(path) }
     Mac.select(i, title, v.album.subtitle())
     load_image(mut v)
     update_info(mut v)

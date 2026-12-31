@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 // Values are points per image pixel. One screen pixel is 1 / backingScale.
 @repr(C)
@@ -51,12 +51,12 @@ priv fn adjust(mut lens: Lens, command: str, amount: f64) {
     lens.percent = std.f64.round(target * scale * 100.0).to_i64()
 }
 
-@export("loupe_zoom")
+@export("redroom_zoom")
 pub fn zoom(mut lens: Lens, command: [u8], amount: f64) {
     adjust(mut lens, std.bytes.to_str(command) ?? "", amount)
 }
 
-@export("loupe_swipe")
+@export("redroom_swipe")
 pub fn swipe(dx: f64, dy: f64) -> i64 {
     if std.f64.abs(dx) <= 40.0 || std.f64.abs(dx) <= std.f64.abs(dy) * 1.5 { return 0 }
     if dx < 0.0 { 1 } else { -1 }
@@ -75,7 +75,7 @@ priv fn orientation(current: i64, clockwise: bool) -> i64 {
     plain[step]
 }
 
-@export("loupe_orientation")
+@export("redroom_orientation")
 pub fn rotation_tag(current: i64, clockwise: bool) -> i64 { orientation(current, clockwise) }
 
 priv fn flip_orientation(current: i64, horizontal: bool) -> i64 {
@@ -97,5 +97,5 @@ priv fn flip_orientation(current: i64, horizontal: bool) -> i64 {
     }
 }
 
-@export("loupe_flip_orientation")
+@export("redroom_flip_orientation")
 pub fn flip_tag(current: i64, horizontal: bool) -> i64 { flip_orientation(current, horizontal) }

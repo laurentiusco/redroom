@@ -235,10 +235,10 @@
 }
 @end
 
-void loupe_begin_rows(void) { [host.table resetRows]; }
-void loupe_group(TEXT(title), uint64_t count) { [host.table addGroup:STRING(title) count:count]; }
-void loupe_photo(TEXT(path)) { [host.table addPhoto:STRING(path)]; }
-void loupe_end_rows(TEXT(footer)) {
+void redroom_begin_rows(void) { [host.table resetRows]; }
+void redroom_group(TEXT(title), uint64_t count) { [host.table addGroup:STRING(title) count:count]; }
+void redroom_photo(TEXT(path)) { [host.table addPhoto:STRING(path)]; }
+void redroom_end_rows(TEXT(footer)) {
     NSString *text = STRING(footer);
     if (LPIsPhotoURI(text)) {
         NSRange sep = [text rangeOfString:@"  ·  "];
@@ -254,7 +254,7 @@ void loupe_end_rows(TEXT(footer)) {
     [host.table reloadData];
     [host.pane.grid reloadFromRows:host.table.rows photoCount:host.table.photoCount];
 }
-void loupe_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
+void redroom_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
     NSString *raw = STRING(title);
     BOOL isLive = LPIsPhotoURI(raw) && LPPhotoIsLive(raw);
     host.window.title = LPIsPhotoURI(raw) ? LPPhotoTitle(raw, YES) : raw;
@@ -271,7 +271,7 @@ void loupe_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
     [host.pane updateLiveBadge:isLive];
 }
 
-void loupe_scroll(uint64_t index, uint64_t ahead) {
+void redroom_scroll(uint64_t index, uint64_t ahead) {
     LPSidebar *table = host.table;
     NSInteger curRow = [table rowForPhoto:index], aheadRow = [table rowForPhoto:ahead];
     if (curRow == NSNotFound || aheadRow == NSNotFound) return;

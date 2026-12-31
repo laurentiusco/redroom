@@ -322,7 +322,7 @@ void LPPhotoRequestLiveVideo(NSString *uri, void (^completion)(AVPlayerItem *ite
     }
     if (!paired) { completion(nil); return; }
     NSURL *tmp = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
-                                         [NSString stringWithFormat:@"loupe-live-%@.mov", NSUUID.UUID.UUIDString]]];
+                                         [NSString stringWithFormat:@"redroom-live-%@.mov", NSUUID.UUID.UUIDString]]];
     PHAssetResourceRequestOptions *opts = [PHAssetResourceRequestOptions new];
     opts.networkAccessAllowed = YES;
     [PHAssetResourceManager.defaultManager writeDataForAssetResource:paired toFile:tmp options:opts

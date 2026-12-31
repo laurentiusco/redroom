@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 priv fn samples() -> Vec<Photo> {
     [

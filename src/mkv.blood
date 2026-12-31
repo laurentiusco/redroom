@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 // Pure-Blood EBML / Matroska / WebM zero-copy container demuxer.
 // Parses file headers, Tracks, CodecPrivate slices, SeekHead, Cues, Clusters,
@@ -727,14 +727,14 @@ priv fn encode_mkv_info(d: MkvDemuxer) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-@export("loupe_mkv_open")
+@export("redroom_mkv_open")
 pub fn mkv_open_ffi(data: [u8]) -> u64 {
     let .Some(demux) = mkv_open(data) else { return 0 }
     let .Ok(handle) = std.hot.try_box_new(move demux) else { return 0 }
     handle
 }
 
-@export("loupe_mkv_info")
+@export("redroom_mkv_info")
 pub fn mkv_info_ffi(handle: u64, mut out: [u8]) -> u64 {
     let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return 0 }
     let packed = encode_mkv_info(d)
@@ -745,7 +745,7 @@ pub fn mkv_info_ffi(handle: u64, mut out: [u8]) -> u64 {
     packed.len()
 }
 
-@export("loupe_mkv_next")
+@export("redroom_mkv_next")
 pub fn mkv_next_ffi(handle: u64, data: [u8], mut pkt: MkvPacket) -> bool {
     let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return false }
     let ok = mkv_next(mut d, data, mut pkt)
@@ -753,7 +753,7 @@ pub fn mkv_next_ffi(handle: u64, data: [u8], mut pkt: MkvPacket) -> bool {
     ok
 }
 
-@export("loupe_mkv_seek")
+@export("redroom_mkv_seek")
 pub fn mkv_seek_ffi(handle: u64, data: [u8], target_ns: i64) -> i64 {
     let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return 0 }
     let actual = mkv_seek(mut d, data, target_ns)
@@ -761,7 +761,7 @@ pub fn mkv_seek_ffi(handle: u64, data: [u8], target_ns: i64) -> i64 {
     actual
 }
 
-@export("loupe_mkv_drop")
+@export("redroom_mkv_drop")
 pub fn mkv_drop_ffi(handle: u64) {
     let _ = std.hot.try_box_drop<MkvDemuxer>(handle)
 }

@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 test "single photo, recursive folder, explicit selection" {
     let one = make_source(["/pics/child/a.jpg"], false, true, "")

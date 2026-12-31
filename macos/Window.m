@@ -516,7 +516,7 @@ void LPToast(NSString *text) {
         weakPane.toast.superview.animator.alphaValue = 0;
     }];
 }
-void loupe_toast(TEXT(text)) { LPToast(STRING(text)); }
+void redroom_toast(TEXT(text)) { LPToast(STRING(text)); }
 
 void LPHover(BOOL inside) {
     LPHost *target = host;
@@ -547,7 +547,7 @@ void LPHover(BOOL inside) {
     }];
 }
 
-void loupe_scanning(bool active) {
+void redroom_scanning(bool active) {
     BOOL show = active && !host.table.photoCount;
     host.pane.empty.hidden = show || host.table.photoCount || host.pane.searchVisible;
     if (show) [host.pane.progress startAnimation:nil];
@@ -622,7 +622,7 @@ static NSViewController *Controller(NSView *view) {
     [self.split addSplitViewItem:self.inspector];
 
     self.window = [NSWindow windowWithContentViewController:self.split];
-    self.window.title = @"Loupe";
+    self.window.title = @"Redroom";
     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
     self.window.contentMinSize = NSMakeSize(640, 420);
     self.window.styleMask |= NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
@@ -637,7 +637,7 @@ static NSViewController *Controller(NSView *view) {
 }
 @end
 
-void loupe_info(TEXT(label), TEXT(text)) {
+void redroom_info(TEXT(label), TEXT(text)) {
     NSString *name = STRING(label), *value = STRING(text);
     if ([name isEqual:@"hud"]) {
         [host.pane setHudText:value];

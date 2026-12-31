@@ -215,7 +215,7 @@
             NSSize size = self.contentSize, pixels = image.pixels;
             LPLens lens = {size.width, size.height, pixels.width, pixels.height,
                            self.window.backingScaleFactor ?: 2, savedMag, 0, 0, 0, 0};
-            loupe_zoom(&lens, UTF8(@"end"), 0);
+            redroom_zoom(&lens, UTF8(@"end"), 0);
             _fitted = lens.fitted;
             self.minMagnification = MAX(0.001, lens.minimum);
             self.magnification = MAX(lens.minimum, savedMag);
@@ -238,7 +238,7 @@
     NSSize size = self.contentSize, pixels = _photo.frame.size;
     LPLens lens = {size.width, size.height, pixels.width, pixels.height,
                    self.window.backingScaleFactor ?: 2, self.magnification, 0, 0, 0, _fitted};
-    loupe_zoom(&lens, UTF8(action), amount);
+    redroom_zoom(&lens, UTF8(action), amount);
     if (lens.minimum <= 0 || lens.target <= 0) return;
     _fitted = lens.fitted;
     self.minMagnification = lens.minimum;
@@ -293,7 +293,7 @@
         if (_swiped || event.phase != NSEventPhaseChanged || event.momentumPhase) return;
         _dx += event.scrollingDeltaX;
         _dy += event.scrollingDeltaY;
-        int64_t direction = loupe_swipe(_dx, _dy);
+        int64_t direction = redroom_swipe(_dx, _dy);
         if (direction) { _swiped = YES; LPEvent(direction > 0 ? @"next" : @"previous", @"", 0); }
         return;
     }
@@ -306,7 +306,7 @@
         if (_swiped || event.phase != NSEventPhaseChanged || event.momentumPhase) return;
         _dx += event.scrollingDeltaX;
         _dy += event.scrollingDeltaY;
-        int64_t direction = loupe_swipe(_dx, _dy);
+        int64_t direction = redroom_swipe(_dx, _dy);
         if (direction) { _swiped = YES; LPEvent(direction > 0 ? @"next" : @"previous", @"", 0); }
     } else [super scrollWheel:event];
 }

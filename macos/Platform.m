@@ -89,13 +89,13 @@ NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length) {
     return out;
 }
 
-int64_t loupe_compare(TEXT(left), TEXT(right)) {
+int64_t redroom_compare(TEXT(left), TEXT(right)) {
     @autoreleasepool {
         return [STRING(left) localizedStandardCompare:STRING(right)];
     }
 }
 
-int64_t loupe_kind(TEXT(path)) {
+int64_t redroom_kind(TEXT(path)) {
     if (!pathLength) return 0;
     NSString *p = STRING(path);
     if (LPIsPhotoURI(p)) return LPPhotoKind(p);
@@ -109,7 +109,7 @@ static size_t CopyBytes(const void *bytes, size_t length, uint8_t *out, size_t c
     return length;
 }
 
-uint64_t loupe_read(TEXT(key), uint8_t *out, size_t capacity) {
+uint64_t redroom_read(TEXT(key), uint8_t *out, size_t capacity) {
     id value = [NSUserDefaults.standardUserDefaults objectForKey:STRING(key)];
     if (!value) return 0;
     if ([value isKindOfClass:NSArray.class]) {
@@ -120,7 +120,7 @@ uint64_t loupe_read(TEXT(key), uint8_t *out, size_t capacity) {
     return CopyBytes(data.bytes, data.length, out, capacity);
 }
 
-void loupe_save(TEXT(key), TEXT(data)) {
+void redroom_save(TEXT(key), TEXT(data)) {
     NSString *name = STRING(key);
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     if ([name isEqual:@"recents"]) {
@@ -161,7 +161,7 @@ static BOOL IsMedia(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *ext
     return recognized;
 }
 
-void loupe_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation) {
+void redroom_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generation) {
     LPHost *target = host;
     NSArray<NSString *> *paths = LPDecodePaths(packed, packedLength);
     LPNextScanGen(target, generation);
@@ -233,7 +233,7 @@ static void Changed(ConstFSEventStreamRef source, void *info, size_t count, void
 
 void LPStopWatch(void) { [host stopWatch]; }
 
-void loupe_watch(TEXT(path)) {
+void redroom_watch(TEXT(path)) {
     LPHost *target = host;
     [target stopWatch];
     if (!pathLength) return;
@@ -249,14 +249,14 @@ void loupe_watch(TEXT(path)) {
     }
 }
 
-uint64_t loupe_trash(TEXT(path), uint8_t *out, size_t capacity) {
+uint64_t redroom_trash(TEXT(path), uint8_t *out, size_t capacity) {
     NSURL *url = [NSURL fileURLWithPath:STRING(path)], *trashed = nil;
     if (![NSFileManager.defaultManager trashItemAtURL:url resultingItemURL:&trashed error:nil]) return 0;
     NSData *data = [trashed.path dataUsingEncoding:NSUTF8StringEncoding];
     return CopyBytes(data.bytes, data.length, out, capacity);
 }
 
-bool loupe_restore(TEXT(trashed), TEXT(original)) {
+bool redroom_restore(TEXT(trashed), TEXT(original)) {
     NSString *src = STRING(trashed), *dst = STRING(original);
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:dst]) return [fm moveItemAtPath:src toPath:dst error:nil];
@@ -337,7 +337,9 @@ static NSXMLElement *FindSVGRotateWrapper(NSXMLElement *root) {
         if (child.kind == NSXMLElementKind) {
             NSXMLElement *el = (NSXMLElement *)child;
             if ([el.localName.lowercaseString isEqualToString:@"g"] &&
-                ([el attributeForName:@"data-loupe-orient"] || [el attributeForName:@"data-loupe-rotate"]))
+                ([el attributeForName:@"data-redroom-orient"] ||
+                 [el attributeForName:@"data-loupe-orient"] ||
+                 [el attributeForName:@"data-loupe-rotate"]))
                 return el;
         }
     }
@@ -350,14 +352,14 @@ static BOOL ExtractSVGBounds(NSXMLElement *root, double *x0, double *y0, double 
     NSXMLElement *wrapper = FindSVGRotateWrapper(root);
     if (wrapper) {
         int o = 0;
-        NSXMLNode *oAttr = [wrapper attributeForName:@"data-loupe-orient"];
+        NSXMLNode *oAttr = [wrapper attributeForName:@"data-redroom-orient"] ?: [wrapper attributeForName:@"data-loupe-orient"];
         if (oAttr) {
             o = oAttr.stringValue.intValue;
         } else {
             int a = [[wrapper attributeForName:@"data-loupe-rotate"].stringValue intValue];
             o = (a == 90) ? 6 : (a == 180) ? 3 : (a == 270) ? 8 : 0;
         }
-        NSString *saved = [wrapper attributeForName:@"data-loupe-viewbox"].stringValue;
+        NSString *saved = ([wrapper attributeForName:@"data-redroom-viewbox"] ?: [wrapper attributeForName:@"data-loupe-viewbox"]).stringValue;
         if (o >= 2 && o <= 8 && saved.length) {
             BOOL had = ![saved hasPrefix:@"none:"];
             NSString *vb = had ? saved : [saved substringFromIndex:5];
@@ -421,8 +423,8 @@ static bool TransformSVG(NSURL *url, int op) {
     NSXMLElement *wrapper = nil;
     if (!ExtractSVGBounds(root, &x0, &y0, &w, &h, &hadVB, &origVB, &curOrient, &wrapper)) return false;
 
-    int nextOrient = (op < 2) ? (int)loupe_orientation(curOrient, op == 1)
-                              : (int)loupe_flip_orientation(curOrient, op == 2);
+    int nextOrient = (op < 2) ? (int)redroom_orientation(curOrient, op == 1)
+                              : (int)redroom_flip_orientation(curOrient, op == 2);
 
     // Swap width and height whenever transposition parity changes (states 5..8 are transposed).
     if ((curOrient >= 5) != (nextOrient >= 5)) {
@@ -484,11 +486,13 @@ static bool TransformSVG(NSURL *url, int op) {
                 [wrapper addChild:child];
             }
             NSString *savedVB = hadVB ? origVB : [@"none:" stringByAppendingString:origVB];
-            SetXMLAttr(wrapper, @"data-loupe-viewbox", savedVB);
+            SetXMLAttr(wrapper, @"data-redroom-viewbox", savedVB);
             [root addChild:wrapper];
         }
         [wrapper removeAttributeForName:@"data-loupe-rotate"];
-        SetXMLAttr(wrapper, @"data-loupe-orient", [NSString stringWithFormat:@"%d", nextOrient]);
+        [wrapper removeAttributeForName:@"data-loupe-orient"];
+        [wrapper removeAttributeForName:@"data-loupe-viewbox"];
+        SetXMLAttr(wrapper, @"data-redroom-orient", [NSString stringWithFormat:@"%d", nextOrient]);
         SetXMLAttr(wrapper, @"transform", xform);
     }
 
@@ -593,18 +597,18 @@ cleanup:
 
 // Write into a same-volume replacement directory. Verify the new tag before
 // committing, since some destinations silently ignore orientation metadata.
-bool loupe_rotate(TEXT(path), bool clockwise) {
+bool redroom_rotate(TEXT(path), bool clockwise) {
     NSString *p = STRING(path);
     if (!LPCanModifyDiskFile(p) || ![NSFileManager.defaultManager isWritableFileAtPath:p]) return false;
     NSURL *url = [NSURL fileURLWithPath:p];
     if (LPIsSVGPath(p)) return TransformSVG(url, clockwise ? 1 : 0);
-    return TransformRasterOrientation(url, ^int64_t(int64_t cur) { return loupe_orientation(cur, clockwise); });
+    return TransformRasterOrientation(url, ^int64_t(int64_t cur) { return redroom_orientation(cur, clockwise); });
 }
 
-bool loupe_flip(TEXT(path), bool horizontal) {
+bool redroom_flip(TEXT(path), bool horizontal) {
     NSString *p = STRING(path);
     if (!LPCanModifyDiskFile(p) || ![NSFileManager.defaultManager isWritableFileAtPath:p]) return false;
     NSURL *url = [NSURL fileURLWithPath:p];
     if (LPIsSVGPath(p)) return TransformSVG(url, horizontal ? 2 : 3);
-    return TransformRasterOrientation(url, ^int64_t(int64_t cur) { return loupe_flip_orientation(cur, horizontal); });
+    return TransformRasterOrientation(url, ^int64_t(int64_t cur) { return redroom_flip_orientation(cur, horizontal); });
 }

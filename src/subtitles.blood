@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 // Pure-Blood SRT, WebVTT, and Matroska ASS/SSA subtitle parser & sanitizer.
 
@@ -155,7 +155,7 @@ priv fn parse_subtitles(data: [u8]) -> Vec<SubCue> {
     cues
 }
 
-@export("loupe_parse_subtitles")
+@export("redroom_parse_subtitles")
 pub fn parse_subtitles_ffi(data: [u8], mut out: [u8]) -> u64 {
     let cues = parse_subtitles(data)
     let buf = std.bytes.Bytes.with_capacity(cues.len() * 48 + 4)
@@ -174,7 +174,7 @@ pub fn parse_subtitles_ffi(data: [u8], mut out: [u8]) -> u64 {
     vec.len()
 }
 
-@export("loupe_clean_subtitle")
+@export("redroom_clean_subtitle")
 pub fn clean_subtitle_ffi(raw: [u8], is_ass: bool, mut out: [u8]) -> u64 {
     let cleaned = clean_subtitle(raw, is_ass)
     let b: [u8] = cleaned

@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 @derive(Copy, Eq)
 priv enum Quality { Empty, Preview, Full }

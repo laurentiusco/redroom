@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 test "inspector handles mirrored GPS hemispheres and camera prefixes" {
     let meta = Metadata {

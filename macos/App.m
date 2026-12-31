@@ -52,14 +52,14 @@ static NSArray *Files(NSPasteboard *board) {
 
 - (BOOL)dispatch:(NSString *)command value:(NSString *)value number:(int64_t)number {
     return LPRunOnHost(self, ^BOOL {
-        return loupe_event(self.handle, UTF8(command), UTF8(value), number);
+        return redroom_event(self.handle, UTF8(command), UTF8(value), number);
     });
 }
 
 - (BOOL)dispatchData:(NSString *)command data:(NSData *)data number:(int64_t)number {
     return LPRunOnHost(self, ^BOOL {
         const uint8_t *bytes = data.length ? (const uint8_t *)data.bytes : (const uint8_t *)"";
-        return loupe_event(self.handle, UTF8(command), bytes, data.length, number);
+        return redroom_event(self.handle, UTF8(command), bytes, data.length, number);
     });
 }
 
@@ -103,7 +103,7 @@ static NSArray *Files(NSPasteboard *board) {
     [self.pane.canvas stopMedia];
     [self stopWatch];
     if (self.ownsHandle && self.handle) {
-        loupe_drop_viewer(self.handle);
+        redroom_drop_viewer(self.handle);
         self.handle = 0;
     }
     [appDelegate.windows removeObject:self];
@@ -235,7 +235,7 @@ static NSArray *Files(NSPasteboard *board) {
     host = w;
     [w prepareWindow:first];
     if (first) {
-        [w.window setFrameAutosaveName:@"LoupeMainWindow"];
+        [w.window setFrameAutosaveName:@"RedroomMainWindow"];
     } else if (cascade && self.windows.count > 1) {
         NSWindow *prev = self.windows[self.windows.count - 2].window;
         NSPoint pt = [prev cascadeTopLeftFromPoint:NSMakePoint(prev.frame.origin.x, NSMaxY(prev.frame))];
@@ -290,7 +290,7 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     LPHost *target = self.active ?: self.windows.firstObject;
     if (!target) {
-        uint64_t h = loupe_new_viewer();
+        uint64_t h = redroom_new_viewer();
         if (h) target = [self spawnWindowWithHandle:h ownsHandle:YES cascade:NO];
     }
     [target openURLs:urls];
@@ -299,7 +299,7 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)applicationWillTerminate:(NSNotification *)note {
     for (LPHost *w in [self.windows copy]) [w stopWatch];
 }
-- (void)openInLoupe:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
+- (void)openInRedroom:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
     [(self.active ?: self.windows.firstObject) openURLs:Files(pb)];
     [NSApp activate];
 }
@@ -397,7 +397,7 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)send:(id)sender {
     LPHost *target = self.active ?: self.windows.firstObject;
     if (!target && [[sender identifier] isEqual:@"newWindow"]) {
-        uint64_t h = loupe_new_viewer();
+        uint64_t h = redroom_new_viewer();
         if (h) [self spawnWindowWithHandle:h ownsHandle:YES cascade:NO];
         return;
     }
@@ -405,7 +405,7 @@ static NSArray *Files(NSPasteboard *board) {
 }
 @end
 
-void loupe_timer(int64_t seconds) {
+void redroom_timer(int64_t seconds) {
     LPHost *target = host;
     [target.timer invalidate];
     if (seconds <= 0) { target.timer = nil; return; }
@@ -415,19 +415,19 @@ void loupe_timer(int64_t seconds) {
     }];
 }
 
-void loupe_clear_canvas(void) {
+void redroom_clear_canvas(void) {
     [host.pane.canvas stopMedia];
     [host.pane.canvas show:nil path:nil fade:NO];
     [host.histogram updateWithBins:nil];
 }
 
-void loupe_keep(TEXT(file), TEXT(previous), TEXT(next)) {
+void redroom_keep(TEXT(file), TEXT(previous), TEXT(next)) {
     host.current = STRING(file);
     [host.images keepFull:@[host.current, STRING(previous), STRING(next)]];
-    if (!fileLength) loupe_clear_canvas();
+    if (!fileLength) redroom_clear_canvas();
 }
 
-bool loupe_present(TEXT(file), bool full, bool fade) {
+bool redroom_present(TEXT(file), bool full, bool fade) {
     LPHost *target = host;
     NSString *path = STRING(file);
     if (full && LPIsVideoPath(path)) {
@@ -452,14 +452,14 @@ bool loupe_present(TEXT(file), bool full, bool fade) {
     return true;
 }
 
-void loupe_after(int64_t milliseconds, int64_t ticket) {
+void redroom_after(int64_t milliseconds, int64_t ticket) {
     LPHost *target = host;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, milliseconds * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         [target dispatch:@"decode" value:@"" number:ticket];
     });
 }
 
-void loupe_request(TEXT(file), bool full, int64_t ticket) {
+void redroom_request(TEXT(file), bool full, int64_t ticket) {
     LPHost *target = host;
     NSString *path = STRING(file);
     if (!ticket) {
@@ -471,7 +471,7 @@ void loupe_request(TEXT(file), bool full, int64_t ticket) {
     }];
 }
 
-void loupe_invalidate(TEXT(file)) {
+void redroom_invalidate(TEXT(file)) {
     NSString *path = STRING(file);
     [host.images invalidate:path];
     NSUInteger row = [host.table.rows indexOfObject:path];
@@ -480,7 +480,7 @@ void loupe_invalidate(TEXT(file)) {
     [host.pane.grid reloadPhoto:path];
 }
 
-uint8_t loupe_run(uint64_t handle) {
+uint8_t redroom_run(uint64_t handle) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];

@@ -29,7 +29,7 @@ static NSMenuItem *Command(NSString *title, NSString *command, NSString *shortcu
     return item;
 }
 
-void loupe_menu(TEXT(parent), TEXT(name), TEXT(label), TEXT(key)) {
+void redroom_menu(TEXT(parent), TEXT(name), TEXT(label), TEXT(key)) {
     NSString *group = STRING(parent), *command = STRING(name), *title = STRING(label);
     NSMenu *menu = appDelegate.menus[group];
     if (!command.length) { [menu addItem:NSMenuItem.separatorItem]; return; }
@@ -49,7 +49,7 @@ void loupe_menu(TEXT(parent), TEXT(name), TEXT(label), TEXT(key)) {
     if (![group isEqual:@"zoom"] && ![group isEqual:@"recent"]) appDelegate.commands[command] = item;
 }
 
-void loupe_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
+void redroom_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
     NSString *command = STRING(name);
     if ([command isEqual:@"space"]) { [host.order addObject:NSToolbarFlexibleSpaceItemIdentifier]; return; }
     [host.order addObject:command];
@@ -71,7 +71,7 @@ void loupe_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
 
 @implementation LPHost (Menus)
 - (void)attachToolbar {
-    NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"LoupeToolbar"];
+    NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"RedroomToolbar"];
     toolbar.delegate = self;
     toolbar.displayMode = NSToolbarDisplayModeIconOnly;
     self.window.toolbar = toolbar;
@@ -91,7 +91,7 @@ void loupe_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
 
 void LPZoomLabel(NSString *text) { host.buttons[@"zoom"].title = text; }
 
-void loupe_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, TEXT(bg)) {
+void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, TEXT(bg)) {
     BOOL playing = (flags & LP_CTRL_PLAYING) != 0;
     BOOL recursive = (flags & LP_CTRL_RECURSIVE) != 0;
     BOOL info = (flags & LP_CTRL_INFO) != 0;
@@ -368,7 +368,7 @@ static void PrintPhoto(LPHost *target, NSString *path) {
     [op runOperationModalForWindow:target.window delegate:nil didRunSelector:NULL contextInfo:NULL];
 }
 
-void loupe_action(TEXT(action), TEXT(file)) {
+void redroom_action(TEXT(action), TEXT(file)) {
     LPHost *target = host;
     NSString *command = STRING(action);
     NSArray<NSString *> *paths = LPDecodePaths(file, fileLength);
@@ -379,7 +379,7 @@ void loupe_action(TEXT(action), TEXT(file)) {
     if ([command isEqual:@"clearRecentMenu"]) [appDelegate.menus[@"recent"] removeAllItems];
     else if ([command isEqual:@"selectAll"]) [target selectAllPhotos];
     else if ([command isEqual:@"newWindow"]) {
-        uint64_t h = loupe_new_viewer();
+        uint64_t h = redroom_new_viewer();
         if (h) [appDelegate spawnWindowWithHandle:h ownsHandle:YES cascade:YES];
     } else if ([command isEqual:@"openPanel"]) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;

@@ -39,44 +39,44 @@ func renderIcon(px: Int) -> CGImage {
         }
     }
 
-    // Tile (macOS icon grid: 824px body, centered)
+    // Tile (macOS icon grid: 824px body, centered) — deep darkroom obsidian with subtle crimson warmth
     let tile = CGRect(x: 100, y: 100, width: 824, height: 824)
     let tilePath = CGPath(roundedRect: tile, cornerWidth: 186, cornerHeight: 186, transform: nil)
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 30, color: rgb(0, 0.4))
-    ctx.addPath(tilePath); ctx.setFillColor(rgb(0x16171B)); ctx.fillPath()
+    ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 30, color: rgb(0, 0.45))
+    ctx.addPath(tilePath); ctx.setFillColor(rgb(0x161013)); ctx.fillPath()
     ctx.restoreGState()
     ctx.saveGState()
     ctx.addPath(tilePath); ctx.clip()
-    drawVerticalGradient(rect: tile, stops: [(0, 0x34373F), (1, 0x141519)])
+    drawVerticalGradient(rect: tile, stops: [(0, 0x301E24), (0.55, 0x1D1317), (1, 0x110B0E)])
     ctx.restoreGState()
 
-    // Photo card
+    // Photo card — darkroom safelight crimson sky over deep silhouetted peaks
     let card = CGRect(x: 214, y: 268, width: 596, height: 488)
     let cardPath = CGPath(roundedRect: card, cornerWidth: 54, cornerHeight: 54, transform: nil)
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 24, color: rgb(0, 0.5))
+    ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 26, color: rgb(0, 0.55))
     ctx.addPath(cardPath); ctx.setFillColor(rgb(0xFFFFFF)); ctx.fillPath()
     ctx.restoreGState()
     ctx.saveGState()
     ctx.addPath(cardPath); ctx.clip()
-    drawVerticalGradient(rect: card, stops: [(0, 0xFFC46B), (0.5, 0xF2766B), (1, 0x8F4B8C)])
-    ctx.setFillColor(rgb(0xFFF1C9))
+    drawVerticalGradient(rect: card, stops: [(0, 0xFF6B6B), (0.45, 0xD62839), (1, 0x6A1228)])
+    ctx.setFillColor(rgb(0xFFE8E6))
     ctx.fillEllipse(in: CGRect(x: 600, y: 560, width: 120, height: 120))
-    ctx.setFillColor(rgb(0x5B2F63, 0.85))
+    ctx.setFillColor(rgb(0x470E1E, 0.88))
     ctx.move(to: CGPoint(x: card.minX, y: 400))
     ctx.addLine(to: CGPoint(x: 360, y: 560)); ctx.addLine(to: CGPoint(x: 470, y: 470))
     ctx.addLine(to: CGPoint(x: 560, y: 540)); ctx.addLine(to: CGPoint(x: card.maxX, y: 380))
     ctx.addLine(to: CGPoint(x: card.maxX, y: card.minY)); ctx.addLine(to: CGPoint(x: card.minX, y: card.minY))
     ctx.fillPath()
-    ctx.setFillColor(rgb(0x271A33))
+    ctx.setFillColor(rgb(0x1E0810))
     ctx.move(to: CGPoint(x: card.minX, y: 330))
     ctx.addLine(to: CGPoint(x: 430, y: 440)); ctx.addLine(to: CGPoint(x: 640, y: 330))
     ctx.addLine(to: CGPoint(x: card.maxX, y: 420)); ctx.addLine(to: CGPoint(x: card.maxX, y: card.minY))
     ctx.addLine(to: CGPoint(x: card.minX, y: card.minY))
     ctx.fillPath()
     ctx.restoreGState()
-    ctx.addPath(cardPath); ctx.setStrokeColor(rgb(0xFFFFFF, 0.9)); ctx.setLineWidth(12); ctx.strokePath()
+    ctx.addPath(cardPath); ctx.setStrokeColor(rgb(0xFFF5F5, 0.92)); ctx.setLineWidth(12); ctx.strokePath()
     return ctx.makeImage()!
 }
 
@@ -269,7 +269,7 @@ func optimizePNG(_ data: Data) -> Data {
     let fm = FileManager.default
     let candidates = ["/opt/homebrew/bin/oxipng", "/usr/local/bin/oxipng"]
     guard let oxipng = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else { return data }
-    let tmp = fm.temporaryDirectory.appendingPathComponent("loupe-icon-\(UUID().uuidString).png")
+    let tmp = fm.temporaryDirectory.appendingPathComponent("redroom-icon-\(UUID().uuidString).png")
     defer { try? fm.removeItem(at: tmp) }
     try! data.write(to: tmp)
     let p = Process()

@@ -69,10 +69,10 @@ static NSString *ReadLPStr(const uint8_t *buf, size_t len, size_t *pos) {
 static NSArray<LPMkvTrackInfo *> *ReadMkvInfo(uint64_t handle, int64_t *outDurNs) {
     size_t cap = 4096;
     uint8_t *buf = malloc(cap);
-    uint64_t need = loupe_mkv_info(handle, buf, cap);
+    uint64_t need = redroom_mkv_info(handle, buf, cap);
     if (need > cap) {
         buf = realloc(buf, (size_t)need);
-        need = loupe_mkv_info(handle, buf, (size_t)need);
+        need = redroom_mkv_info(handle, buf, (size_t)need);
     }
     NSMutableArray<LPMkvTrackInfo *> *tracks = [NSMutableArray array];
     if (need < 24) { free(buf); return tracks; }
@@ -304,10 +304,10 @@ static NSArray<LPSubCue *> *ParseSubtitlesFromData(NSData *data) {
     if (!data.length) return @[];
     size_t cap = MAX((size_t)4096, data.length * 2 + 16);
     uint8_t *buf = malloc(cap);
-    uint64_t need = loupe_parse_subtitles(data.bytes, data.length, buf, cap);
+    uint64_t need = redroom_parse_subtitles(data.bytes, data.length, buf, cap);
     if (need > cap) {
         buf = realloc(buf, (size_t)need);
-        need = loupe_parse_subtitles(data.bytes, data.length, buf, (size_t)need);
+        need = redroom_parse_subtitles(data.bytes, data.length, buf, (size_t)need);
     }
     NSMutableArray<LPSubCue *> *out = [NSMutableArray array];
     if (need < 4) { free(buf); return out; }
@@ -333,10 +333,10 @@ static NSString *CleanSubtitleBytes(const uint8_t *raw, size_t len, BOOL isAss) 
     if (!raw || !len) return @"";
     size_t cap = len + 16;
     uint8_t *buf = malloc(cap);
-    uint64_t n = loupe_clean_subtitle(raw, len, isAss, buf, cap);
+    uint64_t n = redroom_clean_subtitle(raw, len, isAss, buf, cap);
     if (n > cap) {
         buf = realloc(buf, (size_t)n);
-        n = loupe_clean_subtitle(raw, len, isAss, buf, (size_t)n);
+        n = redroom_clean_subtitle(raw, len, isAss, buf, (size_t)n);
     }
     NSString *s = n ? [[NSString alloc] initWithBytes:buf length:(size_t)n encoding:NSUTF8StringEncoding] : @"";
     free(buf);
@@ -360,7 +360,7 @@ static BOOL MMapFile(NSString *path, int *outFd, const uint8_t **outBytes, size_
 BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, double *outDuration, NSString **outCodec) {
     int fd = -1; const uint8_t *bytes = NULL; size_t len = 0;
     if (!MMapFile(path, &fd, &bytes, &len)) return NO;
-    uint64_t h = loupe_mkv_open(bytes, len);
+    uint64_t h = redroom_mkv_open(bytes, len);
     BOOL ok = NO;
     if (h) {
         int64_t durNs = 0;
@@ -375,7 +375,7 @@ BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, do
             }
         }
         if (outDuration) *outDuration = durNs > 0 ? (double)durNs / 1e9 : 0.0;
-        loupe_mkv_drop(h);
+        redroom_mkv_drop(h);
     }
     munmap((void *)bytes, len);
     close(fd);
@@ -398,7 +398,7 @@ static void ThumbDecodeCallback(void *refCon, void *frameRefCon, OSStatus status
 LPImage *LPDecodeMKVThumb(NSString *path) {
     int fd = -1; const uint8_t *bytes = NULL; size_t len = 0;
     if (!MMapFile(path, &fd, &bytes, &len)) return nil;
-    uint64_t handle = loupe_mkv_open(bytes, len);
+    uint64_t handle = redroom_mkv_open(bytes, len);
     LPImage *res = nil;
     if (handle) {
         int64_t durNs = 0;
@@ -410,14 +410,14 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
             size_t firstLen = 0;
             if ([vTrack.codecID isEqualToString:@"V_VP9"] && !vTrack.codecPrivateLen) {
                 LPMkvPacket peek;
-                while (loupe_mkv_next(handle, bytes, len, &peek)) {
+                while (redroom_mkv_next(handle, bytes, len, &peek)) {
                     if (peek.track_num == vTrack.number && peek.length && peek.offset + peek.length <= len) {
                         firstFrame = bytes + peek.offset;
                         firstLen = (size_t)peek.length;
                         break;
                     }
                 }
-                loupe_mkv_seek(handle, bytes, len, 0);
+                redroom_mkv_seek(handle, bytes, len, 0);
             }
             CMVideoFormatDescriptionRef fmt = CreateVideoFormat(vTrack, bytes, len, firstFrame, firstLen);
             if (fmt) {
@@ -427,7 +427,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
                 if (VTDecompressionSessionCreate(kCFAllocatorDefault, fmt, NULL, NULL, &cb, &sess) == noErr && sess) {
                     LPMkvPacket pkt;
                     int tries = 0;
-                    while (tries < 60 && !ctx.image && loupe_mkv_next(handle, bytes, len, &pkt)) {
+                    while (tries < 60 && !ctx.image && redroom_mkv_next(handle, bytes, len, &pkt)) {
                         if (pkt.track_num != vTrack.number || !pkt.length || pkt.offset + pkt.length > len) continue;
                         if (tries == 0 && !(pkt.flags & 1)) continue;
                         tries++;
@@ -465,7 +465,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
                 }
             }
         }
-        loupe_mkv_drop(handle);
+        redroom_mkv_drop(handle);
     }
     munmap((void *)bytes, len);
     close(fd);
@@ -526,7 +526,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
         _rate = 1.0f;
         _displayLayer = [AVSampleBufferDisplayLayer layer];
         _displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-        _demuxQueue = dispatch_queue_create("app.loupe.mkv.demux", DISPATCH_QUEUE_SERIAL);
+        _demuxQueue = dispatch_queue_create("app.redroom.mkv.demux", DISPATCH_QUEUE_SERIAL);
         _embeddedSubs = [NSMutableArray array];
     }
     return self;
@@ -539,7 +539,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
     _path = path;
     _closed = NO;
     if (!MMapFile(path, &_fd, &_bytes, &_fileLen)) return NO;
-    _demux = loupe_mkv_open(_bytes, _fileLen);
+    _demux = redroom_mkv_open(_bytes, _fileLen);
     if (!_demux) { [self close]; return NO; }
 
     int64_t durNs = 0;
@@ -561,14 +561,14 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
     size_t firstLen = 0;
     if ([_videoTrack.codecID isEqualToString:@"V_VP9"] && !_videoTrack.codecPrivateLen) {
         LPMkvPacket peek;
-        while (loupe_mkv_next(_demux, _bytes, _fileLen, &peek)) {
+        while (redroom_mkv_next(_demux, _bytes, _fileLen, &peek)) {
             if (peek.track_num == _videoTrack.number && peek.length && peek.offset + peek.length <= _fileLen) {
                 firstFrame = _bytes + peek.offset;
                 firstLen = (size_t)peek.length;
                 break;
             }
         }
-        loupe_mkv_seek(_demux, _bytes, _fileLen, 0);
+        redroom_mkv_seek(_demux, _bytes, _fileLen, 0);
     }
     _videoFmt = CreateVideoFormat(_videoTrack, _bytes, _fileLen, firstFrame, firstLen);
     if (!_videoFmt) { [self close]; return NO; }
@@ -625,7 +625,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
         if (_lastVideoPtsNs > targetAheadNs && burst > 0) break;
 
         LPMkvPacket pkt;
-        if (!loupe_mkv_next(_demux, _bytes, _fileLen, &pkt)) {
+        if (!redroom_mkv_next(_demux, _bytes, _fileLen, &pkt)) {
             _eof = YES;
             if (_loop && _playing) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [self seekToSeconds:0]; [self play]; });
@@ -741,7 +741,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
     BOOL wasPlaying = _playing;
     _sync.rate = 0.0f;
     dispatch_sync(_demuxQueue, ^{
-        int64_t landedNs = loupe_mkv_seek(self->_demux, self->_bytes, self->_fileLen, targetNs);
+        int64_t landedNs = redroom_mkv_seek(self->_demux, self->_bytes, self->_fileLen, targetNs);
         self->_eof = NO;
         self->_lastVideoPtsNs = landedNs;
         @synchronized (self->_embeddedSubs) { [self->_embeddedSubs removeAllObjects]; }
@@ -794,9 +794,9 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
 - (CGImageRef)copyFrameAtCurrentTime {
     if (_closed || !_bytes || !_videoTrack || !_videoFmt) return NULL;
     double cur = [self currentTime];
-    uint64_t h = loupe_mkv_open(_bytes, _fileLen);
+    uint64_t h = redroom_mkv_open(_bytes, _fileLen);
     if (!h) return NULL;
-    loupe_mkv_seek(h, _bytes, _fileLen, (int64_t)(cur * 1e9));
+    redroom_mkv_seek(h, _bytes, _fileLen, (int64_t)(cur * 1e9));
     LPThumbCtx ctx = { NULL };
     VTDecompressionOutputCallbackRecord cb = { ThumbDecodeCallback, &ctx };
     VTDecompressionSessionRef sess = NULL;
@@ -804,7 +804,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
         LPMkvPacket pkt;
         int64_t targetNs = (int64_t)(cur * 1e9);
         int count = 0;
-        while (count < 120 && loupe_mkv_next(h, _bytes, _fileLen, &pkt)) {
+        while (count < 120 && redroom_mkv_next(h, _bytes, _fileLen, &pkt)) {
             if (pkt.track_num != _videoTrack.number || !pkt.length || pkt.offset + pkt.length > _fileLen) continue;
             if (count == 0 && !(pkt.flags & 1)) continue;
             count++;
@@ -829,7 +829,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
         VTDecompressionSessionInvalidate(sess);
         CFRelease(sess);
     }
-    loupe_mkv_drop(h);
+    redroom_mkv_drop(h);
     return ctx.image;
 }
 
@@ -847,7 +847,7 @@ LPImage *LPDecodeMKVThumb(NSString *path) {
     }
     if (_videoFmt) { CFRelease(_videoFmt); _videoFmt = NULL; }
     if (_audioFmt) { CFRelease(_audioFmt); _audioFmt = NULL; }
-    if (_demux) { loupe_mkv_drop(_demux); _demux = 0; }
+    if (_demux) { redroom_mkv_drop(_demux); _demux = 0; }
     if (_bytes) { munmap((void *)_bytes, _fileLen); _bytes = NULL; _fileLen = 0; }
     if (_fd >= 0) { close(_fd); _fd = -1; }
     _videoTrack = nil;

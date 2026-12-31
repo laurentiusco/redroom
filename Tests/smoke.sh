@@ -1,12 +1,12 @@
 #!/bin/zsh
-# Compile an isolated app with a private window test. No test hooks in Loupe.app.
+# Compile an isolated app with a private window test. No test hooks in Redroom.app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-temp=$(mktemp -d "${TMPDIR:-/tmp}/LoupeSmoke.XXXXXXXX")
+temp=$(mktemp -d "${TMPDIR:-/tmp}/RedroomSmoke.XXXXXXXX")
 trap 'rm -rf "$temp"' EXIT
 cp -R macos src "$temp/"
 cp Tests/Smoke.m "$temp/macos/"
-sed -i '' 's/"loupe_run"/"loupe_smoke"/; s/"loupe_trash"/"loupe_test_trash"/' "$temp/src/platform.blood"
+sed -i '' 's/"redroom_run"/"redroom_smoke"/; s/"redroom_trash"/"redroom_test_trash"/' "$temp/src/platform.blood"
 sed 's/"macos\/App.m"/"macos\/Smoke.m", "macos\/App.m"/' package.blood > "$temp/package.blood"
 mkdir -p "$temp/photos/Trip" "$temp/photos/.hidden" "$temp/photos/Test.app/Contents"
 sips -s format png Support/AppIcon.icns --out "$temp/photos/photo10.png" >/dev/null
@@ -24,5 +24,5 @@ if command -v ffmpeg >/dev/null 2>&1; then
   ffmpeg -v error -y -f lavfi -i testsrc=duration=1.0:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.0 \
     -c:v hevc_videotoolbox -pix_fmt yuv420p -c:a flac "$temp/media/hevc.mkv" 2>/dev/null || true
 fi
-blood build --release -o LoupeSmoke
-./LoupeSmoke "$temp/photos"
+blood build --release -o RedroomSmoke
+./RedroomSmoke "$temp/photos"

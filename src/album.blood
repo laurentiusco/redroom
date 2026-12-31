@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 @derive(Copy, Eq)
 priv enum Sort { Name, Created, Modified }

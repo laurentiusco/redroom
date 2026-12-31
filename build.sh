@@ -1,9 +1,9 @@
 #!/bin/zsh
-# Builds Loupe.app into ./build.
+# Builds Redroom.app into ./build.
 # Flags:
-#   --install            Copy built Loupe.app to ~/Applications and register with Launch Services.
+#   --install            Copy built Redroom.app to ~/Applications and register with Launch Services.
 #   --notarize [PROFILE] Sign with $SIGN_IDENTITY (Hardened Runtime), notarize via notarytool,
-#                        staple ticket, and write build/Loupe-<version>-macos-arm64.zip.
+#                        staple ticket, and write build/Redroom-<version>-macos-arm64.zip.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -28,12 +28,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p build
-blood build --release --opt z --lto full -o build/Loupe
-strip build/Loupe
-APP=build/Loupe.app
+blood build --release --opt z --lto full -o build/Redroom
+strip build/Redroom
+APP=build/Redroom.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp build/Loupe "$APP/Contents/MacOS/Loupe"
+cp build/Redroom "$APP/Contents/MacOS/Redroom"
 cp Support/Info.plist "$APP/Contents/Info.plist"
 # The pinned Blood toolchain emits Mach-O binaries with LC_BUILD_VERSION 15.0.
 plutil -replace LSMinimumSystemVersion -string 15.0 "$APP/Contents/Info.plist"
@@ -50,14 +50,14 @@ if [[ "$SIGN_IDENTITY" == "-" ]]; then
   codesign --force --sign - "$APP" >/dev/null
 else
   codesign --force --deep --options runtime --timestamp \
-    --entitlements Support/Loupe.entitlements \
+    --entitlements Support/Redroom.entitlements \
     --sign "$SIGN_IDENTITY" "$APP"
 fi
 codesign --verify --deep --strict "$APP"
 echo "Built $APP ($VERSION)"
 
 if [[ "$NOTARIZE" -eq 1 ]]; then
-  ZIP="build/Loupe-${VERSION}-macos-arm64.zip"
+  ZIP="build/Redroom-${VERSION}-macos-arm64.zip"
   rm -f "$ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
   xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
@@ -72,8 +72,8 @@ fi
 
 if [[ "$INSTALL" -eq 1 ]]; then
   mkdir -p ~/Applications
-  rm -rf ~/Applications/Loupe.app
-  ditto "$APP" ~/Applications/Loupe.app
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/Loupe.app
-  echo "Installed to ~/Applications/Loupe.app"
+  rm -rf ~/Applications/Redroom.app
+  ditto "$APP" ~/Applications/Redroom.app
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/Redroom.app
+  echo "Installed to ~/Applications/Redroom.app"
 fi

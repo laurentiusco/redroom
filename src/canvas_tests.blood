@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 test "Retina fit, actual pixels, gestures and clamping" {
     let lens = Lens { width: 800.0, height: 600.0, pixels_x: 4000.0, pixels_y: 2000.0, scale: 2.0, current: 1.0 }

@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 priv fn push_ebml_id(mut b: std.bytes.Bytes, id: u64) {
     if id <= 0xFF { b.push_byte(id.to_u8()) }

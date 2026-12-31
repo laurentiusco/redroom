@@ -36,21 +36,21 @@ typedef struct {
     uint32_t flags;
 } LPMkvPacket;
 
-extern uint64_t loupe_new_viewer(void);
-extern void loupe_drop_viewer(uint64_t handle);
-extern bool loupe_event(uint64_t handle, TEXT(action), TEXT(data), int64_t number);
-extern void loupe_zoom(LPLens *lens, TEXT(command), double amount);
-extern int64_t loupe_swipe(double dx, double dy);
-extern int64_t loupe_orientation(int64_t current, bool clockwise);
-extern int64_t loupe_flip_orientation(int64_t current, bool horizontal);
+extern uint64_t redroom_new_viewer(void);
+extern void redroom_drop_viewer(uint64_t handle);
+extern bool redroom_event(uint64_t handle, TEXT(action), TEXT(data), int64_t number);
+extern void redroom_zoom(LPLens *lens, TEXT(command), double amount);
+extern int64_t redroom_swipe(double dx, double dy);
+extern int64_t redroom_orientation(int64_t current, bool clockwise);
+extern int64_t redroom_flip_orientation(int64_t current, bool horizontal);
 
-extern uint64_t loupe_mkv_open(const uint8_t *data, size_t dataLength);
-extern uint64_t loupe_mkv_info(uint64_t handle, uint8_t *out, size_t outLength);
-extern bool loupe_mkv_next(uint64_t handle, const uint8_t *data, size_t dataLength, LPMkvPacket *pkt);
-extern int64_t loupe_mkv_seek(uint64_t handle, const uint8_t *data, size_t dataLength, int64_t target_ns);
-extern void loupe_mkv_drop(uint64_t handle);
-extern uint64_t loupe_parse_subtitles(const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
-extern uint64_t loupe_clean_subtitle(const uint8_t *raw, size_t rawLength, bool is_ass, uint8_t *out, size_t outLength);
+extern uint64_t redroom_mkv_open(const uint8_t *data, size_t dataLength);
+extern uint64_t redroom_mkv_info(uint64_t handle, uint8_t *out, size_t outLength);
+extern bool redroom_mkv_next(uint64_t handle, const uint8_t *data, size_t dataLength, LPMkvPacket *pkt);
+extern int64_t redroom_mkv_seek(uint64_t handle, const uint8_t *data, size_t dataLength, int64_t target_ns);
+extern void redroom_mkv_drop(uint64_t handle);
+extern uint64_t redroom_parse_subtitles(const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
+extern uint64_t redroom_clean_subtitle(const uint8_t *raw, size_t rawLength, bool is_ass, uint8_t *out, size_t outLength);
 
 NSData *LPEncodePaths(NSArray<NSString *> *paths);
 NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length);

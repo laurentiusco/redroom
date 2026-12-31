@@ -12,7 +12,7 @@
 
 // Only the Trash destination is simulated. Restoration still uses the real
 // file manager. Never put a fixture in the user's Trash.
-uint64_t loupe_test_trash(TEXT(file), uint8_t *out, size_t capacity) {
+uint64_t redroom_test_trash(TEXT(file), uint8_t *out, size_t capacity) {
     NSString *path = STRING(file);
     NSString *destination = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:@"trashed.jpg"];
     NSData *data = [destination dataUsingEncoding:NSUTF8StringEncoding];
@@ -169,25 +169,25 @@ static void CheckWindow(NSURL *folder) {
     CHECK(LPEvent(@"right", @"", 0));
     WAIT_FOR([host.window.subtitle containsString:@"100 × 200"] && [host.info.string containsString:@"100 × 200"]);
     NSString *rot90 = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
-    CHECK([rot90 containsString:@"data-loupe-orient=\"6\""] && ![rot90 containsString:@"xmlns=\"\""]);
+    CHECK([rot90 containsString:@"data-redroom-orient=\"6\""] && ![rot90 containsString:@"xmlns=\"\""]);
     CHECK(LPEvent(@"right", @"", 0));
     WAIT_FOR([host.window.subtitle containsString:@"200 × 100"]);
     NSString *rot180 = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
-    CHECK([rot180 containsString:@"data-loupe-orient=\"3\""]);
+    CHECK([rot180 containsString:@"data-redroom-orient=\"3\""]);
     CHECK(LPEvent(@"right", @"", 0));
     WAIT_FOR([host.window.subtitle containsString:@"100 × 200"]);
     CHECK(LPEvent(@"right", @"", 0));
     WAIT_FOR([host.window.subtitle containsString:@"200 × 100"]);
     NSString *rot360 = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
-    CHECK(![rot360 containsString:@"data-loupe-orient"]);
+    CHECK(![rot360 containsString:@"data-redroom-orient"]);
 
     // Flip H then Undo restores clean unwrapped SVG.
     CHECK(LPEvent(@"flipH", @"", 0));
     NSString *flipped = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
-    CHECK([flipped containsString:@"data-loupe-orient=\"2\""]);
+    CHECK([flipped containsString:@"data-redroom-orient=\"2\""]);
     CHECK(LPEvent(@"undo", @"", 0));
     NSString *unflipped = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
-    CHECK(![unflipped containsString:@"data-loupe-orient"]);
+    CHECK(![unflipped containsString:@"data-redroom-orient"]);
 
     // Rotate CCW then Undo restores 200x100 and unwraps cleanly.
     CHECK(LPEvent(@"left", @"", 0));
@@ -195,7 +195,7 @@ static void CheckWindow(NSURL *folder) {
     CHECK(LPEvent(@"undo", @"", 0));
     WAIT_FOR([host.window.subtitle containsString:@"200 × 100"]);
     NSString *undone = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
-    CHECK(![undone containsString:@"data-loupe-orient"]);
+    CHECK(![undone containsString:@"data-redroom-orient"]);
 
     // Multi-select, bulk context menu, batch rotate + single undo, Compare mode, Strip EXIF + undo.
     NSString *p1 = first.path.stringByStandardizingPath, *p2 = second.path.stringByStandardizingPath;
@@ -295,7 +295,7 @@ static void CheckWindow(NSURL *folder) {
 
 // Exercise the actual window controllers without registering Finder services,
 // activating a foreground app or opening a user's saved session.
-uint8_t loupe_smoke(uint64_t handle) {
+uint8_t redroom_smoke(uint64_t handle) {
     alarm(45);
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -317,7 +317,7 @@ uint8_t loupe_smoke(uint64_t handle) {
         [host stopWatch];
         appDelegate = nil;
         host = nil;
-        fprintf(stderr, "Loupe window checks passed\n");
+        fprintf(stderr, "Redroom window checks passed\n");
     }
     return 0;
 }

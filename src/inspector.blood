@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 priv struct Metadata {
     path: str

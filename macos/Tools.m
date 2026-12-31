@@ -20,7 +20,7 @@ static NSURL *UniqueOutURL(NSURL *dir, NSString *filename) {
 
 static NSString *MakeUndoBackup(NSURL *srcURL) {
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                     [NSString stringWithFormat:@"loupe-undo-%@.%@", NSUUID.UUID.UUIDString, srcURL.pathExtension ?: @"img"]];
+                     [NSString stringWithFormat:@"redroom-undo-%@.%@", NSUUID.UUID.UUIDString, srcURL.pathExtension ?: @"img"]];
     if ([NSFileManager.defaultManager copyItemAtPath:srcURL.path toPath:tmp error:nil]) return tmp;
     return nil;
 }
@@ -1456,7 +1456,7 @@ void LPPresentConvertSheet(LPHost *target, NSArray<NSString *> *paths) {
         NSString *newP = [oldP.stringByDeletingLastPathComponent stringByAppendingPathComponent:next[i]];
         if ([oldP isEqual:newP]) continue;
         NSString *tmpP = [oldP.stringByDeletingLastPathComponent stringByAppendingPathComponent:
-                          [NSString stringWithFormat:@".loupe-ren-%@-%lu", NSUUID.UUID.UUIDString, (unsigned long)i]];
+                          [NSString stringWithFormat:@".redroom-ren-%@-%lu", NSUUID.UUID.UUIDString, (unsigned long)i]];
         if ([fm moveItemAtPath:oldP toPath:tmpP error:nil]) {
             [originals addObject:oldP];
             [temps addObject:tmpP];

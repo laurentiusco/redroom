@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 priv fn parse_interval(raw: str) -> i64 {
     match raw {
@@ -219,20 +219,20 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
     true
 }
 
-@export("loupe_new_viewer")
+@export("redroom_new_viewer")
 pub fn new_viewer() -> u64 {
     let .Ok(handle) = std.hot.try_box_new(Viewer {}) else { return 0 }
     handle
 }
 
-@export("loupe_drop_viewer")
+@export("redroom_drop_viewer")
 pub fn drop_viewer(handle: u64) {
     let _ = std.hot.try_box_drop<Viewer>(handle)
 }
 
 // AppKit serializes callbacks on the main thread. Keep the owning Blood state
 // in a thread-pinned box, never a pointer into the stack of a previous call.
-@export("loupe_event")
+@export("redroom_event")
 pub fn event(handle: u64, action: [u8], data: [u8], number: i64) -> bool {
     let .Some(v) = std.hot.try_box_take<Viewer>(handle) else { return false }
     let command = std.bytes.to_str(action) ?? ""

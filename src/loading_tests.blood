@@ -1,4 +1,4 @@
-namespace loupe
+namespace redroom
 
 test "a late preview never replaces full pixels or a new selection" {
     let display = Display { ticket: 42 }

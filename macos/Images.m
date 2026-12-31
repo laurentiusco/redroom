@@ -447,11 +447,11 @@ static NSData *Metadata(NSString *path) {
                         NO, 0.0, 0.0);
 }
 
-void loupe_metadata(TEXT(file), int64_t ticket) {
+void redroom_metadata(TEXT(file), int64_t ticket) {
     static dispatch_queue_t metaQueue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        metaQueue = dispatch_queue_create("app.loupe.metadata",
+        metaQueue = dispatch_queue_create("app.redroom.metadata",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     });
     LPHost *target = host;

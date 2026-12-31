@@ -1,5 +1,5 @@
 // Makes an app the default for photo file types.
-// Usage: swift Support/set-default-app.swift /path/to/Loupe.app
+// Usage: swift Support/set-default-app.swift /Applications/Redroom.app
 // Undo per type in Finder: Get Info → Open with → pick an app → Change All.
 import AppKit
 import ImageIO
