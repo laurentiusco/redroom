@@ -56,13 +56,17 @@ void redroom_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
     NSButton *button;
     if ([command isEqual:@"zoom"]) {
         button = [NSButton buttonWithTitle:@"Fit" target:host action:@selector(send:)];
-        button.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-        [button.widthAnchor constraintEqualToConstant:58].active = YES;
+        button.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+        [button.widthAnchor constraintGreaterThanOrEqualToConstant:60].active = YES;
     } else {
         button = [NSButton buttonWithImage:LPSymbol(STRING(symbol)) target:host action:@selector(send:)];
-        [button.widthAnchor constraintEqualToConstant:30].active = YES;
+        button.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightMedium];
+        [button.widthAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
     }
-    button.bordered = NO;
+    button.bezelStyle = NSBezelStyleToolbar;
+    button.bordered = YES;
+    button.refusesFirstResponder = YES;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:30].active = YES;
     button.identifier = command;
     button.toolTip = STRING(label);
     [button setAccessibilityLabel:button.toolTip];

@@ -28,6 +28,11 @@ static void CheckWindow(NSURL *folder) {
     NSURL *nested = [folder URLByAppendingPathComponent:@"Trip/nested.png"];
     CHECK(host.window.contentView != nil);
     CHECK(host.window.toolbar.items.count == 9);
+    [host.window layoutIfNeeded];
+    for (NSString *tid in @[@"sidebar", @"grid", @"zoomOut", @"zoom", @"zoomIn", @"play", @"share", @"info"]) {
+        NSButton *tb = host.buttons[tid];
+        CHECK(tb != nil && tb.bordered && tb.frame.size.width >= 34 && tb.frame.size.height >= 28);
+    }
     CHECK(host.pane.canvas.bounds.size.width > 100);
     CHECK(host.table.bounds.size.width >= 100);
     CHECK(host.inspector.collapsed);
