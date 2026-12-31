@@ -4,12 +4,12 @@
 
 # Redroom
 
-**A 732 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
+**A 784 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
 
-Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, cast over AirPlay, or browse your Apple Photos library.<br />
+Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, compress a 400 MB screen recording under 10 MB on-device, cast over AirPlay, or browse your Apple Photos library.<br />
 Signed, Apple notarized, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.5.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.6.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
@@ -19,9 +19,9 @@ macOS still makes browsing local media harder than it should be. Preview opens o
 
 Redroom opens photos, videos, and audio straight from disk and stays out of your way. Double-click one image in a 10,000-photo folder and pixels hit the screen in 29 ms while the rest of the folder scans in the background. Press `G` for a contact-sheet grid, `⌘F` to filter across filenames and folders, `⇧⌘L` to lock zoom across burst shots, or `⇧⌘P` to browse your Apple Photos library without touching Photos unless you ask.
 
-For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, AirPlay casting (with instant lossless MP4 remux for MKV/TS/AVI/FLV), Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, and HLS network streams.
+For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, AirPlay casting (with instant lossless MP4 remux for MKV/TS/AVI/FLV), Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, HLS network streams, and on-device Compress to Target Size (`⇧⌥⌘E`) so a 400 MB screen recording or iPhone clip fits under 8 MB, 10 MB, 25 MB, or 100 MB for Discord, Slack, or email without uploading private footage or wrestling with HandBrake.
 
-The signed, Apple-notarized `Redroom.app` bundle is 732 KB (351 KB zipped).
+The signed, Apple-notarized `Redroom.app` bundle is 784 KB (369 KB zipped).
 
 ## Why Redroom
 
@@ -36,12 +36,13 @@ The signed, Apple-notarized `Redroom.app` bundle is 732 KB (351 KB zipped).
 | EXIF, RGB histogram, exposure HUD (`H`), Apple Maps GPS | Yes | Separate modal | No | No |
 | Lossless rotate (`⌘L`/`⌘R`), flip, SVG rotate/flip, Crop (`C`), Strip EXIF | Yes | Partial | No | No |
 | Batch Convert / Resize (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG) | Yes | One by one | No | No |
+| Compress to Target Size (`⇧⌥⌘E`: 8/10/25/100 MB video, 200 KB–5 MB photo) | Yes | No | No | No |
 | Apple Vision OCR (`Copy Text`) & Background Removal (`Copy Subject`) | Yes | Partial | No | No |
 | MKV, WebM, MPEG-TS, AVI, FLV, Ogg, Opus, FLAC playback | Yes | No | No | Yes |
 | AirPlay casting (including 1-click lossless remux for MKV/TS/AVI/FLV) | Yes | No | MP4/MOV only | No |
 | Picture-in-Picture (`⌃⌘P`), Float-on-Top (`⌃⌘T`), 200% boost | Yes | No | PiP & Float | Partial |
 | Chapters, SRT/VTT/ASS subtitles with sync & size, A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
-| Signed & notarized bundle size | **732 KB** | System app | System app | ~120 MB+ |
+| Signed & notarized bundle size | **784 KB** | System app | System app | ~120 MB+ |
 
 Redroom talks directly to AppKit, ImageIO, VideoToolbox, AudioToolbox, AVKit, and PhotoKit. Trackpad gestures (pinch-to-zoom, two-finger double-tap, horizontal swipe, inertial pan), AirPlay, Picture-in-Picture, and HDR output work natively instead of through a cross-platform wrapper.
 
@@ -57,7 +58,7 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
+Download `Redroom-1.6.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
 
 ### Build from source
 
@@ -90,7 +91,7 @@ swift Support/set-default-app.swift /Applications/Redroom.app
 
 Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the notarized `Redroom.app` bundle at 732 KB (670 KB stripped Mach-O binary), including five container demuxers, subtitle parsers, and Vision tools.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the notarized `Redroom.app` bundle at 784 KB (721 KB stripped Mach-O binary), including five container demuxers, subtitle parsers, target-size compression planner, and Vision tools.
 - **Explicit OS boundary (`needs { Mac }`).** Every platform call (AppKit views, ImageIO, PhotoKit, AVKit, FSEvents, Finder operations, preferences) crosses one `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
 - **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`, `MkvPacket`) and borrowed `[u8]` slices pass directly between Blood and Objective-C. Folder scans, Photos fetches, track metadata, and EXIF data move as packed little-endian byte buffers instead of JSON.
 - **Five pure-Blood container demuxers.** `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` parse Matroska/WebM (tracks, `SeekHead`, `Cues`, clusters, chapters, Xiph/Fixed/EBML lacing), MPEG-TS/BDAV (`PAT`/`PMT`/`PES`, Annex-B to `avcC`/`hvcC`, ADTS to AAC), RIFF AVI (`hdrl`/`strl`/`movi`/`idx1`), FLV (AVC/AAC/MP3), Ogg (OpusHead, 3-header Vorbis Xiph, OggFLAC), and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file. Compressed packets go directly into macOS `VideoToolbox` (H.264, HEVC, VP9, AV1, ProRes, MPEG-2, MJPEG) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No FFmpeg, no `libmpv`, no external codecs.
@@ -101,8 +102,8 @@ Measured on an Apple silicon Mac against a 10,000-photo folder tree (20 subfolde
 
 | Metric | Result |
 | --- | --- |
-| Signed & notarized `Redroom.app` bundle | **732 KB** (351 KB zip download) |
-| Stripped arm64 executable | **670 KB** (686,416 bytes) |
+| Signed & notarized `Redroom.app` bundle | **784 KB** (369 KB zip download) |
+| Stripped arm64 executable | **721 KB** (738,352 bytes) |
 | Open 1 photo in a 10,000-photo folder | **29 ms** to pixels on screen |
 | Scan and sort 10,000 photos | **~52 ms** end to end (~2 ms to re-sort by name) |
 | Full-resolution 12 MP decode | **~20 ms** JPEG, **~25 ms** PNG |
@@ -150,6 +151,7 @@ Opening a disk folder includes its subfolders by default (toggle with `View -> I
 | Full screen / Float on Top | F or ⌃⌘F / ⌃⌘T |
 | Rotate / Flip (lossless EXIF & reversible SVG) | ⌘L / ⌘R, Image -> Flip Horizontal / Vertical |
 | Interactive Crop / Convert & Resize | C / ⌥⌘E (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG 2×/4×, Video -> MP4/HEVC/GIF) |
+| Compress to Target Size (images & video, single or bulk) | ⇧⌥⌘E (8/10/25/100 MB video presets, 200 KB–5 MB photo presets, custom MB/KB, H.264/HEVC, JPEG/HEIC/AVIF) |
 | Strip EXIF & GPS / Vision OCR / Remove Background | Image / Edit / right-click context menu |
 | Play / pause, seek, frame-step, speed | Space or K, J/L (±10s), ⌥←/⌥→ (±5s), , / . (frame-step), [ / ] (0.25× to 4×) |
 | Volume (up to 200% boost) & Mute | ↑ / ↓ (while playing media), HUD volume slider, M mute |
@@ -167,7 +169,7 @@ Opening a disk folder includes its subfolders by default (toggle with `View -> I
 - `src/main.blood` manages per-window Blood `Viewer` handles (`redroom_new_viewer` / `redroom_drop_viewer`) and dispatches AppKit events.
 - `src/viewer.blood` handles opening, Photos library sources, filtering, session restoration, folder refreshes, slideshows, single and batch rotate/flip/Trash, rename, and undo.
 - `src/album.blood` decodes binary scan buffers, groups subfolders or Photos months, filters multi-term search queries, and runs natural and date sorting.
-- `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` implement the five zero-copy pure-Blood container demuxers (Matroska/WebM with chapters, MPEG-TS/BDAV, RIFF AVI, FLV, and Ogg Opus/Vorbis/FLAC), Annex-B to `avcC`/`hvcC` and ADTS conversion, and SRT/WebVTT/ASS subtitle parsing.
+- `src/mkv.blood`, `src/demux.blood`, `src/subtitles.blood`, and `src/compress.blood` implement the five zero-copy pure-Blood container demuxers (Matroska/WebM with chapters, MPEG-TS/BDAV, RIFF AVI, FLV, and Ogg Opus/Vorbis/FLAC), Annex-B to `avcC`/`hvcC` and ADTS conversion, SRT/WebVTT/ASS subtitle parsing, and target-size video bitrate/resolution planning.
 - `src/loading.blood` manages selection tickets, adaptive full-decode timing, and directional neighbor prefetching.
 - `src/canvas.blood`, `src/menus.blood`, and `src/inspector.blood` handle zoom math, EXIF rotate/flip orientation algebra, menu/toolbar tables, HUD formatting, and metadata presentation.
 - `src/platform.blood` declares the C FFI interface. `macos/` implements the multi-window AppKit host (`App.m`), HDR/animated canvas (`Canvas.m`), hardware VideoToolbox/AudioToolbox/AVPlayer engine with AirPlay, PiP, 200% boost tap, lossless MP4 remux, chapters, A-B loop, sleep assertion, and audio album-art card (`Video.m`), Vision OCR/background removal, Crop, Compare, parallel Convert/Resize, and Batch Rename (`Tools.m`), contact-sheet grid (`Grid.m`), sidebar (`Sidebar.m`), histogram & overlays (`Window.m`), ImageIO decoders (`Images.m`), PhotoKit bridge (`Photos.m`), SVG/EXIF transforms & FSEvents watcher (`Platform.m`), and intelligent menus (`Menus.m`).
@@ -176,7 +178,7 @@ Opening a disk folder includes its subfolders by default (toggle with `View -> I
 Run the test suite and linter:
 
 ```bash
-blood test        # 27 unit tests covering sorting, filtering, Photos grouping, MKV/WebM/FLV/Ogg/Annex-B demuxing, chapters, subtitles, EXIF flip/rotate, zoom, loading, and metadata
+blood test        # 30 unit tests covering sorting, filtering, Photos grouping, MKV/WebM/FLV/Ogg/Annex-B demuxing, chapters, subtitles, target-size planning, EXIF flip/rotate, zoom, loading, and metadata
 blood lint        # static checks on Blood sources
-./Tests/smoke.sh  # exercises an isolated AppKit window across photos, grid, search, multi-select, bulk actions, SVG rotate/flip, Compare, Strip EXIF, MKV/WebM/HEVC+FLAC/TS/AVI/FLV/Opus/MP3 playback, Float-on-Top, lossless MP4 remux, and undo
+./Tests/smoke.sh  # exercises an isolated AppKit window across photos, grid, search, multi-select, bulk actions, SVG rotate/flip, Compare, Strip EXIF, MKV/WebM/HEVC+FLAC/TS/AVI/FLV/Opus/MP3 playback, Float-on-Top, lossless MP4 remux, target-size compression, and undo
 ```

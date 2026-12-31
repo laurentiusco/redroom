@@ -710,7 +710,7 @@ static BOOL IsMP4PassthroughAudio(NSString *codecID) {
            [codecID isEqualToString:@"A_EAC3"] || [codecID isEqualToString:@"A_ALAC"];
 }
 
-static BOOL RemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
+BOOL LPRemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
     int fd = -1; const uint8_t *bytes = NULL; size_t len = 0;
     if (!MMapFile(srcPath, &fd, &bytes, &len)) return NO;
     uint64_t handle = redroom_media_open(bytes, len);
@@ -867,6 +867,146 @@ static BOOL RemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
     return ok;
 }
 
+typedef struct {
+    AVAssetWriter *writer;
+    AVAssetWriterInput *vIn;
+    AVAssetWriterInputPixelBufferAdaptor *adaptor;
+    double minStepSec;
+    double lastPtsSec;
+    BOOL started;
+    NSInteger framesWritten;
+} LPTranscodeCtx;
+
+static void TranscodeDecodeCallback(void *refCon, void *frameRefCon, OSStatus status,
+                                    VTDecodeInfoFlags flags, CVImageBufferRef imageBuffer,
+                                    CMTime pts, CMTime dur) {
+    LPTranscodeCtx *ctx = (LPTranscodeCtx *)refCon;
+    if (status != noErr || !imageBuffer || ctx->writer.status != AVAssetWriterStatusWriting) return;
+    double s = CMTimeGetSeconds(pts);
+    if (!isfinite(s) || s < 0) s = ctx->framesWritten / 24.0;
+    if (ctx->started && ctx->minStepSec > 0 && (s - ctx->lastPtsSec) < ctx->minStepSec) return;
+    while (!ctx->vIn.isReadyForMoreMediaData && ctx->writer.status == AVAssetWriterStatusWriting) usleep(1000);
+    if (ctx->writer.status != AVAssetWriterStatusWriting) return;
+    CMTime outPts = CMTimeMake((int64_t)llround(s * 90000.0), 90000);
+    if (ctx->started && s <= ctx->lastPtsSec) {
+        s = ctx->lastPtsSec + 0.001;
+        outPts = CMTimeMake((int64_t)llround(s * 90000.0), 90000);
+    }
+    if (!ctx->started) {
+        [ctx->writer startSessionAtSourceTime:outPts];
+        ctx->started = YES;
+    }
+    if ([ctx->adaptor appendPixelBuffer:imageBuffer withPresentationTime:outPts]) {
+        ctx->lastPtsSec = s;
+        ctx->framesWritten++;
+    }
+}
+
+BOOL LPTranscodeDemuxedVideoToMP4(NSString *srcPath, NSURL *dstURL, LPVideoCompressPlan plan, BOOL hevc) {
+    int fd = -1; const uint8_t *bytes = NULL; size_t len = 0;
+    if (!MMapFile(srcPath, &fd, &bytes, &len)) return NO;
+    uint64_t handle = redroom_media_open(bytes, len);
+    if (!handle) { munmap((void *)bytes, len); close(fd); return NO; }
+
+    int64_t durNs = 0;
+    NSArray<LPMediaTrackInfo *> *tracks = ReadMediaInfo(handle, bytes, len, &durNs, NULL);
+    LPMediaTrackInfo *vTrack = nil;
+    for (LPMediaTrackInfo *t in tracks) if (t.kind == 1) { vTrack = t; break; }
+    BOOL ok = NO;
+    if (vTrack) {
+        size_t scratchCap = 2 * 1024 * 1024;
+        uint8_t *scratch = malloc(scratchCap);
+        const uint8_t *firstFrame = NULL; size_t firstLen = 0; NSData *vp9Copy = nil;
+        if ([vTrack.codecID isEqualToString:@"V_VP9"] && !vTrack.codecPrivate.length) {
+            LPMkvPacket peek;
+            while (redroom_media_next(handle, bytes, len, &peek, scratch, scratchCap)) {
+                const uint8_t *p = PacketPtr(&peek, bytes, len, scratch, scratchCap);
+                if (peek.track_num == vTrack.number && peek.length && p) {
+                    vp9Copy = [NSData dataWithBytes:p length:MIN((size_t)16, (size_t)peek.length)];
+                    firstFrame = vp9Copy.bytes; firstLen = vp9Copy.length;
+                    break;
+                }
+            }
+            redroom_media_seek(handle, bytes, len, 0);
+        }
+        CMVideoFormatDescriptionRef fmt = CreateVideoFormat(vTrack, firstFrame, firstLen);
+        if (fmt) {
+            [NSFileManager.defaultManager removeItemAtURL:dstURL error:nil];
+            AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:dstURL fileType:AVFileTypeMPEG4 error:nil];
+            writer.shouldOptimizeForNetworkUse = YES;
+            NSMutableDictionary *comp = [@{
+                AVVideoAverageBitRateKey: @(plan.video_bps),
+                AVVideoMaxKeyFrameIntervalDurationKey: @2.0,
+            } mutableCopy];
+            if (!hevc) comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
+            NSDictionary *vSettings = @{
+                AVVideoCodecKey: hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
+                AVVideoWidthKey: @(plan.out_width),
+                AVVideoHeightKey: @(plan.out_height),
+                AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
+                AVVideoCompressionPropertiesKey: comp,
+            };
+            AVAssetWriterInput *vIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vSettings];
+            vIn.expectsMediaDataInRealTime = NO;
+            NSDictionary *pbAttrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+            AVAssetWriterInputPixelBufferAdaptor *adaptor =
+                [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:vIn sourcePixelBufferAttributes:pbAttrs];
+            if (writer && [writer canAddInput:vIn]) {
+                [writer addInput:vIn];
+                if ([writer startWriting]) {
+                    LPTranscodeCtx ctx = {
+                        .writer = writer, .vIn = vIn, .adaptor = adaptor,
+                        .minStepSec = plan.max_fps > 0 ? (0.85 / (double)plan.max_fps) : 0.0,
+                        .lastPtsSec = -1.0, .started = NO, .framesWritten = 0,
+                    };
+                    VTDecompressionOutputCallbackRecord cb = { TranscodeDecodeCallback, &ctx };
+                    VTDecompressionSessionRef sess = NULL;
+                    if (VTDecompressionSessionCreate(kCFAllocatorDefault, fmt, NULL, (__bridge CFDictionaryRef)pbAttrs, &cb, &sess) == noErr && sess) {
+                        LPMkvPacket pkt;
+                        while (writer.status == AVAssetWriterStatusWriting &&
+                               redroom_media_next(handle, bytes, len, &pkt, scratch, scratchCap)) {
+                            const uint8_t *p = PacketPtr(&pkt, bytes, len, scratch, scratchCap);
+                            if (pkt.track_num != vTrack.number || !pkt.length || !p) continue;
+                            CMBlockBufferRef bb = NULL;
+                            if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt.length,
+                                    kCFAllocatorDefault, NULL, 0, (size_t)pkt.length, 0, &bb) == noErr && bb) {
+                                CMBlockBufferReplaceDataBytes(p, bb, 0, (size_t)pkt.length);
+                                CMSampleTimingInfo ti = {
+                                    .duration = pkt.duration_ns > 0 ? CMTimeMake(pkt.duration_ns, 1000000000) : kCMTimeInvalid,
+                                    .presentationTimeStamp = CMTimeMake(MAX((int64_t)0, pkt.pts_ns), 1000000000),
+                                    .decodeTimeStamp = kCMTimeInvalid,
+                                };
+                                size_t sz = (size_t)pkt.length;
+                                CMSampleBufferRef sb = NULL;
+                                if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, fmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
+                                    VTDecompressionSessionDecodeFrame(sess, sb, 0, NULL, NULL);
+                                    CFRelease(sb);
+                                }
+                                CFRelease(bb);
+                            }
+                        }
+                        VTDecompressionSessionWaitForAsynchronousFrames(sess);
+                        VTDecompressionSessionInvalidate(sess);
+                        CFRelease(sess);
+                    }
+                    [vIn markAsFinished];
+                    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+                    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+                    ok = (writer.status == AVAssetWriterStatusCompleted && ctx.framesWritten > 0);
+                }
+            }
+            if (!ok) [NSFileManager.defaultManager removeItemAtURL:dstURL error:nil];
+            CFRelease(fmt);
+        }
+        free(scratch);
+    }
+    redroom_media_drop(handle);
+    munmap((void *)bytes, len);
+    close(fd);
+    return ok;
+}
+
 void LPRemuxToMP4(LPHost *target, NSString *path) {
     if (!LPCanReadDiskFile(path) || !LPIsDemuxedPath(path) || LPIsAudioPath(path)) return;
     NSURL *src = [NSURL fileURLWithPath:path];
@@ -879,7 +1019,7 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
     LPRunOnHost(target, ^BOOL { LPToast(@"Remuxing to MP4 losslessly…"); return YES; });
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL ok = RemuxFileToMP4Sync(path, dst);
+        BOOL ok = LPRemuxFileToMP4Sync(path, dst);
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         dispatch_async(dispatch_get_main_queue(), ^{
             LPRunOnHost(target, ^BOOL {
@@ -2029,7 +2169,7 @@ static double LoadResumePosition(NSString *path) {
         LPToast(@"Preparing AirPlay stream (lossless remux)…");
         __weak LPVideoHostView *weakSelf = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            BOOL ok = RemuxFileToMP4Sync(srcPath, dstURL);
+            BOOL ok = LPRemuxFileToMP4Sync(srcPath, dstURL);
             dispatch_async(dispatch_get_main_queue(), ^{
                 LPVideoHostView *s = weakSelf;
                 if (!s || ![s->_path isEqual:srcPath]) {

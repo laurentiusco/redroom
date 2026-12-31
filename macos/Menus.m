@@ -180,9 +180,10 @@ NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths) {
     if (!paths.count) return nil;
     if (paths.count == 1) return LPContextMenu(paths[0]);
     LPHost *target = host;
-    NSUInteger n = paths.count, imgs = 0, rot = 0, strip = 0, readDisk = 0, modDisk = 0, phFav = 0, phDel = 0;
+    NSUInteger n = paths.count, imgs = 0, vids = 0, rot = 0, strip = 0, readDisk = 0, modDisk = 0, phFav = 0, phDel = 0;
     for (NSString *p in paths) {
-        if (!LPIsVideoPath(p)) imgs++;
+        if (LPIsVideoPath(p)) vids++;
+        else if (!LPIsAudioPath(p)) imgs++;
         if (LPCanRotatePath(p)) rot++;
         if (LPCanStripPath(p)) strip++;
         if (LPCanReadDiskFile(p)) readDisk++;
@@ -202,6 +203,9 @@ NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths) {
     if (imgs > 0)
         AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Convert / Resize %lu Images…", (unsigned long)imgs],
                    @"convert", @"arrow.triangle.2.circlepath");
+    if (imgs + vids > 0)
+        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Compress %lu Items to Size…", (unsigned long)(imgs + vids)],
+                   @"compress", @"arrow.down.right.and.arrow.up.left");
     if (rot > 0) {
         AddSeparator(menu);
         AddItemObj(menu, target, paths, @"Rotate Left", @"left", @"rotate.left");
@@ -262,6 +266,10 @@ NSMenu *LPContextMenu(NSString *path) {
             AddSeparator(menu);
             if (LPCanCropPath(path)) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
             AddItem(menu, target, path, @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
+            AddItem(menu, target, path, @"Compress to Size…", @"compress", @"arrow.down.right.and.arrow.up.left");
+        } else if (isVideo) {
+            AddSeparator(menu);
+            AddItem(menu, target, path, @"Compress to Size…", @"compress", @"arrow.down.right.and.arrow.up.left");
         }
         if (LPPhotoCanDelete(path)) {
             AddSeparator(menu);
@@ -303,6 +311,8 @@ NSMenu *LPContextMenu(NSString *path) {
     if (canCrop) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
     if (!isAudio && (!isVideo || !LPIsDemuxedPath(path)))
         AddItem(menu, target, path, isVideo ? @"Export Video…" : @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
+    if (!isAudio)
+        AddItem(menu, target, path, @"Compress to Size…", @"compress", @"arrow.down.right.and.arrow.up.left");
     if (isVideo && LPIsDemuxedPath(path))
         AddItem(menu, target, path, @"Remux to MP4 (Lossless)", @"remuxMP4", @"film.stack");
     if (canStrip) AddItem(menu, target, path, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
@@ -490,6 +500,8 @@ void redroom_action(TEXT(action), TEXT(file)) {
         [target.pane beginCompare:paths.count > 1 ? paths : [target selectedPaths]];
     } else if ([command isEqual:@"convert"]) {
         LPPresentConvertSheet(target, paths);
+    } else if ([command isEqual:@"compress"]) {
+        LPPresentCompressSheet(target, paths);
     } else if ([command isEqual:@"wallpaper"]) {
         LPSetWallpaper(target, path);
     } else if ([command isEqual:@"grabFrame"]) {

@@ -314,6 +314,33 @@ static void CheckWindow(NSURL *folder) {
         WAIT_FOR([NSFileManager.defaultManager fileExistsAtPath:remuxed.path]);
         AVURLAsset *mp4Asset = [AVURLAsset URLAssetWithURL:remuxed options:nil];
         CHECK(CMTimeGetSeconds(mp4Asset.duration) > 0.5 && [mp4Asset tracksWithMediaType:AVMediaTypeVideo].count == 1);
+
+        // Compress to Target Size: image (under 30 KB), MP4 video (under 150 KB), and MKV video (under 150 KB).
+        NSURL *cmpImg = [mediaDir URLByAppendingPathComponent:@"photo-30KB.jpg"];
+        uint64_t imgOutBytes = 0;
+        CHECK(LPCompressImageToTarget(second.path, cmpImg, @"public.jpeg", 30 * 1024, YES, &imgOutBytes));
+        CHECK(imgOutBytes > 0 && imgOutBytes <= 30 * 1024);
+        NSImage *decImg = [[NSImage alloc] initWithContentsOfURL:cmpImg];
+        CHECK(decImg.isValid);
+
+        NSURL *cmpMp4 = [mediaDir URLByAppendingPathComponent:@"clip-150KB.mp4"];
+        uint64_t vidOutBytes = 0;
+        CHECK(LPCompressVideoToTarget(remuxed.path, cmpMp4, 150 * 1024, NO, NO, nil, &vidOutBytes));
+        CHECK(vidOutBytes > 0 && vidOutBytes <= 150 * 1024);
+        AVURLAsset *cmpAsset = [AVURLAsset URLAssetWithURL:cmpMp4 options:nil];
+        CHECK(CMTimeGetSeconds(cmpAsset.duration) > 0.5 && [cmpAsset tracksWithMediaType:AVMediaTypeVideo].count == 1);
+
+        NSURL *cmpMkv = [mediaDir URLByAppendingPathComponent:@"mkv-150KB.mp4"];
+        uint64_t mkvOutBytes = 0;
+        CHECK(LPCompressVideoToTarget(mkvURL.path, cmpMkv, 150 * 1024, YES, YES, nil, &mkvOutBytes));
+        CHECK(mkvOutBytes > 0 && mkvOutBytes <= 150 * 1024);
+
+        // Context menu shows Compress to Size on photos and MKV, omits it on audio-only MP3.
+        CHECK(menuHas(LPContextMenu(first.path), @"compress"));
+        CHECK(menuHas(LPContextMenu(mkvURL.path), @"compress"));
+        if ([NSFileManager.defaultManager fileExistsAtPath:mp3URL.path]) {
+            CHECK(!menuHas(LPContextMenu(mp3URL.path), @"compress"));
+        }
     }
 
     // Non-rotatable format (GIF) omits Rotate from context menu and disables it in menu bar.

@@ -212,7 +212,7 @@ static NSArray *Files(NSPasteboard *board) {
         static NSSet<NSString *> *bulkCmds;
         static dispatch_once_t once;
         dispatch_once(&once, ^{
-            bulkCmds = [NSSet setWithArray:@[@"left", @"right", @"flipH", @"flipV", @"trash", @"convert",
+            bulkCmds = [NSSet setWithArray:@[@"left", @"right", @"flipH", @"flipV", @"trash", @"convert", @"compress",
                 @"rename", @"copyTo", @"moveTo", @"stripMeta", @"compare", @"share", @"favorite", @"copy", @"copyPath"]];
         });
         if ([bulkCmds containsObject:command]) {
@@ -356,6 +356,14 @@ static NSArray *Files(NSPasteboard *board) {
         if (!hasPhoto) return NO;
         if (bulk) { for (NSString *p in sel) if (!LPIsMediaPlaybackPath(p)) return YES; return NO; }
         return !isAudio && (!isVideo || !LPIsDemuxedPath(cur));
+    }
+    if ([command isEqual:@"compress"]) {
+        if (!hasPhoto) return NO;
+        if (bulk) {
+            for (NSString *p in sel) if (!LPIsAudioPath(p) && !LPIsStreamURL(p)) return YES;
+            return NO;
+        }
+        return !isAudio && !LPIsStreamURL(cur);
     }
     if ([command isEqual:@"remuxMP4"]) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
     if ([command isEqual:@"airplayCast"] || [command isEqual:@"abLoop"] ||

@@ -1,0 +1,29 @@
+namespace redroom
+
+test "video compress planner fits 400 MB 4K recording under 10 MB with downscale" {
+    // 2-minute 4K (3840x2160) clip targeting 10 MB H.264 with audio
+    let p = plan_video_compress(10 * 1024 * 1024, 120.0, 3840, 2160, true, false)
+    assert p.video_bps > 450000 && p.video_bps < 600000
+    assert p.audio_bps == 96000 && p.audio_channels == 2
+    assert p.out_height == 720 && p.out_width == 1280
+    assert (p.out_width % 2) == 0 && (p.out_height % 2) == 0
+    // Total planned size must stay comfortably under 10 MB
+    let est_bytes = ((p.video_bps + p.audio_bps.to_u64()).to_f64() * 120.0 / 8.0).to_u64()
+    assert est_bytes < 10 * 1024 * 1024
+}
+
+test "video compress planner preserves portrait aspect ratio and handles mute" {
+    // 30s portrait iPhone clip (1080x1920) targeting 25 MB HEVC, muted
+    let p = plan_video_compress(25 * 1024 * 1024, 30.0, 1080, 1920, false, true)
+    assert p.audio_bps == 0 && p.audio_channels == 0
+    assert p.out_width == 1080 && p.out_height == 1920 // never upscales, stays crisp 1080p
+    assert p.max_fps == 0
+}
+
+test "video compress adjustment steps down bitrate and resolution on overshoot" {
+    let p0 = plan_video_compress(10 * 1024 * 1024, 60.0, 1920, 1080, true, false)
+    let p1 = adjust_video_plan(p0, 10 * 1024 * 1024, 14 * 1024 * 1024)
+    assert p1.video_bps < p0.video_bps
+    assert p1.out_height < p0.out_height
+    assert (p1.out_width % 2) == 0 && (p1.out_height % 2) == 0
+}

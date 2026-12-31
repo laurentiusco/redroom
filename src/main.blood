@@ -181,7 +181,7 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         },
         "undo" => undo(mut v),
         "left" | "right" | "flipH" | "flipV" | "trash" | "copy" | "copyPath" | "ocr" | "copySubject" |
-        "stripMeta" | "crop" | "wallpaper" | "convert" | "remuxMP4" | "compare" | "grabFrame" | "trimVideo" |
+        "stripMeta" | "crop" | "wallpaper" | "convert" | "compress" | "remuxMP4" | "compare" | "grabFrame" | "trimVideo" |
         "reveal" | "share" | "favorite" | "rename" | "copyTo" | "moveTo" | "print" => {
             let paths = decode_paths(data)
             if paths.len() > 1 {

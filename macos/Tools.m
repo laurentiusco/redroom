@@ -1558,3 +1558,777 @@ void LPPresentBatchRenameSheet(LPHost *target, NSArray<NSString *> *paths) {
     [ctrl modeChanged:nil];
     [target.window beginSheet:sheet completionHandler:^(NSModalResponse resp) { activeRenameCtrl = nil; }];
 }
+
+#pragma mark - Compress to Target Size (Images & Video, On-Device)
+
+static NSString *FormatByteSize(uint64_t bytes) {
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL)
+        return [NSString stringWithFormat:@"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0)];
+    if (bytes >= 1024ULL * 1024ULL)
+        return [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)];
+    if (bytes >= 1024ULL)
+        return [NSString stringWithFormat:@"%.0f KB", (double)bytes / 1024.0];
+    return [NSString stringWithFormat:@"%llu B", bytes];
+}
+
+static NSString *TargetSizeTag(uint64_t bytes) {
+    if (bytes >= 1024ULL * 1024ULL && (bytes % (1024ULL * 1024ULL)) == 0)
+        return [NSString stringWithFormat:@"%lluMB", bytes / (1024ULL * 1024ULL)];
+    if (bytes >= 1024ULL * 1024ULL)
+        return [NSString stringWithFormat:@"%.1fMB", (double)bytes / (1024.0 * 1024.0)];
+    return [NSString stringWithFormat:@"%lluKB", MAX(1ULL, bytes / 1024ULL)];
+}
+
+static uint64_t FileSizeOnDisk(NSString *path) {
+    if (!path.length || LPIsPhotoURI(path)) return 0;
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    return [attrs[NSFileSize] unsignedLongLongValue];
+}
+
+static NSData *EncodeCGImageData(CGImageRef cg, NSString *uti, double quality, NSDictionary *metadata, BOOL stripMeta) {
+    if (!cg || !uti.length) return nil;
+    NSMutableData *buf = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)buf,
+                                                                  (__bridge CFStringRef)uti, 1, NULL);
+    if (!dest) return nil;
+    NSMutableDictionary *opts = [NSMutableDictionary dictionary];
+    opts[(__bridge id)kCGImageDestinationLossyCompressionQuality] = @(MAX(0.08, MIN(1.0, quality)));
+    if (!stripMeta && metadata) {
+        for (id key in @[(__bridge id)kCGImagePropertyExifDictionary,
+                         (__bridge id)kCGImagePropertyGPSDictionary,
+                         (__bridge id)kCGImagePropertyIPTCDictionary,
+                         (__bridge id)kCGImagePropertyTIFFDictionary]) {
+            if (metadata[key]) opts[key] = metadata[key];
+        }
+        if (opts[(__bridge id)kCGImagePropertyTIFFDictionary]) {
+            NSMutableDictionary *tiff = [opts[(__bridge id)kCGImagePropertyTIFFDictionary] mutableCopy];
+            [tiff removeObjectForKey:(__bridge id)kCGImagePropertyTIFFOrientation];
+            opts[(__bridge id)kCGImagePropertyTIFFDictionary] = tiff;
+        }
+    }
+    opts[(__bridge id)kCGImagePropertyOrientation] = @1;
+    CGImageDestinationAddImage(dest, cg, (__bridge CFDictionaryRef)opts);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok ? buf : nil;
+}
+
+BOOL LPCompressImageToTarget(NSString *srcPath, NSURL *dstURL, NSString *uti, uint64_t targetBytes, BOOL stripMeta, uint64_t *outFinalBytes) {
+    if (!srcPath.length || !dstURL || targetBytes < 4096) return NO;
+    if (!uti.length) uti = @"public.jpeg";
+    NSDictionary *props = nil;
+    CGImageRef orig = LoadUprightCGImage(srcPath, 2.0, &props, nil);
+    if (!orig) return NO;
+
+    NSData *bestData = nil;
+    CGImageRef current = CGImageRetain(orig);
+
+    for (int scaleRound = 0; scaleRound < 5; scaleRound++) {
+        // Quick check at high quality first.
+        NSData *hi = EncodeCGImageData(current, uti, 0.94, props, stripMeta);
+        if (hi.length > 0 && hi.length <= targetBytes) {
+            NSData *top = EncodeCGImageData(current, uti, 0.98, props, stripMeta);
+            bestData = (top.length > 0 && top.length <= targetBytes) ? top : hi;
+            break;
+        }
+
+        double loQ = (scaleRound == 0) ? 0.45 : (scaleRound < 4 ? 0.35 : 0.12);
+        NSData *loData = EncodeCGImageData(current, uti, loQ, props, stripMeta);
+        if (loData.length > 0 && loData.length <= targetBytes) {
+            // Binary search for highest quality fitting strictly under targetBytes.
+            double lo = loQ, hiQ = 0.94;
+            bestData = loData;
+            for (int it = 0; it < 7; it++) {
+                double mid = 0.5 * (lo + hiQ);
+                NSData *d = EncodeCGImageData(current, uti, mid, props, stripMeta);
+                if (d.length > 0 && d.length <= targetBytes) {
+                    bestData = d;
+                    lo = mid;
+                } else {
+                    hiQ = mid;
+                }
+            }
+            break;
+        }
+
+        // Even minimum quality at this resolution exceeds target: downscale proportionally.
+        bestData = loData ?: hi;
+        size_t cw = CGImageGetWidth(current), ch = CGImageGetHeight(current);
+        if (MAX(cw, ch) <= 160 || scaleRound == 4) break;
+        double ratio = (loData.length > 0) ? sqrt((double)targetBytes / (double)loData.length) * 0.90 : 0.70;
+        double factor = MAX(0.25, MIN(0.82, ratio));
+        CGImageRef smaller = ResizeCGImage(current, 0, factor);
+        CGImageRelease(current);
+        current = smaller;
+        if (!current) break;
+    }
+
+    if (current) CGImageRelease(current);
+    CGImageRelease(orig);
+    if (!bestData.length) return NO;
+    BOOL ok = [bestData writeToURL:dstURL atomically:YES];
+    if (ok && outFinalBytes) *outFinalBytes = bestData.length;
+    return ok;
+}
+
+static AVAsset *ResolveAssetForCompress(NSString *path, NSURL **outTempRemux) {
+    if (LPIsPhotoURI(path)) {
+        __block AVAsset *loaded = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        LPPhotoRequestPlayerItem(path, ^(AVPlayerItem *item) {
+            loaded = item.asset;
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+        return loaded;
+    }
+    if (LPIsDemuxedPath(path)) {
+        NSURL *tmp = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"redroom-cmp-%@.mp4", NSUUID.UUID.UUIDString]]];
+        if (LPRemuxFileToMP4Sync(path, tmp)) {
+            if (outTempRemux) *outTempRemux = tmp;
+            return [AVURLAsset URLAssetWithURL:tmp options:nil];
+        }
+        return nil;
+    }
+    return [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+}
+
+static BOOL TranscodeAssetToMP4(AVAsset *asset, NSURL *dstURL, LPVideoCompressPlan plan, BOOL hevc,
+                                BOOL muteAudio, void (^progress)(double)) {
+    AVAssetTrack *vTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!vTrack) return NO;
+    AVAssetTrack *aTrack = (!muteAudio && plan.audio_bps > 0) ? [asset tracksWithMediaType:AVMediaTypeAudio].firstObject : nil;
+    double durSec = CMTimeGetSeconds(asset.duration);
+    if (!isfinite(durSec) || durSec <= 0) durSec = 1.0;
+
+    NSError *err = nil;
+    AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:&err];
+    if (!reader) return NO;
+
+    NSDictionary *vReadOpts = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+    AVAssetReaderTrackOutput *vOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:vTrack outputSettings:vReadOpts];
+    vOut.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:vOut]) return NO;
+    [reader addOutput:vOut];
+
+    AVAssetReaderTrackOutput *aOut = nil;
+    if (aTrack) {
+        NSDictionary *aReadOpts = @{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVLinearPCMBitDepthKey: @16,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsFloatKey: @NO,
+            AVLinearPCMIsNonInterleaved: @NO,
+        };
+        aOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:aTrack outputSettings:aReadOpts];
+        aOut.alwaysCopiesSampleData = NO;
+        if ([reader canAddOutput:aOut]) [reader addOutput:aOut];
+        else aOut = nil;
+    }
+
+    [NSFileManager.defaultManager removeItemAtURL:dstURL error:nil];
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:dstURL fileType:AVFileTypeMPEG4 error:&err];
+    if (!writer) return NO;
+    writer.shouldOptimizeForNetworkUse = YES;
+
+    NSMutableDictionary *comp = [@{
+        AVVideoAverageBitRateKey: @(plan.video_bps),
+        AVVideoMaxKeyFrameIntervalDurationKey: @2.0,
+    } mutableCopy];
+    if (!hevc) comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
+    NSDictionary *vWriteOpts = @{
+        AVVideoCodecKey: hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(plan.out_width),
+        AVVideoHeightKey: @(plan.out_height),
+        AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
+        AVVideoCompressionPropertiesKey: comp,
+    };
+    AVAssetWriterInput *vIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vWriteOpts];
+    vIn.expectsMediaDataInRealTime = NO;
+    vIn.transform = vTrack.preferredTransform;
+    if (![writer canAddInput:vIn]) return NO;
+    [writer addInput:vIn];
+
+    AVAssetWriterInput *aIn = nil;
+    if (aOut) {
+        NSDictionary *aWriteOpts = @{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVEncoderBitRateKey: @(plan.audio_bps),
+            AVSampleRateKey: @(plan.audio_sample_rate ?: 44100),
+            AVNumberOfChannelsKey: @(plan.audio_channels ?: 2),
+        };
+        aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aWriteOpts];
+        aIn.expectsMediaDataInRealTime = NO;
+        if ([writer canAddInput:aIn]) [writer addInput:aIn];
+        else aIn = nil;
+    }
+
+    if (![reader startReading] || ![writer startWriting]) return NO;
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    dispatch_group_t grp = dispatch_group_create();
+    double minStep = plan.max_fps > 0 ? (0.85 / (double)plan.max_fps) : 0.0;
+
+    dispatch_group_enter(grp);
+    dispatch_queue_t vq = dispatch_queue_create("app.redroom.compress.v", DISPATCH_QUEUE_SERIAL);
+    __block double lastPts = -10.0;
+    __block double lastProg = -1.0;
+    [vIn requestMediaDataWhenReadyOnQueue:vq usingBlock:^{
+        while (vIn.isReadyForMoreMediaData) {
+            if (writer.status != AVAssetWriterStatusWriting) {
+                [vIn markAsFinished];
+                dispatch_group_leave(grp);
+                return;
+            }
+            CMSampleBufferRef sb = [vOut copyNextSampleBuffer];
+            if (!sb) {
+                [vIn markAsFinished];
+                dispatch_group_leave(grp);
+                return;
+            }
+            double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb));
+            if (minStep > 0 && isfinite(pts) && (pts - lastPts) < minStep) {
+                CFRelease(sb);
+                continue;
+            }
+            if (isfinite(pts)) lastPts = pts;
+            [vIn appendSampleBuffer:sb];
+            CFRelease(sb);
+            if (progress && isfinite(pts) && durSec > 0) {
+                double p = MAX(0.0, MIN(1.0, pts / durSec));
+                if (p - lastProg >= 0.12) { lastProg = p; progress(p); }
+            }
+        }
+    }];
+
+    if (aIn && aOut) {
+        dispatch_group_enter(grp);
+        dispatch_queue_t aq = dispatch_queue_create("app.redroom.compress.a", DISPATCH_QUEUE_SERIAL);
+        [aIn requestMediaDataWhenReadyOnQueue:aq usingBlock:^{
+            while (aIn.isReadyForMoreMediaData) {
+                if (writer.status != AVAssetWriterStatusWriting) {
+                    [aIn markAsFinished];
+                    dispatch_group_leave(grp);
+                    return;
+                }
+                CMSampleBufferRef sb = [aOut copyNextSampleBuffer];
+                if (!sb) {
+                    [aIn markAsFinished];
+                    dispatch_group_leave(grp);
+                    return;
+                }
+                [aIn appendSampleBuffer:sb];
+                CFRelease(sb);
+            }
+        }];
+    }
+
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    if (reader.status == AVAssetReaderStatusFailed) {
+        [writer cancelWriting];
+        [NSFileManager.defaultManager removeItemAtURL:dstURL error:nil];
+        return NO;
+    }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    BOOL ok = (writer.status == AVAssetWriterStatusCompleted);
+    if (!ok) {
+        if (writer.error) NSLog(@"Redroom compress failed: %@", writer.error);
+        [NSFileManager.defaultManager removeItemAtURL:dstURL error:nil];
+    }
+    return ok;
+}
+
+BOOL LPCompressVideoToTarget(NSString *srcPath, NSURL *dstURL, uint64_t targetBytes, BOOL hevc, BOOL muteAudio,
+                             void (^progress)(double), uint64_t *outFinalBytes) {
+    if (!srcPath.length || !dstURL || targetBytes < 32768) return NO;
+    NSURL *tempRemux = nil;
+    AVAsset *asset = ResolveAssetForCompress(srcPath, &tempRemux);
+    BOOL ok = NO;
+    uint64_t finalSz = 0;
+
+    if (asset) {
+        AVAssetTrack *vTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (vTrack) {
+            double dur = CMTimeGetSeconds(asset.duration);
+            if (!isfinite(dur) || dur <= 0) dur = 1.0;
+            uint32_t rawW = (uint32_t)MAX(64, llround(fabs(vTrack.naturalSize.width)));
+            uint32_t rawH = (uint32_t)MAX(64, llround(fabs(vTrack.naturalSize.height)));
+            BOOL hasAudio = !muteAudio && ([asset tracksWithMediaType:AVMediaTypeAudio].count > 0);
+            LPVideoCompressPlan plan;
+            uint32_t cflags = (hasAudio ? 1U : 0U) | (hevc ? 2U : 0U);
+            redroom_plan_video_compress(targetBytes, dur, rawW, rawH, cflags, &plan);
+            for (int attempt = 0; attempt < 3; attempt++) {
+                ok = TranscodeAssetToMP4(asset, dstURL, plan, hevc, muteAudio, attempt == 0 ? progress : nil);
+                if (!ok) break;
+                finalSz = FileSizeOnDisk(dstURL.path);
+                if (finalSz > 0 && finalSz <= targetBytes) break;
+                if (attempt < 2) redroom_adjust_video_plan(&plan, targetBytes, finalSz);
+            }
+        }
+    } else if (LPIsDemuxedPath(srcPath)) {
+        // Fallback for non-MP4 codecs (e.g. VP9 WebM, AV1 MKV, MJPEG AVI): hardware decode -> VideoToolbox encode.
+        NSUInteger pw = 0, ph = 0; double dur = 0;
+        LPMKVProbeDimensions(srcPath, &pw, &ph, &dur, NULL);
+        if (dur <= 0) dur = 1.0;
+        LPVideoCompressPlan plan;
+        redroom_plan_video_compress(targetBytes, dur, (uint32_t)(pw ?: 1280), (uint32_t)(ph ?: 720), hevc ? 2U : 0U, &plan);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            ok = LPTranscodeDemuxedVideoToMP4(srcPath, dstURL, plan, hevc);
+            if (!ok) break;
+            finalSz = FileSizeOnDisk(dstURL.path);
+            if (finalSz > 0 && finalSz <= targetBytes) break;
+            if (attempt < 2) redroom_adjust_video_plan(&plan, targetBytes, finalSz);
+        }
+    }
+
+    if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+    if (ok && outFinalBytes) *outFinalBytes = finalSz;
+    return ok;
+}
+
+@interface LPCompressController : NSObject <NSTextFieldDelegate>
+@property (weak) LPHost *host;
+@property NSArray<NSString *> *paths;
+@property NSWindow *sheet;
+@property NSSegmentedControl *presetSeg;
+@property NSTextField *sizeField;
+@property NSPopUpButton *unitPop;
+@property NSPopUpButton *formatPop;
+@property NSButton *optCheck;
+@property NSPopUpButton *destPop;
+@property NSTextField *planLabel;
+@property NSURL *chosenFolder;
+@property BOOL anyVideo;
+@property BOOL anyImage;
+// Probed metadata for single-file live plan preview
+@property uint64_t singleSrcBytes;
+@property double singleDur;
+@property uint32_t singleW, singleH;
+@property BOOL singleRotated;
+@property BOOL singleHasAudio;
+@end
+
+@implementation LPCompressController
+
+- (uint64_t)currentTargetBytes {
+    double val = _sizeField.doubleValue;
+    if (!isfinite(val) || val <= 0) return 0;
+    BOOL isMB = (_unitPop.indexOfSelectedItem == 0);
+    return (uint64_t)llround(val * (isMB ? (1024.0 * 1024.0) : 1024.0));
+}
+
+- (void)updatePlanPreview {
+    uint64_t target = [self currentTargetBytes];
+    if (target < 4096) {
+        _planLabel.stringValue = @"Enter a target size (at least 5 KB for images, 50 KB for video).";
+        return;
+    }
+    if (_paths.count == 1 && _anyVideo) {
+        BOOL hevc = (_formatPop.indexOfSelectedItem == 1);
+        BOOL mute = (_optCheck.state == NSControlStateValueOn);
+        LPVideoCompressPlan p;
+        uint32_t cflags = ((_singleHasAudio && !mute) ? 1U : 0U) | (hevc ? 2U : 0U);
+        redroom_plan_video_compress(target, _singleDur > 0 ? _singleDur : 10.0,
+                                    _singleW ?: 1920, _singleH ?: 1080,
+                                    cflags, &p);
+        uint32_t dw = _singleRotated ? p.out_height : p.out_width;
+        uint32_t dh = _singleRotated ? p.out_width : p.out_height;
+        NSString *codec = hevc ? @"HEVC" : @"H.264";
+        NSString *vRate = p.video_bps >= 1000000
+            ? [NSString stringWithFormat:@"%.1f Mbps", (double)p.video_bps / 1e6]
+            : [NSString stringWithFormat:@"%llu kbps", p.video_bps / 1000];
+        NSString *aPart = p.audio_bps > 0 ? [NSString stringWithFormat:@" + %u kbps AAC", p.audio_bps / 1000] : @" (muted)";
+        NSString *fpsPart = p.max_fps > 0 ? [NSString stringWithFormat:@" · %u fps", p.max_fps] : @"";
+        NSString *pctPart = @"";
+        if (_singleSrcBytes > target) {
+            int pct = (int)llround((1.0 - (double)target / (double)_singleSrcBytes) * 100.0);
+            pctPart = [NSString stringWithFormat:@" · ~%d%% smaller", pct];
+        } else if (_singleSrcBytes > 0) {
+            pctPart = [NSString stringWithFormat:@" · already under %@", TargetSizeTag(target)];
+        }
+        _planLabel.stringValue = [NSString stringWithFormat:@"%u × %u%@ · %@ %@%@%@",
+                                  dw, dh, fpsPart, codec, vRate, aPart, pctPart];
+    } else if (_paths.count == 1 && _anyImage) {
+        NSString *pctPart = @"";
+        if (_singleSrcBytes > target) {
+            int pct = (int)llround((1.0 - (double)target / (double)_singleSrcBytes) * 100.0);
+            pctPart = [NSString stringWithFormat:@" (~%d%% smaller)", pct];
+        } else if (_singleSrcBytes > 0) {
+            pctPart = [NSString stringWithFormat:@" (already %@)", FormatByteSize(_singleSrcBytes)];
+        }
+        _planLabel.stringValue = [NSString stringWithFormat:@"Auto quality & resolution search to stay under %@%@",
+                                  FormatByteSize(target), pctPart];
+    } else {
+        _planLabel.stringValue = [NSString stringWithFormat:@"Each of %lu files will be compressed under %@ on-device",
+                                  (unsigned long)_paths.count, FormatByteSize(target)];
+    }
+}
+
+- (void)presetChanged:(id)sender {
+    NSInteger idx = _presetSeg.selectedSegment;
+    if (_anyVideo) {
+        // 8 MB (Discord), 10 MB (Slack), 25 MB (Email), 100 MB, Custom
+        static const double mbVals[4] = {8, 10, 25, 100};
+        if (idx >= 0 && idx < 4) {
+            _sizeField.stringValue = [NSString stringWithFormat:@"%.0f", mbVals[idx]];
+            [_unitPop selectItemAtIndex:0]; // MB
+        } else {
+            [_sheet makeFirstResponder:_sizeField];
+        }
+    } else {
+        // 200 KB, 500 KB, 1 MB, 5 MB, Custom
+        if (idx == 0) { _sizeField.stringValue = @"200"; [_unitPop selectItemAtIndex:1]; }
+        else if (idx == 1) { _sizeField.stringValue = @"500"; [_unitPop selectItemAtIndex:1]; }
+        else if (idx == 2) { _sizeField.stringValue = @"1";   [_unitPop selectItemAtIndex:0]; }
+        else if (idx == 3) { _sizeField.stringValue = @"5";   [_unitPop selectItemAtIndex:0]; }
+        else { [_sheet makeFirstResponder:_sizeField]; }
+    }
+    [self updatePlanPreview];
+}
+
+- (void)controlTextDidChange:(NSNotification *)note {
+    _presetSeg.selectedSegment = 4; // Custom
+    [self updatePlanPreview];
+}
+
+- (void)optionChanged:(id)sender { [self updatePlanPreview]; }
+
+- (void)destChanged:(id)sender {
+    if (_destPop.indexOfSelectedItem == 1) {
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.canCreateDirectories = YES;
+        panel.prompt = @"Choose Folder";
+        NSString *lastDir = [NSUserDefaults.standardUserDefaults stringForKey:@"lastExportFolder"];
+        if (lastDir.length && [NSFileManager.defaultManager fileExistsAtPath:lastDir])
+            panel.directoryURL = [NSURL fileURLWithPath:lastDir];
+        [panel beginSheetModalForWindow:_sheet completionHandler:^(NSModalResponse resp) {
+            if (resp == NSModalResponseOK && panel.URL) {
+                self.chosenFolder = panel.URL;
+                [NSUserDefaults.standardUserDefaults setObject:panel.URL.path forKey:@"lastExportFolder"];
+                [self.destPop itemAtIndex:1].title = [@"Folder: " stringByAppendingString:panel.URL.lastPathComponent];
+            } else if (!self.chosenFolder) {
+                [self.destPop selectItemAtIndex:0];
+            }
+        }];
+    }
+}
+
+- (void)cancel:(id)sender {
+    [_host.window endSheet:_sheet returnCode:NSModalResponseCancel];
+}
+
+- (void)runCompress:(id)sender {
+    uint64_t targetBytes = [self currentTargetBytes];
+    if (targetBytes < (_anyVideo ? 50000ULL : 4096ULL)) {
+        NSBeep();
+        return;
+    }
+    NSInteger fmtIdx = _formatPop.indexOfSelectedItem;
+    BOOL optOn = (_optCheck.state == NSControlStateValueOn);
+    BOOL useFolder = (_destPop.indexOfSelectedItem == 1 && _chosenFolder != nil);
+    NSURL *outFolder = _chosenFolder;
+    LPHost *target = _host;
+    NSArray<NSString *> *items = _paths;
+    BOOL anyVid = _anyVideo, anyImg = _anyImage;
+    NSString *tag = TargetSizeTag(targetBytes);
+
+    [_host.window endSheet:_sheet returnCode:NSModalResponseOK];
+
+    LPRunOnHost(target, ^BOOL {
+        LPToast(items.count == 1
+            ? [NSString stringWithFormat:@"Compressing under %@…", FormatByteSize(targetBytes)]
+            : [NSString stringWithFormat:@"Compressing %lu items under %@…", (unsigned long)items.count, FormatByteSize(targetBytes)]);
+        return YES;
+    });
+
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        __block atomic_int okCount = 0;
+        __block uint64_t totalSrc = 0;
+        __block uint64_t totalDst = 0;
+        __block NSString *singleOutName = nil;
+
+        NSString *imgUTI = @"public.jpeg", *imgExt = @"jpg";
+        BOOL hevc = NO;
+        BOOL muteAudio = (anyVid && !anyImg) ? optOn : NO;
+        BOOL stripMeta = (!anyVid || anyImg) ? optOn : NO;
+
+        if (anyVid && !anyImg) {
+            hevc = (fmtIdx == 1);
+        } else if (!anyVid && anyImg) {
+            static NSString *const utis[3] = {@"public.jpeg", @"public.heic", @"public.avif"};
+            static NSString *const exts[3] = {@"jpg", @"heic", @"avif"};
+            imgUTI = utis[MIN(2, MAX(0, fmtIdx))];
+            imgExt = exts[MIN(2, MAX(0, fmtIdx))];
+        } else {
+            // Mixed selection
+            hevc = (fmtIdx == 1);
+            imgUTI = hevc ? @"public.heic" : @"public.jpeg";
+            imgExt = hevc ? @"heic" : @"jpg";
+        }
+
+        // Process images in parallel, videos sequentially (VideoToolbox hardware encoder saturates silicon cleanly).
+        NSMutableArray<NSString *> *imgs = [NSMutableArray array];
+        NSMutableArray<NSString *> *vids = [NSMutableArray array];
+        for (NSString *p in items) {
+            if (LPIsVideoPath(p)) [vids addObject:p];
+            else if (!LPIsAudioPath(p) && !LPIsStreamURL(p)) [imgs addObject:p];
+        }
+
+        if (imgs.count) {
+            NSLock *statLock = [NSLock new];
+            NSUInteger workers = MAX((NSUInteger)2, MIN((NSUInteger)8, NSProcessInfo.processInfo.activeProcessorCount));
+            dispatch_semaphore_t sem = dispatch_semaphore_create((long)workers);
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            for (NSString *p in imgs) {
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                dispatch_group_async(grp, q, ^{
+                    @autoreleasepool {
+                        NSString *origName = LPIsPhotoURI(p) ? LPPhotoTitle(p, YES) : p.lastPathComponent;
+                        NSString *stem = origName.stringByDeletingPathExtension;
+                        NSURL *dir = outFolder ?: (LPIsPhotoURI(p)
+                            ? [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"]]
+                            : [NSURL fileURLWithPath:p.stringByDeletingLastPathComponent]);
+                        NSURL *dst = UniqueOutURL(dir, [NSString stringWithFormat:@"%@-%@.%@", stem, tag, imgExt]);
+                        uint64_t finalBytes = 0;
+                        if (LPCompressImageToTarget(p, dst, imgUTI, targetBytes, stripMeta, &finalBytes)) {
+                            atomic_fetch_add(&okCount, 1);
+                            [statLock lock];
+                            totalSrc += FileSizeOnDisk(p);
+                            totalDst += finalBytes;
+                            if (items.count == 1) singleOutName = dst.lastPathComponent;
+                            [statLock unlock];
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                });
+            }
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        }
+
+        for (NSUInteger vi = 0; vi < vids.count; vi++) {
+            @autoreleasepool {
+                NSString *p = vids[vi];
+                NSString *origName = LPIsPhotoURI(p) ? LPPhotoTitle(p, YES) : p.lastPathComponent;
+                NSString *stem = origName.stringByDeletingPathExtension;
+                NSURL *dir = outFolder ?: (LPIsPhotoURI(p)
+                    ? [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"]]
+                    : [NSURL fileURLWithPath:p.stringByDeletingLastPathComponent]);
+                NSURL *dst = UniqueOutURL(dir, [NSString stringWithFormat:@"%@-%@.mp4", stem, tag]);
+                uint64_t finalBytes = 0;
+                void (^prog)(double) = ^(double frac) {
+                    int pct = (int)llround(frac * 100.0);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LPRunOnHost(target, ^BOOL {
+                            LPToast(vids.count == 1
+                                ? [NSString stringWithFormat:@"Compressing video… %d%%", pct]
+                                : [NSString stringWithFormat:@"Compressing video %lu/%lu… %d%%",
+                                   (unsigned long)(vi + 1), (unsigned long)vids.count, pct]);
+                            return YES;
+                        });
+                    });
+                };
+                if (LPCompressVideoToTarget(p, dst, targetBytes, hevc, muteAudio, prog, &finalBytes)) {
+                    atomic_fetch_add(&okCount, 1);
+                    totalSrc += FileSizeOnDisk(p);
+                    totalDst += finalBytes;
+                    if (items.count == 1) singleOutName = dst.lastPathComponent;
+                }
+            }
+        }
+
+        double elapsed = CFAbsoluteTimeGetCurrent() - t0;
+        int n = atomic_load(&okCount);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPRunOnHost(target, ^BOOL {
+                if (n > 0) {
+                    if (n == 1 && totalDst > 0) {
+                        NSString *delta = (totalSrc > totalDst)
+                            ? [NSString stringWithFormat:@" (from %@, %d%% smaller)", FormatByteSize(totalSrc),
+                               (int)llround((1.0 - (double)totalDst / (double)totalSrc) * 100.0)]
+                            : @"";
+                        LPToast([NSString stringWithFormat:@"Saved %@ · %@%@ in %.1fs",
+                                 singleOutName ?: @"file", FormatByteSize(totalDst), delta, elapsed]);
+                    } else {
+                        LPToast([NSString stringWithFormat:@"Compressed %d items (%@ total) in %.1fs",
+                                 n, FormatByteSize(totalDst), elapsed]);
+                    }
+                    [target dispatch:@"changed" value:@"" number:0];
+                } else {
+                    LPToast(@"Couldn’t compress selected items");
+                }
+                return YES;
+            });
+        });
+    });
+}
+@end
+
+static LPCompressController *activeCompressCtrl;
+
+void LPPresentCompressSheet(LPHost *target, NSArray<NSString *> *paths) {
+    NSMutableArray<NSString *> *eligible = [NSMutableArray array];
+    BOOL anyVideo = NO, anyImage = NO, anyPhotos = NO;
+    uint64_t totalBytes = 0;
+    for (NSString *p in paths) {
+        if (LPIsAudioPath(p) || LPIsStreamURL(p)) continue;
+        [eligible addObject:p];
+        if (LPIsVideoPath(p)) anyVideo = YES; else anyImage = YES;
+        if (LPIsPhotoURI(p)) anyPhotos = YES;
+        totalBytes += FileSizeOnDisk(p);
+    }
+    if (!eligible.count) return;
+
+    LPCompressController *ctrl = [LPCompressController new];
+    ctrl.host = target;
+    ctrl.paths = eligible;
+    ctrl.anyVideo = anyVideo;
+    ctrl.anyImage = anyImage;
+    activeCompressCtrl = ctrl;
+
+    // Quick metadata probe for single-item live plan preview
+    if (eligible.count == 1) {
+        NSString *p = eligible[0];
+        ctrl.singleSrcBytes = FileSizeOnDisk(p);
+        if (anyVideo && !LPIsPhotoURI(p)) {
+            if (LPIsDemuxedPath(p)) {
+                NSUInteger w = 0, h = 0; double dur = 0;
+                LPMKVProbeDimensions(p, &w, &h, &dur, NULL);
+                ctrl.singleW = (uint32_t)w; ctrl.singleH = (uint32_t)h;
+                ctrl.singleDur = dur; ctrl.singleHasAudio = YES;
+            } else {
+                AVURLAsset *a = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:p] options:nil];
+                double dur = CMTimeGetSeconds(a.duration);
+                ctrl.singleDur = isfinite(dur) && dur > 0 ? dur : 0;
+                AVAssetTrack *vt = [a tracksWithMediaType:AVMediaTypeVideo].firstObject;
+                if (vt) {
+                    ctrl.singleW = (uint32_t)llround(fabs(vt.naturalSize.width));
+                    ctrl.singleH = (uint32_t)llround(fabs(vt.naturalSize.height));
+                    CGAffineTransform tr = vt.preferredTransform;
+                    ctrl.singleRotated = (fabs(tr.b) > 0.5 && fabs(tr.c) > 0.5);
+                }
+                ctrl.singleHasAudio = ([a tracksWithMediaType:AVMediaTypeAudio].count > 0);
+            }
+        }
+    }
+
+    NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 444, 304)
+                                                  styleMask:NSWindowStyleMaskTitled
+                                                    backing:NSBackingStoreBuffered defer:NO];
+    ctrl.sheet = sheet;
+    NSView *cv = sheet.contentView;
+
+    NSTextField *hdr = [NSTextField labelWithString:@"Compress to Target Size"];
+    hdr.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    hdr.frame = NSMakeRect(20, 266, 404, 22);
+    [cv addSubview:hdr];
+
+    NSString *subText;
+    if (eligible.count == 1) {
+        NSString *name = LPIsPhotoURI(eligible[0]) ? LPPhotoTitle(eligible[0], YES) : eligible[0].lastPathComponent;
+        if (ctrl.singleSrcBytes > 0 && ctrl.singleDur > 0)
+            subText = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", name, FormatByteSize(ctrl.singleSrcBytes), LPFormatDuration(ctrl.singleDur)];
+        else if (ctrl.singleSrcBytes > 0)
+            subText = [NSString stringWithFormat:@"%@  ·  %@", name, FormatByteSize(ctrl.singleSrcBytes)];
+        else
+            subText = name;
+    } else {
+        subText = totalBytes > 0
+            ? [NSString stringWithFormat:@"%lu selected items  ·  %@ total", (unsigned long)eligible.count, FormatByteSize(totalBytes)]
+            : [NSString stringWithFormat:@"%lu selected items", (unsigned long)eligible.count];
+    }
+    NSTextField *sub = [NSTextField labelWithString:subText];
+    sub.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    sub.textColor = NSColor.secondaryLabelColor;
+    sub.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    sub.frame = NSMakeRect(20, 244, 404, 18);
+    [cv addSubview:sub];
+
+    NSArray<NSString *> *presetLabels = anyVideo
+        ? @[@"8 MB", @"10 MB", @"25 MB", @"100 MB", @"Custom"]
+        : @[@"200 KB", @"500 KB", @"1 MB", @"5 MB", @"Custom"];
+    NSSegmentedControl *seg = [NSSegmentedControl segmentedControlWithLabels:presetLabels
+                                                                trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                      target:ctrl action:@selector(presetChanged:)];
+    seg.selectedSegment = 1; // Default: 10 MB for video, 500 KB for images
+    seg.frame = NSMakeRect(20, 206, 404, 26);
+    ctrl.presetSeg = seg;
+    [cv addSubview:seg];
+
+    void (^addLabel)(NSString *, CGFloat) = ^(NSString *txt, CGFloat y) {
+        NSTextField *l = [NSTextField labelWithString:txt];
+        l.alignment = NSTextAlignmentRight;
+        l.font = [NSFont systemFontOfSize:12.5];
+        l.frame = NSMakeRect(20, y + 3, 86, 18);
+        [cv addSubview:l];
+    };
+
+    addLabel(@"Target:", 168);
+    NSTextField *sizeField = [[NSTextField alloc] initWithFrame:NSMakeRect(114, 166, 108, 24)];
+    sizeField.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+    sizeField.alignment = NSTextAlignmentRight;
+    sizeField.delegate = ctrl;
+    ctrl.sizeField = sizeField;
+    [cv addSubview:sizeField];
+
+    NSPopUpButton *unitPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(228, 165, 76, 26) pullsDown:NO];
+    [unitPop addItemsWithTitles:@[@"MB", @"KB"]];
+    unitPop.target = ctrl; unitPop.action = @selector(optionChanged:);
+    ctrl.unitPop = unitPop;
+    [cv addSubview:unitPop];
+
+    addLabel(@"Format:", 130);
+    NSPopUpButton *fmtPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(114, 128, 310, 26) pullsDown:NO];
+    if (anyVideo && !anyImage)
+        [fmtPop addItemsWithTitles:@[@"MP4 (H.264 — Most Compatible)", @"MP4 (HEVC — Smaller / Sharper)"]];
+    else if (!anyVideo && anyImage)
+        [fmtPop addItemsWithTitles:@[@"JPEG (.jpg — Most Compatible)", @"HEIC (.heic — Smaller)", @"AVIF (.avif — Smallest)"]];
+    else
+        [fmtPop addItemsWithTitles:@[@"JPEG + MP4 H.264 (Compatible)", @"HEIC + MP4 HEVC (Smaller)"]];
+    fmtPop.target = ctrl; fmtPop.action = @selector(optionChanged:);
+    ctrl.formatPop = fmtPop;
+    [cv addSubview:fmtPop];
+
+    NSString *optTitle = (anyVideo && !anyImage)
+        ? @"Mute audio (more bitrate for video)"
+        : @"Strip EXIF & GPS metadata";
+    NSButton *opt = [NSButton checkboxWithTitle:optTitle target:ctrl action:@selector(optionChanged:)];
+    opt.frame = NSMakeRect(114, 100, 310, 20);
+    ctrl.optCheck = opt;
+    [cv addSubview:opt];
+
+    addLabel(@"Save to:", 66);
+    NSPopUpButton *dest = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(114, 64, 310, 26) pullsDown:NO];
+    [dest addItemsWithTitles:@[anyPhotos ? @"Desktop" : @"Same folder as original", @"Choose folder…"]];
+    dest.target = ctrl; dest.action = @selector(destChanged:);
+    ctrl.destPop = dest;
+    [cv addSubview:dest];
+
+    NSTextField *planLbl = [NSTextField labelWithString:@""];
+    planLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    planLbl.textColor = NSColor.secondaryLabelColor;
+    planLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    planLbl.frame = NSMakeRect(20, 42, 404, 16);
+    ctrl.planLabel = planLbl;
+    [cv addSubview:planLbl];
+
+    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:ctrl action:@selector(cancel:)];
+    cancel.frame = NSMakeRect(244, 10, 82, 28);
+    cancel.keyEquivalent = @"\033";
+    [cv addSubview:cancel];
+
+    NSButton *go = [NSButton buttonWithTitle:@"Compress" target:ctrl action:@selector(runCompress:)];
+    go.frame = NSMakeRect(334, 10, 90, 28);
+    go.keyEquivalent = @"\r";
+    go.bezelColor = NSColor.controlAccentColor;
+    [cv addSubview:go];
+
+    [ctrl presetChanged:nil];
+    [target.window beginSheet:sheet completionHandler:^(NSModalResponse resp) { activeCompressCtrl = nil; }];
+}

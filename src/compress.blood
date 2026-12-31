@@ -1,0 +1,149 @@
+namespace redroom
+
+// Pure-Blood bitrate, resolution, and frame-rate planner for on-device
+// target-size video compression (e.g. "fit a 400 MB clip under 10 MB / 25 MB / 100 MB").
+
+@repr(C)
+@derive(Copy)
+pub struct VideoCompressPlan {
+    video_bps: u64 = 0
+    audio_bps: u32 = 0
+    audio_channels: u32 = 0
+    audio_sample_rate: u32 = 0
+    out_width: u32 = 0
+    out_height: u32 = 0
+    max_fps: u32 = 0
+}
+
+priv fn round_even(v: u32) -> u32 {
+    let clamped = if v < 64 { 64 } else { v }
+    (clamped / 2) * 2
+}
+
+priv fn fit_short_edge(src_w: u32, src_h: u32, max_short: u32) -> (u32, u32) {
+    let w = if src_w > 0 { src_w } else { 1280 }
+    let h = if src_h > 0 { src_h } else { 720 }
+    let short = if w < h { w } else { h }
+    if short <= max_short || max_short == 0 {
+        return (round_even(w), round_even(h))
+    }
+    let scale = max_short.to_f64() / short.to_f64()
+    let nw = std.f64.round(w.to_f64() * scale).to_u32()
+    let nh = std.f64.round(h.to_f64() * scale).to_u32()
+    (round_even(nw), round_even(nh))
+}
+
+priv fn plan_video_compress(target_bytes: u64, duration_sec: f64, src_w: u32, src_h: u32, has_audio: bool, hevc: bool) -> VideoCompressPlan {
+    let dur = if duration_sec > 0.25 { duration_sec } else { 0.25 }
+    // Reserve ~8% + 24 KB fixed overhead for MP4 moov/boxes and VideoToolbox VBR variance.
+    let margin = std.f64.floor(target_bytes.to_f64() * 0.92).to_u64()
+    let overhead: u64 = 24576
+    let min_budget = std.f64.floor(target_bytes.to_f64() * 0.80).to_u64()
+    let budget_bytes = if margin > overhead {
+        let sub = margin - overhead
+        if sub > min_budget { sub } else { min_budget }
+    } else {
+        min_budget
+    }
+    let total_bps = std.f64.floor((budget_bytes.to_f64() * 8.0) / dur).to_u64()
+
+    let audio_bps: u32 = 0
+    let audio_ch: u32 = 0
+    let audio_sr: u32 = 0
+    if has_audio && total_bps >= 120000 {
+        let desired: u32 = if total_bps >= 1500000 { 128000 }
+            else if total_bps >= 600000 { 96000 }
+            else if total_bps >= 250000 { 64000 }
+            else { 48000 }
+        let cap = (total_bps / 4).to_u32()
+        audio_bps = if desired < cap { desired } else { cap }
+        if audio_bps < 32000 { audio_bps = 32000 }
+        if audio_bps >= 96000 {
+            audio_ch = 2
+            audio_sr = if audio_bps >= 128000 { 48000 } else { 44100 }
+        } else if audio_bps >= 64000 {
+            audio_ch = 2
+            audio_sr = 44100
+        } else {
+            audio_ch = 1
+            audio_sr = 32000
+        }
+    }
+
+    let raw_vbps = if total_bps > audio_bps.to_u64() + 50000 {
+        total_bps - audio_bps.to_u64()
+    } else {
+        50000
+    }
+    // Cap at 40 Mbps so short clips with large targets don't bloat unnecessarily.
+    let video_bps = if raw_vbps > 40000000 { 40000000 } else { raw_vbps }
+
+    // HEVC retains visual quality at ~30% lower bitrate than H.264.
+    let eff_bps = if hevc {
+        std.f64.round(video_bps.to_f64() * 1.45).to_u64()
+    } else {
+        video_bps
+    }
+
+    let max_short: u32 = if eff_bps >= 4500000 { 2160 }
+        else if eff_bps >= 1400000 { 1080 }
+        else if eff_bps >= 450000 { 720 }
+        else if eff_bps >= 180000 { 480 }
+        else { 360 }
+
+    let (out_width, out_height) = fit_short_edge(src_w, src_h, max_short)
+    let max_fps: u32 = if eff_bps < 350000 { 24 }
+        else if eff_bps < 900000 { 30 }
+        else { 0 }
+
+    VideoCompressPlan {
+        video_bps,
+        audio_bps,
+        audio_channels: audio_ch,
+        audio_sample_rate: audio_sr,
+        out_width,
+        out_height,
+        max_fps,
+    }
+}
+
+priv fn adjust_video_plan(plan: VideoCompressPlan, target_bytes: u64, actual_bytes: u64) -> VideoCompressPlan {
+    if actual_bytes <= target_bytes || actual_bytes == 0 || target_bytes == 0 { return plan }
+    let ratio = (target_bytes.to_f64() * 0.92) / actual_bytes.to_f64()
+    let factor = std.num.clamp(ratio, 0.25, 0.85)
+    let next_v = std.f64.floor(plan.video_bps.to_f64() * factor).to_u64()
+    let video_bps = if next_v < 45000 { 45000 } else { next_v }
+    let out_width = plan.out_width
+    let out_height = plan.out_height
+    // If overshoot was substantial (>25%), also step down resolution one notch.
+    if actual_bytes > (target_bytes * 5) / 4 {
+        let short = if out_width < out_height { out_width } else { out_height }
+        if short > 360 {
+            let target_short = std.f64.round(short.to_f64() * 0.75).to_u32()
+            let (nw, nh) = fit_short_edge(out_width, out_height, if target_short < 240 { 240 } else { target_short })
+            out_width = nw
+            out_height = nh
+        }
+    }
+    VideoCompressPlan {
+        video_bps,
+        audio_bps: plan.audio_bps,
+        audio_channels: plan.audio_channels,
+        audio_sample_rate: plan.audio_sample_rate,
+        out_width,
+        out_height,
+        max_fps: plan.max_fps,
+    }
+}
+
+@export("redroom_plan_video_compress")
+pub fn plan_video_compress_ffi(target_bytes: u64, duration_sec: f64, src_w: u32, src_h: u32, flags: u32, mut out: VideoCompressPlan) {
+    let has_audio = (flags & 1) != 0
+    let hevc = (flags & 2) != 0
+    out = plan_video_compress(target_bytes, duration_sec, src_w, src_h, has_audio, hevc)
+}
+
+@export("redroom_adjust_video_plan")
+pub fn adjust_video_plan_ffi(mut plan: VideoCompressPlan, target_bytes: u64, actual_bytes: u64) {
+    plan = adjust_video_plan(plan, target_bytes, actual_bytes)
+}

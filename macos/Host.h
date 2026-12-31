@@ -36,6 +36,16 @@ typedef struct {
     uint32_t flags;
 } LPMkvPacket;
 
+typedef struct {
+    uint64_t video_bps;
+    uint32_t audio_bps;
+    uint32_t audio_channels;
+    uint32_t audio_sample_rate;
+    uint32_t out_width;
+    uint32_t out_height;
+    uint32_t max_fps;
+} LPVideoCompressPlan;
+
 extern uint64_t redroom_new_viewer(void);
 extern void redroom_drop_viewer(uint64_t handle);
 extern bool redroom_event(uint64_t handle, TEXT(action), TEXT(data), int64_t number);
@@ -51,6 +61,11 @@ extern int64_t redroom_media_seek(uint64_t handle, const uint8_t *data, size_t d
 extern void redroom_media_drop(uint64_t handle);
 extern uint64_t redroom_parse_subtitles(const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
 extern uint64_t redroom_clean_subtitle(const uint8_t *raw, size_t rawLength, bool is_ass, uint8_t *out, size_t outLength);
+extern void redroom_plan_video_compress(uint64_t target_bytes, double duration_sec, uint32_t src_w, uint32_t src_h, uint32_t flags, LPVideoCompressPlan *out);
+extern void redroom_adjust_video_plan(LPVideoCompressPlan *plan, uint64_t target_bytes, uint64_t actual_bytes);
+
+BOOL LPRemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL);
+BOOL LPTranscodeDemuxedVideoToMP4(NSString *srcPath, NSURL *dstURL, LPVideoCompressPlan plan, BOOL hevc);
 
 NSData *LPEncodePaths(NSArray<NSString *> *paths);
 NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length);

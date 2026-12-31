@@ -103,7 +103,7 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
 @implementation LPPane {
     NSButton *_clearSearch;
     NSImageView *_searchIcon;
-    NSButton *_bulkCompare, *_bulkConvert, *_bulkRotate, *_bulkRename, *_bulkTrash, *_bulkClear;
+    NSButton *_bulkCompare, *_bulkConvert, *_bulkCompress, *_bulkRotate, *_bulkRename, *_bulkTrash, *_bulkClear;
 }
 - (instancetype)initWithFrame:(NSRect)frame owner:(LPHost *)owner {
     if ((self = [super initWithFrame:frame])) {
@@ -282,9 +282,10 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
             [bulk addSubview:b];
             return b;
         };
-        _bulkCompare = makeBulkBtn(@" Compare", @"compare", @"rectangle.split.2x1");
-        _bulkConvert = makeBulkBtn(@" Convert…", @"convert", @"arrow.triangle.2.circlepath");
-        _bulkRotate  = makeBulkBtn(@" Rotate", @"right", @"rotate.right");
+        _bulkCompare  = makeBulkBtn(@" Compare", @"compare", @"rectangle.split.2x1");
+        _bulkConvert  = makeBulkBtn(@" Convert…", @"convert", @"arrow.triangle.2.circlepath");
+        _bulkCompress = makeBulkBtn(@" Compress…", @"compress", @"arrow.down.right.and.arrow.up.left");
+        _bulkRotate   = makeBulkBtn(@" Rotate", @"right", @"rotate.right");
         _bulkRename  = makeBulkBtn(@" Rename…", @"rename", @"pencil");
         _bulkTrash   = makeBulkBtn(@" Trash", @"trash", @"trash");
         _bulkTrash.contentTintColor = NSColor.systemRedColor;
@@ -306,14 +307,17 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
     _bulkBar.hidden = !show;
     if (!show) return;
     _bulkLabel.stringValue = [NSString stringWithFormat:@"%lu selected", (unsigned long)paths.count];
-    NSUInteger imgs = 0, rot = 0, modDisk = 0, delAny = 0;
+    NSUInteger imgs = 0, vids = 0, rot = 0, modDisk = 0, delAny = 0;
     for (NSString *p in paths) {
-        if (!LPIsVideoPath(p)) imgs++;
+        if (LPIsVideoPath(p)) vids++;
+        else if (!LPIsAudioPath(p)) imgs++;
         if (LPCanRotatePath(p)) rot++;
         if (LPCanModifyDiskFile(p)) { modDisk++; delAny++; }
         else if (LPIsPhotoURI(p) && LPPhotoCanDelete(p)) delAny++;
     }
     _bulkCompare.hidden = !(imgs >= 2 && imgs <= 4);
+    _bulkConvert.hidden = (imgs == 0);
+    _bulkCompress.hidden = (imgs + vids == 0);
     _bulkRotate.hidden = (rot == 0);
     _bulkRename.hidden = (modDisk < 2);
     _bulkTrash.hidden = (delAny == 0);
@@ -464,7 +468,7 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
         NSSize ls = _bulkLabel.fittingSize;
         _bulkLabel.frame = NSMakeRect(x, 9, ls.width + 4, 16);
         x += ls.width + 14;
-        for (NSButton *btn in @[_bulkCompare, _bulkConvert, _bulkRotate, _bulkRename, _bulkTrash]) {
+        for (NSButton *btn in @[_bulkCompare, _bulkConvert, _bulkCompress, _bulkRotate, _bulkRename, _bulkTrash]) {
             if (btn.hidden) continue;
             NSSize bs = btn.fittingSize;
             btn.frame = NSMakeRect(x, 5, bs.width + 8, 24);
