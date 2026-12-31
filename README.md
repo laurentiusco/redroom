@@ -9,7 +9,7 @@
 Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, compress a 400 MB screen recording under 10 MB on-device, cast over AirPlay, or browse your Apple Photos library.<br />
 Signed, Apple notarized, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.6.2 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.7.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
@@ -58,7 +58,7 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.6.2-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
+Download `Redroom-1.7.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
 
 ### Build from source
 
@@ -77,15 +77,15 @@ open build/Redroom.app
 SIGN_IDENTITY="Developer ID Application: ..." ./build.sh --notarize [keychain-profile] --install
 ```
 
-### Set Redroom as your default photo viewer
+### Set Redroom as your default photo & video viewer
 
-To register an installed copy as the default handler for JPEG, PNG, HEIC, GIF, TIFF, WebP, AVIF, JPEG XL, SVG, and every camera RAW format ImageIO supports:
+On first launch, Redroom offers a one-click sheet to register as the default handler for **Photos & Videos**, **Photos Only**, or **Videos Only** (JPEG, PNG, HEIC, GIF, TIFF, WebP, AVIF, JPEG XL, SVG, camera RAW, MP4, MOV, M4V, MKV, WebM, MPEG-TS, AVI, and FLV). You can also open that sheet anytime from `Redroom -> Set as Default Viewer…`, or run the CLI helper:
 
 ```bash
 swift Support/set-default-app.swift /Applications/Redroom.app
 ```
 
-(Use `~/Applications/Redroom.app` if installed with `./build.sh --install`.) To revert any file type later, open Get Info in Finder, pick another app under Open with, and click Change All.
+Pass `--photos-only` or `--videos-only` to limit the CLI script. To revert any file type later, open Get Info in Finder, pick another app under Open with, and click Change All.
 
 ## Built with Blood
 
@@ -129,7 +129,7 @@ How it stays fast:
 - **Network streams:** Press `⌘U` (`File -> Open Network URL…`) to play HTTP/HTTPS video or HLS (`.m3u8`) streams directly in Redroom.
 - **Apple Photos library:** Press `⇧⌘P`, open `File -> Photos Library` (All Photos, Favorites, Screenshots, or any album), click **Photos Library** on the start screen, or drop a `.photoslibrary` bundle onto the window. All Photos, Favorites, and Screenshots group newest-first under sticky month headers, fetch iCloud originals on demand, play Live Photos and videos inline, toggle Favorites with `.`, and refresh live via PhotoKit.
 
-Opening a disk folder includes its subfolders by default (toggle with `View -> Include Subfolders`). Redroom remembers window size and position, sidebar state, background preference, sort order, playback resume positions (for media over 60 seconds), and your last open folder/file.
+Opening a single file automatically hides the sidebar for edge-to-edge viewing (press `⌃⌘S` or click the sidebar button to reveal it anytime, and `←`/`→` still flips through sibling files). Opening a folder, multi-file selection, or Apple Photos library shows the sidebar automatically. The top toolbar also adapts to what is open: photos show zoom, compress, and slideshow controls, videos replace zoom with Picture-in-Picture, AirPlay, and Compress to Size, and audio shows AirPlay without disabled placeholders. Opening a disk folder includes its subfolders by default (toggle with `View -> Include Subfolders`). Redroom remembers window size and position, sidebar state, background preference, sort order, playback resume positions (for media over 60 seconds), and your last open folder/file.
 
 ## Controls
 

@@ -79,6 +79,7 @@ void redroom_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
     toolbar.delegate = self;
     toolbar.displayMode = NSToolbarDisplayModeIconOnly;
     self.window.toolbar = toolbar;
+    LPUpdateToolbarForContext(self);
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar { return self.order; }
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar { return self.order; }
@@ -89,11 +90,59 @@ void redroom_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
     item.label = button.toolTip;
     item.view = button;
     item.autovalidates = NO;
+    self.toolbarItems[identifier] = item;
     return item;
 }
 @end
 
 void LPZoomLabel(NSString *text) { host.buttons[@"zoom"].title = text; }
+
+void LPUpdateToolbarForContext(LPHost *target) {
+    if (!target || !target.toolbarItems.count) return;
+    NSUInteger count = target.table.photoCount;
+    BOOL hasPhoto = count > 0;
+    BOOL grid = target.pane.gridVisible;
+    BOOL playingMedia = target.pane.canvas.videoHost.playingVideo;
+    BOOL isStream = playingMedia && (!hasPhoto || LPIsStreamURL(target.current));
+    BOOL isAudio = (hasPhoto && LPIsAudioPath(target.current)) || (playingMedia && target.pane.canvas.videoHost.isAudioOnly);
+    BOOL isVideo = (hasPhoto && LPIsVideoPath(target.current)) || (playingMedia && !isAudio);
+    BOOL isMedia = isVideo || isAudio;
+
+    BOOL showGrid     = hasPhoto;
+    BOOL showZoom     = hasPhoto && (!isMedia || grid);
+    BOOL showPiP      = isVideo && !isAudio && !grid;
+    BOOL showAirPlay  = isMedia && !grid;
+    BOOL showCompress = hasPhoto && !isAudio && !isStream && !grid;
+    BOOL showPlay     = hasPhoto && !isMedia && !grid && count > 1;
+    BOOL showShare    = hasPhoto && !isStream;
+    BOOL showInfo     = hasPhoto && !isStream;
+
+    NSDictionary<NSString *, NSNumber *> *vis = @{
+        @"grid": @(showGrid),
+        @"zoomOut": @(showZoom),
+        @"zoom": @(showZoom),
+        @"zoomIn": @(showZoom),
+        @"togglePiP": @(showPiP),
+        @"airplayCast": @(showAirPlay),
+        @"compress": @(showCompress),
+        @"play": @(showPlay),
+        @"share": @(showShare),
+        @"info": @(showInfo),
+    };
+    for (NSString *key in vis) {
+        BOOL show = vis[key].boolValue;
+        NSToolbarItem *item = target.toolbarItems[key];
+        if (@available(macOS 15.0, *)) {
+            if (item && item.hidden != !show) item.hidden = !show;
+        }
+        NSButton *btn = target.buttons[key];
+        if (btn) btn.enabled = show;
+    }
+    NSButton *airBtn = target.buttons[@"airplayCast"];
+    if (airBtn) {
+        airBtn.image = LPSymbol(isAudio ? @"airplayaudio" : @"airplayvideo");
+    }
+}
 
 void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, TEXT(bg)) {
     BOOL playing = (flags & LP_CTRL_PLAYING) != 0;
@@ -113,21 +162,14 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
     }
 
     NSUInteger count = host.table.photoCount;
-    BOOL hasPhoto = count > 0;
-    BOOL isMedia = hasPhoto && LPIsMediaPlaybackPath(host.current);
-    BOOL canZoom = hasPhoto && (!isMedia || grid);
-    for (NSString *command in @[@"zoomIn", @"zoomOut", @"zoom"])
-        host.buttons[command].enabled = canZoom;
-    for (NSString *command in @[@"share", @"grid"])
-        host.buttons[command].enabled = hasPhoto;
     host.buttons[@"grid"].image = LPSymbol(grid ? @"rectangle" : @"square.grid.2x2");
     host.buttons[@"grid"].toolTip = grid ? @"Single Photo View (G)" : @"Grid View (G)";
     host.pane.playing = playing;
     NSButton *playBtn = host.buttons[@"play"];
-    playBtn.enabled = count > 1;
     playBtn.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
     playBtn.toolTip = playing ? @"Pause Slideshow" : @"Play Slideshow";
     [playBtn setAccessibilityLabel:playBtn.toolTip];
+    LPUpdateToolbarForContext(host);
 
     if (appDelegate.active && appDelegate.active != host) return;
 
@@ -418,6 +460,16 @@ void redroom_action(TEXT(action), TEXT(file)) {
         }];
     } else if ([command isEqual:@"openURL"]) {
         LPPresentOpenURLSheet(target);
+    } else if ([command isEqual:@"setDefaultViewer"]) {
+        LPPresentDefaultViewerPrompt(target, NO);
+    } else if ([command isEqual:@"autoSidebar"]) {
+        BOOL show = [path isEqual:@"1"];
+        target.openedSingleFile = !show;
+        if (!target.pane.gridVisible) {
+            target.sidebar.collapsed = show
+                ? [NSUserDefaults.standardUserDefaults boolForKey:@"sidebarCollapsed"]
+                : YES;
+        }
     } else if ([command isEqual:@"floatTop"]) {
         BOOL next = (target.window.level != NSFloatingWindowLevel);
         target.window.level = next ? NSFloatingWindowLevel : NSNormalWindowLevel;
@@ -452,7 +504,9 @@ void redroom_action(TEXT(action), TEXT(file)) {
         LPRemuxToMP4(target, path);
     } else if ([command isEqual:@"sidebar"]) {
         [target.split toggleSidebar:nil];
-        [NSUserDefaults.standardUserDefaults setBool:target.sidebar.collapsed forKey:@"sidebarCollapsed"];
+        if (!target.openedSingleFile) {
+            [NSUserDefaults.standardUserDefaults setBool:target.sidebar.collapsed forKey:@"sidebarCollapsed"];
+        }
     } else if ([command isEqual:@"grid"]) {
         BOOL on = [path isEqual:@"1"];
         [target.pane endCrop];

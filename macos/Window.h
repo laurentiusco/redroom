@@ -107,10 +107,12 @@
 @property NSInteger selectionAnchor;
 @property NSMutableArray<NSString *> *order;
 @property NSMutableDictionary<NSString *, NSButton *> *buttons;
+@property NSMutableDictionary<NSString *, NSToolbarItem *> *toolbarItems;
 @property NSTimer *timer;
 @property FSEventStreamRef watchStream;
 @property id photoObserver;
 @property BOOL sidebarWasCollapsedBeforeGrid;
+@property BOOL openedSingleFile;
 @property BOOL ownsHandle;
 - (void)prepareWindow:(BOOL)buildMenus;
 - (BOOL)dispatch:(NSString *)command value:(NSString *)value number:(int64_t)number;
@@ -161,6 +163,8 @@ BOOL LPCompressImageToTarget(NSString *srcPath, NSURL *dstURL, NSString *uti, ui
 BOOL LPCompressVideoToTarget(NSString *srcPath, NSURL *dstURL, uint64_t targetBytes, BOOL hevc, BOOL muteAudio, void (^progress)(double), uint64_t *outFinalBytes);
 void LPPresentBatchRenameSheet(LPHost *target, NSArray<NSString *> *paths);
 void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL move);
+void LPPresentDefaultViewerPrompt(LPHost *target, BOOL automatic);
+void LPUpdateToolbarForContext(LPHost *target);
 void LPGrabVideoFrame(LPHost *target, NSString *path);
 void LPPresentTrimVideoSheet(LPHost *target, NSString *path);
 void LPRemuxToMP4(LPHost *target, NSString *path);

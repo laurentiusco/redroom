@@ -2332,3 +2332,114 @@ void LPPresentCompressSheet(LPHost *target, NSArray<NSString *> *paths) {
     [ctrl presetChanged:nil];
     [target.window beginSheet:sheet completionHandler:^(NSModalResponse resp) { activeCompressCtrl = nil; }];
 }
+
+#pragma mark - Set as Default Photo & Video Viewer
+
+static NSArray<UTType *> *LPPhotoDefaultTypes(void) {
+    NSMutableSet<NSString *> *ids = [NSMutableSet setWithArray:@[
+        UTTypeJPEG.identifier, UTTypePNG.identifier, UTTypeHEIC.identifier, UTTypeHEIF.identifier,
+        UTTypeGIF.identifier, UTTypeTIFF.identifier, UTTypeBMP.identifier, UTTypeWebP.identifier,
+        UTTypeSVG.identifier, @"public.avif", @"public.jpeg-xl", @"public.jpeg-2000",
+        @"com.adobe.raw-image", @"public.camera-raw-image",
+    ]];
+    NSArray<NSString *> *supported = CFBridgingRelease(CGImageSourceCopyTypeIdentifiers());
+    for (NSString *tid in supported) {
+        UTType *t = [UTType typeWithIdentifier:tid];
+        if (t && [t conformsToType:UTTypeRAWImage]) [ids addObject:tid];
+    }
+    NSMutableArray<UTType *> *out = [NSMutableArray arrayWithCapacity:ids.count];
+    for (NSString *tid in ids) {
+        UTType *t = [UTType typeWithIdentifier:tid];
+        if (t) [out addObject:t];
+    }
+    return out;
+}
+
+static NSArray<UTType *> *LPVideoDefaultTypes(void) {
+    NSMutableSet<UTType *> *types = [NSMutableSet set];
+    for (NSString *tid in @[
+        UTTypeMPEG4Movie.identifier, UTTypeQuickTimeMovie.identifier, @"com.apple.m4v-video",
+        @"public.mpeg", @"public.mpeg-2-transport-stream", @"public.avi",
+        @"org.matroska.mkv", @"org.webmproject.webm", @"com.adobe.flash-video",
+    ]) {
+        UTType *t = [UTType typeWithIdentifier:tid];
+        if (t) [types addObject:t];
+    }
+    for (NSString *ext in @[@"mp4", @"mov", @"m4v", @"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv"]) {
+        UTType *t = [UTType typeWithFilenameExtension:ext];
+        if (t) [types addObject:t];
+    }
+    return types.allObjects;
+}
+
+static BOOL LPIsAppDefaultForType(UTType *type) {
+    if (!type) return NO;
+    NSURL *cur = [NSWorkspace.sharedWorkspace URLForApplicationToOpenContentType:type];
+    NSURL *me = NSBundle.mainBundle.bundleURL;
+    if (!cur || !me) return NO;
+    return [cur.URLByResolvingSymlinksInPath.path isEqualToString:me.URLByResolvingSymlinksInPath.path];
+}
+
+static void LPApplyDefaultViewer(LPHost *target, BOOL photos, BOOL videos) {
+    NSURL *appURL = NSBundle.mainBundle.bundleURL;
+    if (!appURL || ![appURL.path hasSuffix:@".app"]) return;
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    if (photos) [types addObjectsFromArray:LPPhotoDefaultTypes()];
+    if (videos) [types addObjectsFromArray:LPVideoDefaultTypes()];
+    if (!types.count) return;
+
+    dispatch_group_t grp = dispatch_group_create();
+    __block atomic_int okCount = 0;
+    for (UTType *t in types) {
+        dispatch_group_enter(grp);
+        [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:appURL toOpenContentType:t completionHandler:^(NSError *err) {
+            if (!err) atomic_fetch_add(&okCount, 1);
+            dispatch_group_leave(grp);
+        }];
+    }
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        int ok = atomic_load(&okCount);
+        LPRunOnHost(target, ^BOOL {
+            if (ok > 0) {
+                NSString *what = (photos && videos) ? @"photo & video" : (photos ? @"photo" : @"video");
+                LPToast([NSString stringWithFormat:@"Redroom is now your default %@ viewer", what]);
+            } else {
+                LPToast(@"Couldn’t update default file associations");
+            }
+            return YES;
+        });
+    });
+}
+
+void LPPresentDefaultViewerPrompt(LPHost *target, BOOL automatic) {
+    if (!target.window) return;
+    NSURL *appURL = NSBundle.mainBundle.bundleURL;
+    if (!appURL || ![appURL.path hasSuffix:@".app"]) return;
+
+    BOOL photosDef = LPIsAppDefaultForType(UTTypeJPEG);
+    BOOL videosDef = LPIsAppDefaultForType(UTTypeMPEG4Movie);
+    if (automatic) {
+        if ([NSUserDefaults.standardUserDefaults boolForKey:@"defaultViewerPromptShown"]) return;
+        if (photosDef && videosDef) {
+            [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"defaultViewerPromptShown"];
+            return;
+        }
+    }
+
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Make Redroom your default viewer?";
+    alert.informativeText = @"Open photos and videos straight from Finder in Redroom (JPEG, PNG, HEIC, RAW, WebP, SVG, JXL, MP4, MOV, MKV, WebM, TS, AVI, and FLV). You can revert any file type anytime in Finder’s Get Info.";
+    [alert addButtonWithTitle:@"Photos & Videos"];
+    [alert addButtonWithTitle:@"Photos Only"];
+    [alert addButtonWithTitle:@"Videos Only"];
+    [alert addButtonWithTitle:@"Not Now"];
+    alert.buttons.lastObject.keyEquivalent = @"\033";
+
+    [alert beginSheetModalForWindow:target.window completionHandler:^(NSModalResponse resp) {
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"defaultViewerPromptShown"];
+        if (resp == NSAlertFirstButtonReturn) LPApplyDefaultViewer(target, YES, YES);
+        else if (resp == NSAlertSecondButtonReturn) LPApplyDefaultViewer(target, YES, NO);
+        else if (resp == NSAlertThirdButtonReturn) LPApplyDefaultViewer(target, NO, YES);
+    }];
+}

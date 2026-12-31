@@ -185,6 +185,7 @@ priv fn open_photos(mut v: Viewer, source: str, select: str) needs { Mac } {
     v.all_items.clear()
     v.album = Album {}
     if v.grid { set_grid(mut v, false) }
+    Mac.action("autoSidebar", "1")
     render_rows(v)
     show(mut v, true)
     Mac.save("lastFolder", source)
@@ -211,6 +212,8 @@ priv fn open_paths(mut v: Viewer, paths: Vec<str>, select: str) needs { Mac } {
     v.undo.clear()
     v.all_items.clear()
     if v.grid { set_grid(mut v, false) }
+    let single_file = paths.len() == 1 && !v.source.folder
+    Mac.action("autoSidebar", if single_file { "0" } else { "1" })
     // Seed an explicitly selected photo immediately so it decodes in parallel
     // with directory enumeration instead of waiting for large folder scans.
     if !v.source.select.is_empty() && Mac.kind(v.source.select) == 1 {

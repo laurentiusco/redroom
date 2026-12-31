@@ -147,8 +147,8 @@
     }
     _videoHost.frame = self.bounds;
     _videoHost.hidden = NO;
-    LPZoomLabel(LPIsAudioPath(path) ? @"Audio" : @"Video");
     [_videoHost openPath:path];
+    LPUpdateToolbarForContext(host);
 }
 
 - (void)playLivePhoto:(BOOL)active {

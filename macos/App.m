@@ -41,6 +41,7 @@ static NSArray *Files(NSPasteboard *board) {
         appDelegate.commands = [NSMutableDictionary dictionary];
     }
     self.buttons = [NSMutableDictionary dictionary];
+    self.toolbarItems = [NSMutableDictionary dictionary];
     self.order = [NSMutableArray array];
     self.selectedIndices = [NSMutableIndexSet indexSet];
     self.selectionAnchor = -1;
@@ -262,6 +263,10 @@ static NSArray *Files(NSPasteboard *board) {
     }
     if (urls.count) [primary openURLs:urls];
     else [primary dispatch:@"restore" value:@"" number:0];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!primary.window.attachedSheet) LPPresentDefaultViewerPrompt(primary, YES);
+    });
 
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         LPHost *winHost = [event.window.delegate isKindOfClass:LPHost.class] ? (LPHost *)event.window.delegate : nil;

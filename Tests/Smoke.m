@@ -27,18 +27,28 @@ static void CheckWindow(NSURL *folder) {
     NSURL *second = [folder URLByAppendingPathComponent:@"photo10.png"];
     NSURL *nested = [folder URLByAppendingPathComponent:@"Trip/nested.png"];
     CHECK(host.window.contentView != nil);
-    CHECK(host.window.toolbar.items.count == 9);
+    CHECK(host.window.toolbar.items.count == 12);
     [host.window layoutIfNeeded];
-    for (NSString *tid in @[@"sidebar", @"grid", @"zoomOut", @"zoom", @"zoomIn", @"play", @"share", @"info"]) {
+    // Open a folder first so photo toolbar items are visible and verify native bordered hit areas.
+    LPOpen(@[folder]);
+    WAIT_FOR(host.table.photoCount == 3 && [host.window.subtitle containsString:@"800 × 480"]);
+    [host.window layoutIfNeeded];
+    for (NSString *tid in @[@"sidebar", @"grid", @"zoomOut", @"zoom", @"zoomIn", @"compress", @"play", @"share", @"info"]) {
         NSButton *tb = host.buttons[tid];
         CHECK(tb != nil && tb.bordered && tb.frame.size.width >= 34 && tb.frame.size.height >= 28);
+        CHECK(!host.toolbarItems[tid].hidden);
     }
+    CHECK(host.toolbarItems[@"togglePiP"].hidden && host.toolbarItems[@"airplayCast"].hidden);
     CHECK(host.pane.canvas.bounds.size.width > 100);
     CHECK(host.table.bounds.size.width >= 100);
     CHECK(host.inspector.collapsed);
-    LPOpen(@[folder]);
-    WAIT_FOR(host.table.photoCount == 3 && [host.window.subtitle containsString:@"800 × 480"]);
+    CHECK(!host.sidebar.collapsed);
     CHECK(host.table.rows.count == 5);
+    // Opening a single file automatically collapses the sidebar; opening a folder restores it.
+    LPOpen(@[first]);
+    WAIT_FOR(host.sidebar.collapsed && [host.window.title isEqual:@"photo2.jpg"]);
+    LPOpen(@[folder]);
+    WAIT_FOR(!host.sidebar.collapsed && host.table.photoCount == 3 && [host.window.subtitle containsString:@"800 × 480"]);
     CHECK([host.window.title isEqual:@"photo2.jpg"]);
     CHECK(host.pane.canvas.photo.image != nil);
     CHECK(LPEvent(@"key", @"", 124));
@@ -239,6 +249,10 @@ static void CheckWindow(NSURL *folder) {
         CHECK(mkvThumb && mkvThumb.image.isValid && mkvThumb.pixels.width == 320 && mkvThumb.pixels.height == 180);
         LPOpen(@[mkvURL]);
         WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
+        // Video mode hides zoom & slideshow buttons and shows PiP, AirPlay, and Compress instead.
+        CHECK(host.toolbarItems[@"zoomOut"].hidden && host.toolbarItems[@"zoom"].hidden && host.toolbarItems[@"zoomIn"].hidden);
+        CHECK(host.toolbarItems[@"play"].hidden);
+        CHECK(!host.toolbarItems[@"togglePiP"].hidden && !host.toolbarItems[@"airplayCast"].hidden && !host.toolbarItems[@"compress"].hidden);
         CGImageRef frame = [host.pane.canvas.videoHost copyCurrentFrameImage];
         CHECK(frame != NULL && CGImageGetWidth(frame) == 320 && CGImageGetHeight(frame) == 180);
         CGImageRelease(frame);
@@ -304,6 +318,9 @@ static void CheckWindow(NSURL *folder) {
         CHECK(mp3Thumb && mp3Thumb.image.isValid && mp3Thumb.duration > 0.5);
         LPOpen(@[mp3URL]);
         WAIT_FOR(host.pane.canvas.videoHost.playingVideo && host.pane.canvas.videoHost.isAudioOnly);
+        // Audio mode hides zoom, PiP, and Compress, keeping AirPlay visible.
+        CHECK(host.toolbarItems[@"zoom"].hidden && host.toolbarItems[@"togglePiP"].hidden && host.toolbarItems[@"compress"].hidden);
+        CHECK(!host.toolbarItems[@"airplayCast"].hidden);
         [host.pane.canvas stopMedia];
     }
 
