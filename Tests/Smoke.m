@@ -253,6 +253,10 @@ static void CheckWindow(NSURL *folder) {
         CHECK(host.toolbarItems[@"zoomOut"].hidden && host.toolbarItems[@"zoom"].hidden && host.toolbarItems[@"zoomIn"].hidden);
         CHECK(host.toolbarItems[@"play"].hidden);
         CHECK(!host.toolbarItems[@"togglePiP"].hidden && !host.toolbarItems[@"airplayCast"].hidden && !host.toolbarItems[@"compress"].hidden);
+        // Exercise inline Trim toggle & Fit Window to Video without crashing or leaving modal state.
+        CHECK(LPEvent(@"trimVideo", @"", 0));
+        CHECK(LPEvent(@"trimVideo", @"", 0));
+        CHECK(LPEvent(@"fitVideoWindow", @"", 0));
         CGImageRef frame = [host.pane.canvas.videoHost copyCurrentFrameImage];
         CHECK(frame != NULL && CGImageGetWidth(frame) == 320 && CGImageGetHeight(frame) == 180);
         CGImageRelease(frame);

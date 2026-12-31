@@ -2,6 +2,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <MediaToolbox/MediaToolbox.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <CoreMedia/CoreMedia.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <sys/mman.h>
@@ -1069,6 +1070,7 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
 @property (readonly) AVSampleBufferDisplayLayer *displayLayer;
 @property (readonly) double duration;
 @property (readonly) BOOL hasVideo;
+@property (readonly) CGSize videoSize;
 @property (readonly) NSArray<LPMediaTrackInfo *> *audioTracks;
 @property (readonly) NSArray<LPMediaTrackInfo *> *subtitleTracks;
 @property (readonly) NSArray<LPChapter *> *chapters;
@@ -1175,6 +1177,14 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
             redroom_media_seek(_demux, _bytes, _fileLen, 0);
         }
         _videoFmt = CreateVideoFormat(_videoTrack, firstFrame, firstLen);
+        if (_videoFmt) {
+            CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(_videoFmt);
+            if (dim.width > 0 && dim.height > 0) _videoSize = CGSizeMake(dim.width, dim.height);
+        }
+        if (_videoSize.width <= 0 && _videoTrack.width > 0 && _videoTrack.height > 0) {
+            _videoSize = CGSizeMake(_videoTrack.displayWidth ?: _videoTrack.width,
+                                    _videoTrack.displayHeight ?: _videoTrack.height);
+        }
     }
 
     LPMediaTrackInfo *defAudio = nil;
@@ -1509,24 +1519,573 @@ static double LoadResumePosition(NSString *path) {
     return n ? n.doubleValue : 0.0;
 }
 
-#pragma mark - Unified Pro Video & Audio Host View (AirPlay, PiP, 200% Boost, Chapters, A-B Loop)
+#pragma mark - Unified Pro Video & Audio Host View (Frosted HUD, Preview Scrubber, Gestures, Media Keys, Inline Trim)
 
-@interface LPChapterTicksView : NSView
-@property NSArray<LPChapter *> *chapters;
-@property double duration;
+// Shared helper to execute lossless trim (supports MP4/MOV/M4V directly and MKV/TS/FLV via lossless remux).
+static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec, double endSec) {
+    if (!LPCanReadDiskFile(path) || !LPIsVideoPath(path) || endSec <= startSec + 0.1) return;
+    NSURL *src = [NSURL fileURLWithPath:path];
+    NSURL *dir = src.URLByDeletingLastPathComponent;
+    NSString *ext = path.pathExtension.lowercaseString;
+    BOOL demuxed = LPIsDemuxedPath(path);
+    AVFileType ft = (!demuxed && [ext isEqualToString:@"mov"]) ? AVFileTypeQuickTimeMovie : AVFileTypeMPEG4;
+    NSString *outExt = (!demuxed && [ext isEqualToString:@"mov"]) ? @"mov" : @"mp4";
+    NSString *base = [path.lastPathComponent.stringByDeletingPathExtension stringByAppendingString:@"-trimmed"];
+    NSURL *dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", base, outExt]];
+    for (int n = 2; n < 1000 && [NSFileManager.defaultManager fileExistsAtPath:dst.path]; n++)
+        dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.%@", base, n, outExt]];
+
+    LPRunOnHost(target, ^BOOL { LPToast(@"Trimming video losslessly…"); return YES; });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSURL *inputURL = src;
+        NSURL *tempRemux = nil;
+        if (demuxed) {
+            tempRemux = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"redroom-trim-%@.mp4", NSUUID.UUID.UUIDString]]];
+            if (!LPRemuxFileToMP4Sync(path, tempRemux)) {
+                [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t remux codec for lossless trim"); return YES; });
+                });
+                return;
+            }
+            inputURL = tempRemux;
+        }
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:inputURL options:nil];
+        AVAssetExportSession *exp = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetPassthrough];
+        if (!exp) {
+            if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t trim video"); return YES; });
+            });
+            return;
+        }
+        exp.outputURL = dst;
+        exp.outputFileType = ft;
+        exp.shouldOptimizeForNetworkUse = YES;
+        exp.timeRange = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(startSec, 600), CMTimeMakeWithSeconds(endSec, 600));
+        [exp exportAsynchronouslyWithCompletionHandler:^{
+            if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+            BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LPRunOnHost(target, ^BOOL {
+                    LPToast(ok ? [@"Saved " stringByAppendingString:dst.lastPathComponent] : @"Couldn’t trim video");
+                    if (ok) [target dispatch:@"changed" value:@"" number:0];
+                    return YES;
+                });
+            });
+        }];
+    });
+}
+
+// Background keyframe hover-preview thumbnail generator for Blood-demuxed containers (MKV/WebM/TS/AVI/FLV).
+@interface LPMkvPreviewGen : NSObject
+- (instancetype)initWithPath:(NSString *)path;
+- (void)requestThumbnailAtSeconds:(double)sec completion:(void (^)(NSImage *img))completion;
+- (void)invalidate;
 @end
-@implementation LPChapterTicksView
-- (NSView *)hitTest:(NSPoint)point { return nil; }
+
+@implementation LPMkvPreviewGen {
+    NSString *_path;
+    int _fd;
+    const uint8_t *_bytes;
+    size_t _fileLen;
+    uint64_t _demux;
+    uint64_t _vTrackNum;
+    CMVideoFormatDescriptionRef _vFmt;
+    VTDecompressionSessionRef _sess;
+    uint8_t *_scratch;
+    size_t _scratchCap;
+    dispatch_queue_t _queue;
+    _Atomic uint64_t _latestReq;
+    _Atomic BOOL _dead;
+    BOOL _ready;
+    LPThumbCtx _ctx;
+}
+
+- (instancetype)initWithPath:(NSString *)path {
+    if ((self = [super init])) {
+        _path = path;
+        _fd = -1;
+        _scratchCap = 2 * 1024 * 1024;
+        _queue = dispatch_queue_create("app.redroom.mkv.preview", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (void)dealloc { [self cleanupSync]; }
+
+- (void)cleanupSync {
+    if (_sess) { VTDecompressionSessionInvalidate(_sess); CFRelease(_sess); _sess = NULL; }
+    if (_vFmt) { CFRelease(_vFmt); _vFmt = NULL; }
+    if (_demux) { redroom_media_drop(_demux); _demux = 0; }
+    if (_bytes) { munmap((void *)_bytes, _fileLen); _bytes = NULL; _fileLen = 0; }
+    if (_fd >= 0) { close(_fd); _fd = -1; }
+    if (_scratch) { free(_scratch); _scratch = NULL; }
+    _ready = NO;
+}
+
+- (BOOL)ensureOpenSync {
+    if (_ready) return YES;
+    if (atomic_load(&_dead)) return NO;
+    if (!MMapFile(_path, &_fd, &_bytes, &_fileLen)) return NO;
+    _demux = redroom_media_open(_bytes, _fileLen);
+    if (!_demux) { [self cleanupSync]; return NO; }
+    _scratch = malloc(_scratchCap);
+    NSArray<LPMediaTrackInfo *> *tracks = ReadMediaInfo(_demux, _bytes, _fileLen, NULL, NULL);
+    LPMediaTrackInfo *vt = nil;
+    for (LPMediaTrackInfo *t in tracks) if (t.kind == 1 && (!vt || t.isDefault)) vt = t;
+    if (!vt || [vt.codecID isEqualToString:@"V_MJPEG"]) { [self cleanupSync]; return NO; }
+    _vTrackNum = vt.number;
+    const uint8_t *firstFrame = NULL; size_t firstLen = 0; NSData *vp9Copy = nil;
+    if ([vt.codecID isEqualToString:@"V_VP9"] && !vt.codecPrivate.length) {
+        LPMkvPacket peek;
+        while (redroom_media_next(_demux, _bytes, _fileLen, &peek, _scratch, _scratchCap)) {
+            const uint8_t *p = PacketPtr(&peek, _bytes, _fileLen, _scratch, _scratchCap);
+            if (peek.track_num == vt.number && peek.length && p) {
+                vp9Copy = [NSData dataWithBytes:p length:MIN((size_t)16, (size_t)peek.length)];
+                firstFrame = vp9Copy.bytes; firstLen = vp9Copy.length;
+                break;
+            }
+        }
+        redroom_media_seek(_demux, _bytes, _fileLen, 0);
+    }
+    _vFmt = CreateVideoFormat(vt, firstFrame, firstLen);
+    if (!_vFmt) { [self cleanupSync]; return NO; }
+    VTDecompressionOutputCallbackRecord cb = { ThumbDecodeCallback, &_ctx };
+    if (VTDecompressionSessionCreate(kCFAllocatorDefault, _vFmt, NULL, NULL, &cb, &_sess) != noErr || !_sess) {
+        [self cleanupSync];
+        return NO;
+    }
+    _ready = YES;
+    return YES;
+}
+
+- (void)requestThumbnailAtSeconds:(double)sec completion:(void (^)(NSImage *img))completion {
+    if (atomic_load(&_dead)) return;
+    uint64_t req = atomic_fetch_add(&_latestReq, 1) + 1;
+    dispatch_async(_queue, ^{
+        if (atomic_load(&self->_dead) || atomic_load(&self->_latestReq) != req) return;
+        if (![self ensureOpenSync]) return;
+        if (atomic_load(&self->_latestReq) != req) return;
+        redroom_media_seek(self->_demux, self->_bytes, self->_fileLen, (int64_t)(MAX(0, sec) * 1e9));
+        self->_ctx.image = NULL;
+        LPMkvPacket pkt;
+        int tries = 0;
+        while (tries < 60 && !self->_ctx.image &&
+               atomic_load(&self->_latestReq) == req &&
+               redroom_media_next(self->_demux, self->_bytes, self->_fileLen, &pkt, self->_scratch, self->_scratchCap)) {
+            const uint8_t *p = PacketPtr(&pkt, self->_bytes, self->_fileLen, self->_scratch, self->_scratchCap);
+            if (pkt.track_num != self->_vTrackNum || !pkt.length || !p) continue;
+            if (tries == 0 && !(pkt.flags & 1)) continue;
+            tries++;
+            CMBlockBufferRef bb = NULL;
+            if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt.length,
+                    kCFAllocatorDefault, NULL, 0, (size_t)pkt.length, 0, &bb) == noErr && bb) {
+                CMBlockBufferReplaceDataBytes(p, bb, 0, (size_t)pkt.length);
+                CMSampleTimingInfo ti = {
+                    .duration = kCMTimeInvalid,
+                    .presentationTimeStamp = CMTimeMake(pkt.pts_ns, 1000000000),
+                    .decodeTimeStamp = kCMTimeInvalid,
+                };
+                size_t sz = (size_t)pkt.length;
+                CMSampleBufferRef sb = NULL;
+                if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, self->_vFmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
+                    VTDecompressionSessionDecodeFrame(self->_sess, sb, 0, NULL, NULL);
+                    VTDecompressionSessionWaitForAsynchronousFrames(self->_sess);
+                    CFRelease(sb);
+                }
+                CFRelease(bb);
+            }
+        }
+        CGImageRef cg = self->_ctx.image;
+        self->_ctx.image = NULL;
+        if (cg) {
+            NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg))];
+            CGImageRelease(cg);
+            if (atomic_load(&self->_latestReq) == req) {
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(img); });
+            }
+        }
+    });
+}
+
+- (void)invalidate {
+    atomic_store(&_dead, YES);
+    atomic_fetch_add(&_latestReq, 1);
+    dispatch_async(_queue, ^{ [self cleanupSync]; });
+}
+@end
+
+// Spacious HUD icon button with subtle hover pill and no keyboard focus stealing.
+@interface LPHudButton : NSButton
+@end
+@implementation LPHudButton {
+    BOOL _hovered;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.bordered = NO;
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 8;
+        self.refusesFirstResponder = YES;
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+              owner:self userInfo:nil]];
+    }
+    return self;
+}
+- (void)mouseEntered:(NSEvent *)event {
+    _hovered = YES;
+    self.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.13].CGColor;
+}
+- (void)mouseExited:(NSEvent *)event {
+    _hovered = NO;
+    self.layer.backgroundColor = NSColor.clearColor.CGColor;
+}
+@end
+
+// Custom full-width video timeline scrubber with crimson progress, A-B range highlight,
+// chapter ticks, instant click-anywhere seek, hover preview callbacks, and inline Trim handles.
+typedef NS_ENUM(NSInteger, LPScrubDragKind) {
+    LPScrubDragNone = 0,
+    LPScrubDragPlayhead,
+    LPScrubDragTrimStart,
+    LPScrubDragTrimEnd,
+};
+
+@interface LPScrubberView : NSView
+@property double duration;
+@property double currentTime;
+@property double abStart;
+@property double abEnd;
+@property NSArray<LPChapter *> *chapters;
+@property BOOL trimMode;
+@property double trimStart;
+@property double trimEnd;
+@property (readonly) BOOL dragging;
+@property (copy) void (^onSeek)(double seconds, BOOL dragging);
+@property (copy) void (^onHover)(double seconds, CGFloat xInView, BOOL visible);
+@property (copy) void (^onTrimChange)(double startSec, double endSec, double previewSec);
+@end
+
+@implementation LPScrubberView {
+    BOOL _hovering;
+    CGFloat _hoverX;
+    LPScrubDragKind _dragKind;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _abStart = -1.0; _abEnd = -1.0;
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
+                    NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+              owner:self userInfo:nil]];
+    }
+    return self;
+}
+
+- (BOOL)dragging { return _dragKind != LPScrubDragNone; }
+
+- (CGFloat)trackInset { return 8.0; }
+
+- (CGFloat)xForTime:(double)t {
+    CGFloat ins = [self trackInset];
+    CGFloat w = MAX(1.0, self.bounds.size.width - ins * 2.0);
+    double frac = (_duration > 0) ? MAX(0.0, MIN(1.0, t / _duration)) : 0.0;
+    return ins + frac * w;
+}
+
+- (double)timeForX:(CGFloat)x {
+    CGFloat ins = [self trackInset];
+    CGFloat w = MAX(1.0, self.bounds.size.width - ins * 2.0);
+    double frac = MAX(0.0, MIN(1.0, (x - ins) / w));
+    return (_duration > 0) ? frac * _duration : 0.0;
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
-    if (_duration <= 0 || !_chapters.count) return;
-    [[NSColor colorWithWhite:1 alpha:0.65] setFill];
-    for (LPChapter *c in _chapters) {
-        if (c.startSec <= 0.1 || c.startSec >= _duration) continue;
-        CGFloat x = floor((c.startSec / _duration) * self.bounds.size.width);
-        NSRectFill(NSMakeRect(x, 4, 1.5, self.bounds.size.height - 8));
+    NSRect b = self.bounds;
+    CGFloat ins = [self trackInset];
+    CGFloat tw = MAX(1.0, b.size.width - ins * 2.0);
+    CGFloat th = (_hovering || _dragKind != LPScrubDragNone || _trimMode) ? 6.5 : 4.0;
+    CGFloat ty = floor((b.size.height - th) / 2.0);
+    NSRect trackRect = NSMakeRect(ins, ty, tw, th);
+
+    // Base track
+    [[NSColor colorWithWhite:1 alpha:0.22] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:trackRect xRadius:th / 2 yRadius:th / 2] fill];
+
+    if (_duration > 0) {
+        // Hover ghost preview fill
+        if (_hovering && !_trimMode) {
+            CGFloat hx = MAX(ins, MIN(ins + tw, _hoverX));
+            [[NSColor colorWithWhite:1 alpha:0.16] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(ins, ty, hx - ins, th) xRadius:th / 2 yRadius:th / 2] fill];
+        }
+
+        // Played crimson progress fill
+        CGFloat px = [self xForTime:_currentTime];
+        [[NSColor colorWithRed:1.0 green:0.26 blue:0.34 alpha:0.96] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(ins, ty, MAX(0, px - ins), th) xRadius:th / 2 yRadius:th / 2] fill];
+
+        // A-B loop range highlight
+        if (_abStart >= 0 && !_trimMode) {
+            CGFloat ax = [self xForTime:_abStart];
+            if (_abEnd > _abStart) {
+                CGFloat bx = [self xForTime:_abEnd];
+                [[NSColor colorWithRed:1.0 green:0.74 blue:0.18 alpha:0.82] setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(ax, ty, MAX(2, bx - ax), th) xRadius:th / 2 yRadius:th / 2] fill];
+            } else {
+                [[NSColor colorWithRed:1.0 green:0.74 blue:0.18 alpha:0.95] setFill];
+                NSRectFill(NSMakeRect(ax - 1, ty - 3, 2, th + 6));
+            }
+        }
+
+        // Chapter ticks
+        if (_chapters.count && !_trimMode) {
+            [[NSColor colorWithWhite:0 alpha:0.65] setFill];
+            for (LPChapter *c in _chapters) {
+                if (c.startSec <= 0.1 || c.startSec >= _duration - 0.1) continue;
+                CGFloat cx = floor([self xForTime:c.startSec]);
+                NSRectFill(NSMakeRect(cx, ty, 2.0, th));
+            }
+        }
+
+        // Inline Trim overlay (QuickTime-style golden range + chunky draggable handles)
+        if (_trimMode) {
+            CGFloat lx = [self xForTime:_trimStart];
+            CGFloat rx = [self xForTime:_trimEnd];
+            [[NSColor colorWithWhite:0 alpha:0.55] setFill];
+            NSRectFill(NSMakeRect(ins, ty - 3, MAX(0, lx - ins), th + 6));
+            NSRectFill(NSMakeRect(rx, ty - 3, MAX(0, ins + tw - rx), th + 6));
+
+            NSColor *gold = [NSColor colorWithRed:0.98 green:0.76 blue:0.18 alpha:1.0];
+            [gold setFill];
+            NSRectFill(NSMakeRect(lx, ty + th + 1, MAX(2, rx - lx), 2.0));
+            NSRectFill(NSMakeRect(lx, ty - 3, MAX(2, rx - lx), 2.0));
+
+            NSRect lHandle = NSMakeRect(lx - 5, floor((b.size.height - 20) / 2), 10, 20);
+            NSRect rHandle = NSMakeRect(rx - 5, floor((b.size.height - 20) / 2), 10, 20);
+            [[NSBezierPath bezierPathWithRoundedRect:lHandle xRadius:3.5 yRadius:3.5] fill];
+            [[NSBezierPath bezierPathWithRoundedRect:rHandle xRadius:3.5 yRadius:3.5] fill];
+            [[NSColor colorWithWhite:0 alpha:0.55] setFill];
+            NSRectFill(NSMakeRect(NSMidX(lHandle) - 0.75, lHandle.origin.y + 5, 1.5, 10));
+            NSRectFill(NSMakeRect(NSMidX(rHandle) - 0.75, rHandle.origin.y + 5, 1.5, 10));
+        }
+
+        // Playhead knob
+        CGFloat ks = (_hovering || _dragKind == LPScrubDragPlayhead) ? 12.0 : 8.0;
+        NSRect knob = NSMakeRect(px - ks / 2, floor((b.size.height - ks) / 2), ks, ks);
+        [NSColor.whiteColor setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:knob] fill];
+    }
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    _hovering = YES;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    _hoverX = pt.x;
+    self.needsDisplay = YES;
+    if (_onHover && _duration > 0) _onHover([self timeForX:pt.x], pt.x, YES);
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    _hoverX = pt.x;
+    self.needsDisplay = YES;
+    if (_onHover && _duration > 0) _onHover([self timeForX:pt.x], pt.x, YES);
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    _hovering = NO;
+    self.needsDisplay = YES;
+    if (_onHover && _dragKind == LPScrubDragNone) _onHover(0, 0, NO);
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (_duration <= 0) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (_trimMode) {
+        CGFloat lx = [self xForTime:_trimStart];
+        CGFloat rx = [self xForTime:_trimEnd];
+        if (fabs(pt.x - lx) <= 12) _dragKind = LPScrubDragTrimStart;
+        else if (fabs(pt.x - rx) <= 12) _dragKind = LPScrubDragTrimEnd;
+        else _dragKind = LPScrubDragPlayhead;
+    } else {
+        _dragKind = LPScrubDragPlayhead;
+    }
+    [self applyDragAtX:pt.x dragging:YES];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (_dragKind == LPScrubDragNone) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self applyDragAtX:pt.x dragging:YES];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if (_dragKind == LPScrubDragNone) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    LPScrubDragKind kind = _dragKind;
+    _dragKind = LPScrubDragNone;
+    if (kind == LPScrubDragPlayhead && _onSeek) _onSeek([self timeForX:pt.x], NO);
+    if (!_hovering && _onHover) _onHover(0, 0, NO);
+    self.needsDisplay = YES;
+}
+
+- (void)applyDragAtX:(CGFloat)x dragging:(BOOL)dragging {
+    _hoverX = x;
+    double t = [self timeForX:x];
+    if (_dragKind == LPScrubDragTrimStart) {
+        _trimStart = MAX(0.0, MIN(_trimEnd - 0.25, t));
+        _currentTime = _trimStart;
+        if (_onTrimChange) _onTrimChange(_trimStart, _trimEnd, _trimStart);
+    } else if (_dragKind == LPScrubDragTrimEnd) {
+        _trimEnd = MIN(_duration, MAX(_trimStart + 0.25, t));
+        _currentTime = _trimEnd;
+        if (_onTrimChange) _onTrimChange(_trimStart, _trimEnd, _trimEnd);
+    } else {
+        _currentTime = t;
+        if (_onSeek) _onSeek(t, dragging);
+    }
+    if (_onHover && _duration > 0) _onHover(t, x, YES);
+    self.needsDisplay = YES;
+}
+@end
+
+// Custom 0%-200% volume bar with crimson boost segment above 100% and gentle magnetic snap at 100%.
+@interface LPVolumeBar : NSView
+@property float value; // 0.0 .. 2.0
+@property (copy) void (^onChange)(float val);
+@end
+
+@implementation LPVolumeBar {
+    BOOL _hovering;
+    BOOL _dragging;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _value = 1.0f;
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+              owner:self userInfo:nil]];
+    }
+    return self;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect b = self.bounds;
+    CGFloat ins = 6.0, tw = MAX(1.0, b.size.width - ins * 2.0), th = (_hovering || _dragging) ? 5.0 : 3.5;
+    CGFloat ty = floor((b.size.height - th) / 2.0);
+    [[NSColor colorWithWhite:1 alpha:0.22] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(ins, ty, tw, th) xRadius:th / 2 yRadius:th / 2] fill];
+
+    CGFloat midX = ins + tw * 0.5;
+    CGFloat vx = ins + tw * MAX(0.0f, MIN(1.0f, _value / 2.0f));
+    // 0-100% crisp white fill
+    CGFloat baseEnd = MIN(vx, midX);
+    if (baseEnd > ins) {
+        [NSColor.whiteColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(ins, ty, baseEnd - ins, th) xRadius:th / 2 yRadius:th / 2] fill];
+    }
+    // 100-200% crimson boost fill
+    if (vx > midX) {
+        [[NSColor colorWithRed:1.0 green:0.28 blue:0.35 alpha:0.98] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(midX, ty, vx - midX, th) xRadius:th / 2 yRadius:th / 2] fill];
+    }
+    // 100% notch
+    [[NSColor colorWithWhite:1 alpha:0.55] setFill];
+    NSRectFill(NSMakeRect(floor(midX), ty - 2, 1.0, th + 4));
+
+    CGFloat ks = (_hovering || _dragging) ? 10.0 : 7.0;
+    [NSColor.whiteColor setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(vx - ks / 2, floor((b.size.height - ks) / 2), ks, ks)] fill];
+}
+- (void)applyX:(CGFloat)x {
+    CGFloat ins = 6.0, tw = MAX(1.0, self.bounds.size.width - ins * 2.0);
+    float v = (float)(MAX(0.0, MIN(1.0, (x - ins) / tw)) * 2.0);
+    if (fabsf(v - 1.0f) < 0.045f) v = 1.0f; // clean snap back to 100%
+    _value = v;
+    self.needsDisplay = YES;
+    if (_onChange) _onChange(v);
+}
+- (void)mouseEntered:(NSEvent *)e { _hovering = YES; self.needsDisplay = YES; }
+- (void)mouseExited:(NSEvent *)e  { _hovering = NO;  self.needsDisplay = YES; }
+- (void)mouseDown:(NSEvent *)e    { _dragging = YES; [self applyX:[self convertPoint:e.locationInWindow fromView:nil].x]; }
+- (void)mouseDragged:(NSEvent *)e { [self applyX:[self convertPoint:e.locationInWindow fromView:nil].x]; }
+- (void)mouseUp:(NSEvent *)e      { _dragging = NO;  self.needsDisplay = YES; }
+@end
+
+// Floating hover-preview thumbnail + timestamp + chapter card above the scrubber.
+@interface LPScrubPreviewView : NSView
+@property NSImageView *thumbView;
+@property NSTextField *timeLbl;
+@property NSTextField *chapLbl;
+- (void)updateTime:(double)sec chapter:(NSString *)chapter thumbnail:(NSImage *)thumb;
+@end
+
+@implementation LPScrubPreviewView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.92].CGColor;
+        self.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        self.layer.borderWidth = 1.0;
+        self.layer.cornerRadius = 10;
+        self.shadow = ({ NSShadow *sh = [NSShadow new]; sh.shadowColor = [NSColor colorWithWhite:0 alpha:0.65]; sh.shadowBlurRadius = 12; sh.shadowOffset = NSMakeSize(0, -4); sh; });
+
+        _thumbView = [NSImageView new];
+        _thumbView.wantsLayer = YES;
+        _thumbView.layer.cornerRadius = 7;
+        _thumbView.layer.masksToBounds = YES;
+        _thumbView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [self addSubview:_thumbView];
+
+        _timeLbl = [NSTextField labelWithString:@"0:00"];
+        _timeLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        _timeLbl.textColor = NSColor.whiteColor;
+        _timeLbl.alignment = NSTextAlignmentCenter;
+        [self addSubview:_timeLbl];
+
+        _chapLbl = [NSTextField labelWithString:@""];
+        _chapLbl.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+        _chapLbl.textColor = NSColor.secondaryLabelColor;
+        _chapLbl.alignment = NSTextAlignmentCenter;
+        _chapLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self addSubview:_chapLbl];
+    }
+    return self;
+}
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)updateTime:(double)sec chapter:(NSString *)chapter thumbnail:(NSImage *)thumb {
+    _timeLbl.stringValue = LPFormatDuration(sec);
+    _chapLbl.stringValue = chapter ?: @"";
+    BOOL hasThumb = (thumb != nil);
+    BOOL hasChap = (chapter.length > 0);
+    _thumbView.hidden = !hasThumb;
+    if (thumb) _thumbView.image = thumb;
+    _chapLbl.hidden = !hasChap;
+    CGFloat w = hasThumb ? 172.0 : (hasChap ? 148.0 : 64.0);
+    CGFloat h = hasThumb ? (hasChap ? 132.0 : 116.0) : (hasChap ? 42.0 : 26.0);
+    self.frame = NSMakeRect(self.frame.origin.x, self.frame.origin.y, w, h);
+    if (hasThumb) {
+        _thumbView.frame = NSMakeRect(5, h - 95, w - 10, 90);
+        if (hasChap) {
+            _chapLbl.frame = NSMakeRect(6, 20, w - 12, 14);
+            _timeLbl.frame = NSMakeRect(6, 4, w - 12, 15);
+        } else {
+            _timeLbl.frame = NSMakeRect(6, 5, w - 12, 16);
+        }
+    } else if (hasChap) {
+        _chapLbl.frame = NSMakeRect(8, 22, w - 16, 14);
+        _timeLbl.frame = NSMakeRect(8, 5, w - 16, 15);
+    } else {
+        _timeLbl.frame = NSMakeRect(4, 5, w - 8, 16);
     }
 }
 @end
+
+__weak static LPVideoHostView *activeMediaHost;
 
 @interface LPVideoHostView () <AVPictureInPictureControllerDelegate>
 @end
@@ -1537,6 +2096,8 @@ static double LoadResumePosition(NSString *path) {
     BOOL _audioOnly;
     AVPlayer *_avPlayer;
     AVPlayerLayer *_avLayer;
+    AVAssetImageGenerator *_avPreviewGen;
+    LPMkvPreviewGen *_mkvPreviewGen;
     LPBoostCtx *_boostCtx;
     id _avEndObs;
     LPMediaEngine *_engine;
@@ -1550,13 +2111,20 @@ static double LoadResumePosition(NSString *path) {
     NSInteger _subSizeIdx; // 0=16pt, 1=20pt, 2=26pt
 
     BOOL _loop;
+    BOOL _showRemaining;
     double _abStart, _abEnd; // -1 = unset
     NSInteger _aspectMode;   // 0=Default, 1=Fill, 2=16:9, 3=4:3, 4=2.35:1
     NSInteger _rotQuarter;   // 0..3
     float _speed;
+    float _preHoldSpeed;
+    BOOL _holding2x;
     float _volume;           // 0.0 .. 2.0 (200% boost)
     BOOL _muted;
-    BOOL _scrubbing;
+    BOOL _trimMode;
+    BOOL _cursorInHud;
+    double _lastPreviewReqSec;
+    NSImage *_lastPreviewThumb;
+    double _scrollScrubAccum;
 
     IOPMAssertionID _sleepAssertion;
     BOOL _holdingSleep;
@@ -1566,29 +2134,108 @@ static double LoadResumePosition(NSString *path) {
     NSImageView *_artView;
     NSTextField *_audioTitle, *_audioSub, *_audioMeta;
     NSTextField *_subLabel;
-    NSView *_hud;
-    NSButton *_playBtn;
-    NSSlider *_scrubber;
-    LPChapterTicksView *_ticks;
-    NSTextField *_timeLabel;
-    NSButton *_speedBtn;
-    NSButton *_loopBtn;
-    NSButton *_tracksBtn;
-    NSButton *_pipBtn;
+    NSView *_centerBadge;
+    NSTextField *_centerBadgeLabel;
+    LPScrubPreviewView *_previewCard;
+
+    NSVisualEffectView *_hud;
+    NSTextField *_elapsedLabel;
+    LPScrubberView *_scrubber;
+    NSButton *_remainBtn;
+
+    // Normal playback row controls
+    LPHudButton *_speedBtn;
+    LPHudButton *_loopBtn;
+    LPHudButton *_tracksBtn;
+    LPHudButton *_frameBtn;
+    LPHudButton *_trimBtn;
+    LPHudButton *_back10Btn;
+    LPHudButton *_playBtn;
+    LPHudButton *_fwd10Btn;
+    LPHudButton *_muteBtn;
+    LPVolumeBar *_volBar;
     AVRoutePickerView *_routePicker;
-    NSButton *_muteBtn;
-    NSSlider *_volSlider;
-    NSButton *_frameBtn;
+
+    // Inline Trim row controls
+    NSTextField *_trimInfoLabel;
+    NSButton *_trimCancelBtn;
+    NSButton *_trimSaveBtn;
+
     NSTimer *_uiTimer;
     NSTimer *_hideHudTimer;
+    NSTimer *_singleClickTimer;
+    NSTimer *_hold2xTimer;
+    NSTimer *_badgeTimer;
+}
+
++ (void)setupRemoteCommandsOnce {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+        [cc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            if (![v isCurrentlyPlaying]) [v togglePlay:nil];
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        [cc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            if ([v isCurrentlyPlaying]) [v togglePlay:nil];
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        [cc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            [v togglePlay:nil];
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        [cc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            LPEvent(@"next", @"", 0);
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        [cc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            LPEvent(@"previous", @"", 0);
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        cc.skipForwardCommand.preferredIntervals = @[@10];
+        [cc.skipForwardCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            double delta = [e isKindOfClass:MPSkipIntervalCommandEvent.class] ? ((MPSkipIntervalCommandEvent *)e).interval : 10.0;
+            [v seekBy:delta announce:YES];
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        cc.skipBackwardCommand.preferredIntervals = @[@10];
+        [cc.skipBackwardCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            double delta = [e isKindOfClass:MPSkipIntervalCommandEvent.class] ? ((MPSkipIntervalCommandEvent *)e).interval : 10.0;
+            [v seekBy:-delta announce:YES];
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+        [cc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+            LPVideoHostView *v = activeMediaHost;
+            if (!v || !v.playingVideo || ![e isKindOfClass:MPChangePlaybackPositionCommandEvent.class])
+                return MPRemoteCommandHandlerStatusNoSuchContent;
+            [v seekTo:((MPChangePlaybackPositionCommandEvent *)e).positionTime];
+            return MPRemoteCommandHandlerStatusSuccess;
+        }];
+    });
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
+        [LPVideoHostView setupRemoteCommandsOnce];
         self.wantsLayer = YES;
         _speed = 1.0f;
         _volume = 1.0f;
         _abStart = -1.0; _abEnd = -1.0;
+        _showRemaining = [NSUserDefaults.standardUserDefaults boolForKey:@"videoShowRemaining"];
         _subSizeIdx = [NSUserDefaults.standardUserDefaults integerForKey:@"subtitleSizeIdx"];
         if (_subSizeIdx < 0 || _subSizeIdx > 2) _subSizeIdx = 1;
 
@@ -1597,7 +2244,7 @@ static double LoadResumePosition(NSString *path) {
         _videoSurface.layer.backgroundColor = NSColor.blackColor.CGColor;
         [self addSubview:_videoSurface];
 
-        // Audio album-art card (shown when playing audio-only files)
+        // Audio album-art card
         _audioCard = [NSView new];
         _audioCard.hidden = YES;
         _artView = [NSImageView new];
@@ -1626,71 +2273,153 @@ static double LoadResumePosition(NSString *path) {
         [_audioCard addSubview:_audioMeta];
         [self addSubview:_audioCard];
 
+        // Clean shadowed subtitle overlay
         _subLabel = [NSTextField wrappingLabelWithString:@""];
         _subLabel.alignment = NSTextAlignmentCenter;
         _subLabel.textColor = NSColor.whiteColor;
         _subLabel.wantsLayer = YES;
-        _subLabel.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.68].CGColor;
-        _subLabel.layer.cornerRadius = 8;
+        _subLabel.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.36].CGColor;
+        _subLabel.layer.cornerRadius = 7;
+        NSShadow *subShadow = [NSShadow new];
+        subShadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.92];
+        subShadow.shadowBlurRadius = 4.5;
+        subShadow.shadowOffset = NSMakeSize(0, -1.5);
+        _subLabel.shadow = subShadow;
         _subLabel.hidden = YES;
         [self applySubtitleFont];
         [self addSubview:_subLabel];
 
-        // Translucent bottom controls pill
-        _hud = [NSView new];
-        _hud.wantsLayer = YES;
-        _hud.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.88].CGColor;
-        _hud.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
-        _hud.layer.borderWidth = 1;
-        _hud.layer.cornerRadius = 16;
+        // Subtle translucent action / 2x hold feedback pill
+        _centerBadge = [NSView new];
+        _centerBadge.wantsLayer = YES;
+        _centerBadge.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.80].CGColor;
+        _centerBadge.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+        _centerBadge.layer.borderWidth = 1;
+        _centerBadge.layer.cornerRadius = 15;
+        _centerBadge.alphaValue = 0;
+        _centerBadgeLabel = [NSTextField labelWithString:@""];
+        _centerBadgeLabel.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
+        _centerBadgeLabel.textColor = NSColor.whiteColor;
+        _centerBadgeLabel.alignment = NSTextAlignmentCenter;
+        [_centerBadge addSubview:_centerBadgeLabel];
+        [self addSubview:_centerBadge];
 
-        NSButton *(^mkBtn)(NSString *, NSString *, SEL) = ^NSButton *(NSString *sym, NSString *tip, SEL sel) {
-            NSButton *b = [NSButton buttonWithImage:LPSymbol(sym) target:self action:sel];
-            b.bordered = NO;
+        // Floating hover preview card above scrubber
+        _previewCard = [[LPScrubPreviewView alloc] initWithFrame:NSMakeRect(0, 0, 172, 116)];
+        _previewCard.hidden = YES;
+        [self addSubview:_previewCard];
+
+        // Frosted two-tier macOS HUD
+        _hud = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        _hud.material = NSVisualEffectMaterialHUDWindow;
+        _hud.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _hud.state = NSVisualEffectStateActive;
+        _hud.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        _hud.wantsLayer = YES;
+        _hud.layer.cornerRadius = 16;
+        _hud.layer.masksToBounds = YES;
+        _hud.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.15].CGColor;
+        _hud.layer.borderWidth = 1;
+
+        _elapsedLabel = [NSTextField labelWithString:@"0:00"];
+        _elapsedLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        _elapsedLabel.textColor = [NSColor colorWithWhite:1 alpha:0.88];
+        _elapsedLabel.alignment = NSTextAlignmentLeft;
+        [_hud addSubview:_elapsedLabel];
+
+        _scrubber = [LPScrubberView new];
+        __weak LPVideoHostView *weakSelf = self;
+        _scrubber.onSeek = ^(double sec, BOOL dragging) {
+            LPVideoHostView *s = weakSelf;
+            if (!s) return;
+            [s seekTo:sec];
+            [s showHudTemporarily];
+        };
+        _scrubber.onHover = ^(double sec, CGFloat xInScrubber, BOOL visible) {
+            [weakSelf handleScrubHoverAtSeconds:sec xInScrubber:xInScrubber visible:visible];
+        };
+        _scrubber.onTrimChange = ^(double startSec, double endSec, double previewSec) {
+            LPVideoHostView *s = weakSelf;
+            if (!s) return;
+            [s seekTo:previewSec];
+            [s updateTrimLabel];
+        };
+        [_hud addSubview:_scrubber];
+
+        _remainBtn = [NSButton buttonWithTitle:@"0:00" target:self action:@selector(toggleRemainingTime:)];
+        _remainBtn.bordered = NO;
+        _remainBtn.refusesFirstResponder = YES;
+        _remainBtn.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        _remainBtn.contentTintColor = [NSColor colorWithWhite:1 alpha:0.78];
+        _remainBtn.alignment = NSTextAlignmentRight;
+        _remainBtn.toolTip = @"Click to toggle total / remaining time";
+        [_hud addSubview:_remainBtn];
+
+        LPHudButton *(^mkBtn)(NSString *, CGFloat, NSString *, SEL) = ^LPHudButton *(NSString *sym, CGFloat pt, NSString *tip, SEL sel) {
+            LPHudButton *b = [[LPHudButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 30)];
+            b.image = LPSymbol(sym);
+            b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:NSFontWeightMedium];
             b.contentTintColor = NSColor.whiteColor;
+            b.target = self;
+            b.action = sel;
             b.toolTip = tip;
+            [b setAccessibilityLabel:tip];
             [_hud addSubview:b];
             return b;
         };
-        _playBtn = mkBtn(@"pause.fill", @"Play / Pause (Space / K)", @selector(togglePlay:));
-        _scrubber = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(scrubMoved:)];
-        _scrubber.continuous = YES;
-        [_hud addSubview:_scrubber];
-        _ticks = [LPChapterTicksView new];
-        [_hud addSubview:_ticks];
 
-        _timeLabel = [NSTextField labelWithString:@"0:00 / 0:00"];
-        _timeLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
-        _timeLabel.textColor = [NSColor colorWithWhite:1 alpha:0.85];
-        _timeLabel.alignment = NSTextAlignmentRight;
-        [_hud addSubview:_timeLabel];
-
-        _speedBtn = [NSButton buttonWithTitle:@"1×" target:self action:@selector(cycleSpeed:)];
-        _speedBtn.bordered = NO;
-        _speedBtn.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        _speedBtn = [[LPHudButton alloc] initWithFrame:NSMakeRect(0, 0, 38, 30)];
+        _speedBtn.title = @"1×";
+        _speedBtn.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
         _speedBtn.contentTintColor = NSColor.whiteColor;
+        _speedBtn.target = self;
+        _speedBtn.action = @selector(cycleSpeed:);
         _speedBtn.toolTip = @"Playback speed ([ / ])";
         [_hud addSubview:_speedBtn];
 
-        _loopBtn = mkBtn(@"repeat", @"Loop playback", @selector(toggleLoop:));
+        _loopBtn   = mkBtn(@"repeat", 13.5, @"Loop playback", @selector(toggleLoop:));
         _loopBtn.contentTintColor = NSColor.secondaryLabelColor;
-        _tracksBtn = mkBtn(@"captions.bubble", @"Audio, Subtitles & Chapters", @selector(showTracksMenu:));
-        _pipBtn = mkBtn(@"pip.enter", @"Picture in Picture (⌃⌘P)", @selector(hitPiP:));
-        _routePicker = [[AVRoutePickerView alloc] initWithFrame:NSMakeRect(0, 0, 24, 24)];
+        _tracksBtn = mkBtn(@"captions.bubble", 14.0, @"Audio, Subtitles & Chapters", @selector(showTracksMenu:));
+        _frameBtn  = mkBtn(@"camera.aperture", 14.0, @"Save current frame", @selector(grabFrame:));
+        _trimBtn   = mkBtn(@"scissors", 14.0, @"Trim Video (⌘T)", @selector(hitTrim:));
+
+        _back10Btn = mkBtn(@"gobackward.10", 15.0, @"Back 10s (J)", @selector(hitBack10:));
+        _playBtn   = mkBtn(@"pause.fill", 19.0, @"Play / Pause (Space / K)", @selector(togglePlay:));
+        _fwd10Btn  = mkBtn(@"goforward.10", 15.0, @"Forward 10s (L)", @selector(hitFwd10:));
+
+        _muteBtn = mkBtn(@"speaker.wave.2.fill", 14.0, @"Mute (M)", @selector(toggleMute:));
+        _volBar = [LPVolumeBar new];
+        _volBar.toolTip = @"Volume (up to 200% boost, ↑/↓)";
+        _volBar.onChange = ^(float v) { [weakSelf applyVolume:v announce:NO]; };
+        [_hud addSubview:_volBar];
+
+        _routePicker = [[AVRoutePickerView alloc] initWithFrame:NSMakeRect(0, 0, 28, 28)];
         _routePicker.routePickerButtonBordered = NO;
         [_routePicker setRoutePickerButtonColor:NSColor.whiteColor forState:AVRoutePickerViewButtonStateNormal];
         [_routePicker setRoutePickerButtonColor:NSColor.controlAccentColor forState:AVRoutePickerViewButtonStateActive];
         _routePicker.toolTip = @"AirPlay / Cast";
         [_hud addSubview:_routePicker];
 
-        _muteBtn = mkBtn(@"speaker.wave.2.fill", @"Mute (M)", @selector(toggleMute:));
-        _volSlider = [NSSlider sliderWithValue:1.0 minValue:0.0 maxValue:2.0 target:self action:@selector(volumeMoved:)];
-        _volSlider.continuous = YES;
-        _volSlider.controlSize = NSControlSizeMini;
-        _volSlider.toolTip = @"Volume (up to 200% boost, ↑/↓)";
-        [_hud addSubview:_volSlider];
+        // Inline Trim controls (shown in bottom row when _trimMode == YES)
+        _trimInfoLabel = [NSTextField labelWithString:@""];
+        _trimInfoLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+        _trimInfoLabel.textColor = [NSColor colorWithRed:0.98 green:0.78 blue:0.25 alpha:1.0];
+        _trimInfoLabel.hidden = YES;
+        [_hud addSubview:_trimInfoLabel];
 
-        _frameBtn = mkBtn(@"camera.aperture", @"Save current frame", @selector(grabFrame:));
+        _trimCancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelTrim:)];
+        _trimCancelBtn.controlSize = NSControlSizeSmall;
+        _trimCancelBtn.refusesFirstResponder = YES;
+        _trimCancelBtn.hidden = YES;
+        [_hud addSubview:_trimCancelBtn];
+
+        _trimSaveBtn = [NSButton buttonWithTitle:@"Save Trim" target:self action:@selector(saveTrim:)];
+        _trimSaveBtn.controlSize = NSControlSizeSmall;
+        _trimSaveBtn.bezelColor = NSColor.controlAccentColor;
+        _trimSaveBtn.refusesFirstResponder = YES;
+        _trimSaveBtn.hidden = YES;
+        [_hud addSubview:_trimSaveBtn];
+
         [self addSubview:_hud];
 
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
@@ -1720,8 +2449,28 @@ static double LoadResumePosition(NSString *path) {
 }
 
 - (void)applySubtitleFont {
-    static const CGFloat sizes[3] = {16.0, 20.0, 26.0};
+    static const CGFloat sizes[3] = {16.0, 21.0, 27.0};
     _subLabel.font = [NSFont systemFontOfSize:sizes[MIN(2, MAX(0, _subSizeIdx))] weight:NSFontWeightSemibold];
+}
+
+- (void)flashCenterBadge:(NSString *)text persistent:(BOOL)persistent {
+    [_badgeTimer invalidate];
+    _badgeTimer = nil;
+    if (!text.length) {
+        _centerBadge.animator.alphaValue = 0;
+        return;
+    }
+    _centerBadgeLabel.stringValue = text;
+    self.needsLayout = YES;
+    [self layoutSubtreeIfNeeded];
+    _centerBadge.alphaValue = 1.0;
+    if (!persistent) {
+        __weak LPVideoHostView *weakSelf = self;
+        _badgeTimer = [NSTimer scheduledTimerWithTimeInterval:0.75 repeats:NO block:^(NSTimer *t) {
+            LPVideoHostView *s = weakSelf;
+            if (s) s->_centerBadge.animator.alphaValue = 0.0;
+        }];
+    }
 }
 
 - (void)applyLayerTransform {
@@ -1763,43 +2512,160 @@ static double LoadResumePosition(NSString *path) {
 
     if (!_audioCard.hidden) {
         CGFloat cw = MIN(420, b.size.width - 40), ch = 340;
-        _audioCard.frame = NSMakeRect(floor(NSMidX(b) - cw / 2), floor(NSMidY(b) - ch / 2 + 24), cw, ch);
+        _audioCard.frame = NSMakeRect(floor(NSMidX(b) - cw / 2), floor(NSMidY(b) - ch / 2 + 34), cw, ch);
         _artView.frame = NSMakeRect(floor((cw - 220) / 2), ch - 224, 220, 220);
         _audioTitle.frame = NSMakeRect(0, 76, cw, 24);
         _audioSub.frame = NSMakeRect(0, 52, cw, 18);
         _audioMeta.frame = NSMakeRect(0, 28, cw, 16);
     }
 
-    CGFloat hw = MIN(780, MAX(440, b.size.width - 36));
-    _hud.frame = NSMakeRect(floor(NSMidX(b) - hw / 2), 18, hw, 42);
-    _playBtn.frame = NSMakeRect(10, 9, 24, 24);
-    CGFloat rx = hw - 10;
-    if (!_audioOnly) { rx -= 26; _frameBtn.frame = NSMakeRect(rx, 9, 24, 24); }
-    _frameBtn.hidden = _audioOnly;
-    rx -= 58; _volSlider.frame = NSMakeRect(rx, 13, 54, 16);
-    rx -= 24; _muteBtn.frame = NSMakeRect(rx, 9, 22, 24);
-    rx -= 28; _routePicker.frame = NSMakeRect(rx, 9, 24, 24);
-    if (!_audioOnly && AVPictureInPictureController.isPictureInPictureSupported) {
-        rx -= 26; _pipBtn.frame = NSMakeRect(rx, 9, 24, 24);
-        _pipBtn.hidden = NO;
+    // Two-tier frosted HUD pill (76pt tall)
+    CGFloat hw = MIN(700, MAX(430, b.size.width - 40));
+    _hud.frame = NSMakeRect(floor(NSMidX(b) - hw / 2), 18, hw, 76);
+
+    // Top row: elapsed | full-width scrubber | clickable total/remaining
+    _elapsedLabel.frame = NSMakeRect(14, 48, 52, 16);
+    _remainBtn.frame = NSMakeRect(hw - 72, 47, 58, 18);
+    _scrubber.frame = NSMakeRect(66, 44, MAX(80, hw - 140), 24);
+
+    // Bottom row: normal playback vs inline trim
+    BOOL trimming = _trimMode;
+    BOOL canTrim = !_audioOnly && !LPIsPhotoURI(_path) && !LPIsStreamURL(_path);
+    _speedBtn.hidden = trimming;
+    _loopBtn.hidden = trimming;
+    _tracksBtn.hidden = trimming;
+    _frameBtn.hidden = trimming || _audioOnly;
+    _trimBtn.hidden = trimming || !canTrim;
+    _back10Btn.hidden = trimming;
+    _fwd10Btn.hidden = trimming;
+    _muteBtn.hidden = trimming;
+    _volBar.hidden = trimming;
+    _routePicker.hidden = trimming;
+    _trimInfoLabel.hidden = !trimming;
+    _trimCancelBtn.hidden = !trimming;
+    _trimSaveBtn.hidden = !trimming;
+
+    if (trimming) {
+        _playBtn.frame = NSMakeRect(12, 7, 36, 32);
+        _trimSaveBtn.frame = NSMakeRect(hw - 94, 11, 82, 24);
+        _trimCancelBtn.frame = NSMakeRect(hw - 166, 11, 66, 24);
+        _trimInfoLabel.frame = NSMakeRect(54, 14, MAX(80, hw - 226), 18);
     } else {
-        _pipBtn.hidden = YES;
+        // Left cluster
+        CGFloat lx = 12;
+        _speedBtn.frame = NSMakeRect(lx, 8, 38, 30); lx += 40;
+        _loopBtn.frame = NSMakeRect(lx, 8, 32, 30); lx += 34;
+        _tracksBtn.frame = NSMakeRect(lx, 8, 32, 30); lx += 34;
+        if (!_frameBtn.hidden) { _frameBtn.frame = NSMakeRect(lx, 8, 32, 30); lx += 34; }
+        if (!_trimBtn.hidden)  { _trimBtn.frame = NSMakeRect(lx, 8, 32, 30); }
+
+        // Center transport cluster
+        CGFloat cx = floor(hw / 2);
+        _playBtn.frame = NSMakeRect(cx - 19, 6, 38, 34);
+        _back10Btn.frame = NSMakeRect(cx - 57, 8, 34, 30);
+        _fwd10Btn.frame = NSMakeRect(cx + 23, 8, 34, 30);
+
+        // Right audio & AirPlay cluster
+        CGFloat rx = hw - 12;
+        rx -= 28; _routePicker.frame = NSMakeRect(rx, 9, 28, 28);
+        rx -= 78; _volBar.frame = NSMakeRect(rx, 12, 74, 22);
+        rx -= 34; _muteBtn.frame = NSMakeRect(rx, 8, 32, 30);
     }
-    rx -= 26; _tracksBtn.frame = NSMakeRect(rx, 9, 24, 24);
-    rx -= 26; _loopBtn.frame = NSMakeRect(rx, 9, 24, 24);
-    rx -= 36; _speedBtn.frame = NSMakeRect(rx, 9, 32, 24);
-    rx -= 92; _timeLabel.frame = NSMakeRect(rx, 13, 88, 16);
-    CGFloat sx = 38, sw = MAX(60, rx - sx - 6);
-    _scrubber.frame = NSMakeRect(sx, 11, sw, 20);
-    _ticks.frame = NSMakeRect(sx + 6, 11, MAX(1, sw - 12), 20);
-    _ticks.needsDisplay = YES;
 
     if (!_subLabel.hidden) {
         CGFloat maxW = MIN(b.size.width - 80, 760);
         NSSize sz = [_subLabel sizeThatFits:NSMakeSize(maxW, 200)];
-        CGFloat sw2 = MIN(maxW, sz.width + 24), sh2 = sz.height + 10;
-        _subLabel.frame = NSMakeRect(floor(NSMidX(b) - sw2 / 2), 74, sw2, sh2);
+        CGFloat sw2 = MIN(maxW, sz.width + 20), sh2 = sz.height + 8;
+        CGFloat subY = (_hud.alphaValue > 0.1) ? 106 : 36;
+        _subLabel.frame = NSMakeRect(floor(NSMidX(b) - sw2 / 2), subY, sw2, sh2);
     }
+
+    if (_centerBadgeLabel.stringValue.length) {
+        NSSize bs = _centerBadgeLabel.fittingSize;
+        CGFloat bw = bs.width + 28, bh = 32;
+        CGFloat by = _holding2x ? (NSMaxY(b) - 56) : floor(NSMidY(b) - bh / 2);
+        _centerBadge.frame = NSMakeRect(floor(NSMidX(b) - bw / 2), by, bw, bh);
+        _centerBadgeLabel.frame = NSMakeRect(0, floor((bh - bs.height) / 2), bw, bs.height);
+    }
+}
+
+- (NSString *)chapterTitleAtSeconds:(double)sec {
+    NSString *title = nil;
+    for (LPChapter *c in _chapters) {
+        if (c.startSec <= sec + 0.25) title = c.title;
+        else break;
+    }
+    return title;
+}
+
+- (void)handleScrubHoverAtSeconds:(double)sec xInScrubber:(CGFloat)xInScrubber visible:(BOOL)visible {
+    if (!visible || [self durationSeconds] <= 0) {
+        _previewCard.hidden = YES;
+        return;
+    }
+    NSPoint hudPt = [_scrubber convertPoint:NSMakePoint(xInScrubber, NSMaxY(_scrubber.bounds)) toView:self];
+    NSString *chap = [self chapterTitleAtSeconds:sec];
+    [_previewCard updateTime:sec chapter:chap thumbnail:_audioOnly ? nil : _lastPreviewThumb];
+    CGFloat pw = _previewCard.frame.size.width, ph = _previewCard.frame.size.height;
+    CGFloat px = MAX(14, MIN(self.bounds.size.width - pw - 14, floor(hudPt.x - pw / 2)));
+    CGFloat py = NSMaxY(_hud.frame) + 10;
+    _previewCard.frame = NSMakeRect(px, py, pw, ph);
+    _previewCard.hidden = NO;
+
+    if (!_audioOnly && fabs(sec - _lastPreviewReqSec) >= 0.35) {
+        _lastPreviewReqSec = sec;
+        __weak LPVideoHostView *weakSelf = self;
+        if (_avPreviewGen) {
+            CMTime ct = CMTimeMakeWithSeconds(sec, 600);
+            [_avPreviewGen cancelAllCGImageGeneration];
+            [_avPreviewGen generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:ct]]
+                completionHandler:^(CMTime req, CGImageRef cg, CMTime act, AVAssetImageGeneratorResult res, NSError *err) {
+                if (res == AVAssetImageGeneratorSucceeded && cg) {
+                    NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg))];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LPVideoHostView *s = weakSelf;
+                        if (!s || s->_previewCard.hidden) return;
+                        s->_lastPreviewThumb = img;
+                        [s->_previewCard updateTime:sec chapter:chap thumbnail:img];
+                        CGFloat nw = s->_previewCard.frame.size.width, nh = s->_previewCard.frame.size.height;
+                        CGFloat nx = MAX(14, MIN(s.bounds.size.width - nw - 14, floor(hudPt.x - nw / 2)));
+                        s->_previewCard.frame = NSMakeRect(nx, NSMaxY(s->_hud.frame) + 10, nw, nh);
+                    });
+                }
+            }];
+        } else if (_mkvPreviewGen) {
+            [_mkvPreviewGen requestThumbnailAtSeconds:sec completion:^(NSImage *img) {
+                LPVideoHostView *s = weakSelf;
+                if (!s || s->_previewCard.hidden || !img) return;
+                s->_lastPreviewThumb = img;
+                [s->_previewCard updateTime:sec chapter:chap thumbnail:img];
+                CGFloat nw = s->_previewCard.frame.size.width, nh = s->_previewCard.frame.size.height;
+                CGFloat nx = MAX(14, MIN(s.bounds.size.width - nw - 14, floor(hudPt.x - nw / 2)));
+                s->_previewCard.frame = NSMakeRect(nx, NSMaxY(s->_hud.frame) + 10, nw, nh);
+            }];
+        }
+    }
+}
+
+- (void)syncNowPlayingInfo {
+    if (!_path.length) return;
+    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+    double dur = [self durationSeconds], cur = [self currentSeconds];
+    BOOL playing = [self isCurrentlyPlaying];
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    NSString *title = _audioTitle.stringValue.length ? _audioTitle.stringValue
+                    : (LPIsStreamURL(_path) ? _path : _path.lastPathComponent.stringByDeletingPathExtension);
+    info[MPMediaItemPropertyTitle] = title;
+    if (_audioOnly && _audioSub.stringValue.length) info[MPMediaItemPropertyArtist] = _audioSub.stringValue;
+    if (dur > 0) info[MPMediaItemPropertyPlaybackDuration] = @(dur);
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(cur);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = @(playing ? _speed : 0.0f);
+    if (_artView.image && _audioOnly) {
+        NSImage *art = _artView.image;
+        info[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc] initWithBoundsSize:art.size requestHandler:^NSImage *(CGSize sz) { return art; }];
+    }
+    center.nowPlayingInfo = info;
+    center.playbackState = playing ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
 }
 
 - (void)setupAudioCardForPath:(NSString *)path asset:(AVAsset *)asset {
@@ -1844,7 +2710,7 @@ static double LoadResumePosition(NSString *path) {
         AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
         mix.inputParameters = @[params];
         item.audioMix = mix;
-        _boostCtx = ctx; // owned by tap; freed in BoostTapFinalize
+        _boostCtx = ctx;
         CFRelease(tap);
     } else {
         free(ctx);
@@ -1866,9 +2732,38 @@ static double LoadResumePosition(NSString *path) {
         [chaps addObject:c];
     }
     _chapters = chaps;
-    _ticks.chapters = chaps;
-    _ticks.duration = [self durationSeconds];
-    _ticks.needsDisplay = YES;
+    _scrubber.chapters = chaps;
+    _scrubber.duration = [self durationSeconds];
+    _scrubber.needsDisplay = YES;
+}
+
+- (void)autoDiscoverSubtitlesForPath:(NSString *)path {
+    if (LPIsPhotoURI(path) || LPIsStreamURL(path) || _audioOnly) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *stem = path.stringByDeletingPathExtension;
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    NSString *baseName = stem.lastPathComponent;
+    // 1. Exact sibling match (.srt, .vtt, .ass)
+    for (NSString *ext in @[@"srt", @"vtt", @"ass"]) {
+        NSString *cand = [stem stringByAppendingPathExtension:ext];
+        if ([fm fileExistsAtPath:cand] && [self loadSubtitleURL:[NSURL fileURLWithPath:cand]]) return;
+    }
+    // 2. Sibling Subs/ or Subtitles/ folder match
+    for (NSString *subDirName in @[@"Subs", @"Subtitles", @"subs", @"subtitles"]) {
+        NSString *subDir = [dir stringByAppendingPathComponent:subDirName];
+        for (NSString *ext in @[@"srt", @"vtt", @"ass"]) {
+            NSString *cand = [[subDir stringByAppendingPathComponent:baseName] stringByAppendingPathExtension:ext];
+            if ([fm fileExistsAtPath:cand] && [self loadSubtitleURL:[NSURL fileURLWithPath:cand]]) return;
+        }
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:subDir error:nil];
+        for (NSString *f in entries) {
+            NSString *e = f.pathExtension.lowercaseString;
+            if (([e isEqual:@"srt"] || [e isEqual:@"vtt"] || [e isEqual:@"ass"]) &&
+                [f.lowercaseString containsString:@"eng"]) {
+                if ([self loadSubtitleURL:[NSURL fileURLWithPath:[subDir stringByAppendingPathComponent:f]]]) return;
+            }
+        }
+    }
 }
 
 - (void)openStreamURL:(NSURL *)url {
@@ -1879,30 +2774,30 @@ static double LoadResumePosition(NSString *path) {
 - (void)openPath:(NSString *)path {
     [self stop];
     _path = path;
+    activeMediaHost = self;
     _isDemuxed = LPIsDemuxedPath(path);
     _audioOnly = LPIsAudioPath(path);
     _chapters = @[];
-    _ticks.chapters = @[];
+    _scrubber.chapters = @[];
+    _scrubber.abStart = -1.0; _scrubber.abEnd = -1.0;
+    _scrubber.trimMode = NO;
+    _trimMode = NO;
     _externalSubs = nil;
     _externalSubsEnabled = NO;
     _subDelaySec = 0.0;
     _abStart = -1.0; _abEnd = -1.0;
     _aspectMode = 0; _rotQuarter = 0;
     _speed = 1.0f;
+    _holding2x = NO;
     _speedBtn.title = @"1×";
     _subLabel.hidden = YES;
     _audioCard.hidden = YES;
+    _previewCard.hidden = YES;
+    _lastPreviewThumb = nil;
+    _lastPreviewReqSec = -999.0;
+    _volBar.value = _volume;
 
-    if (!LPIsPhotoURI(path) && !LPIsStreamURL(path) && !_audioOnly) {
-        NSString *stem = path.stringByDeletingPathExtension;
-        for (NSString *ext in @[@"srt", @"vtt"]) {
-            NSString *cand = [stem stringByAppendingPathExtension:ext];
-            if ([NSFileManager.defaultManager fileExistsAtPath:cand]) {
-                [self loadSubtitleURL:[NSURL fileURLWithPath:cand]];
-                break;
-            }
-        }
-    }
+    [self autoDiscoverSubtitlesForPath:path];
 
     double resumeSec = LoadResumePosition(path);
 
@@ -1916,11 +2811,12 @@ static double LoadResumePosition(NSString *path) {
         if ([_engine openPath:path]) {
             _audioOnly = !_engine.hasVideo;
             _chapters = _engine.chapters;
-            _ticks.chapters = _chapters;
-            _ticks.duration = _engine.duration;
+            _scrubber.chapters = _chapters;
+            _scrubber.duration = _engine.duration;
             if (_audioOnly) {
                 [self setupAudioCardForPath:path asset:nil];
             } else {
+                _mkvPreviewGen = [[LPMkvPreviewGen alloc] initWithPath:path];
                 _engine.displayLayer.frame = _videoSurface.bounds;
                 [_videoSurface.layer addSublayer:_engine.displayLayer];
                 if (AVPictureInPictureController.isPictureInPictureSupported) {
@@ -1966,8 +2862,18 @@ static double LoadResumePosition(NSString *path) {
             if (!s || ![s->_path isEqual:path] || !item) return;
             [s attachBoostMixToItem:item];
             [s->_avPlayer replaceCurrentItemWithPlayerItem:item];
-            if (s->_audioOnly) [s setupAudioCardForPath:path asset:item.asset];
-            else [s loadAVChaptersFromAsset:item.asset];
+            if (s->_audioOnly) {
+                [s setupAudioCardForPath:path asset:item.asset];
+            } else {
+                [s loadAVChaptersFromAsset:item.asset];
+                if (!LPIsStreamURL(path)) {
+                    s->_avPreviewGen = [AVAssetImageGenerator assetImageGeneratorWithAsset:item.asset];
+                    s->_avPreviewGen.appliesPreferredTrackTransform = YES;
+                    s->_avPreviewGen.maximumSize = CGSizeMake(320, 180);
+                    s->_avPreviewGen.requestedTimeToleranceBefore = CMTimeMake(1, 2);
+                    s->_avPreviewGen.requestedTimeToleranceAfter = CMTimeMake(1, 2);
+                }
+            }
             if (s->_avEndObs) [NSNotificationCenter.defaultCenter removeObserver:s->_avEndObs];
             s->_avEndObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                                                                            object:item queue:NSOperationQueue.mainQueue
@@ -1981,12 +2887,14 @@ static double LoadResumePosition(NSString *path) {
             }
             s->_avPlayer.rate = s->_speed;
             [s setSleepPrevented:YES];
+            [s syncNowPlayingInfo];
         };
         if (LPIsStreamURL(path)) attachItem([AVPlayerItem playerItemWithURL:[NSURL URLWithString:path]]);
         else if (LPIsPhotoURI(path)) LPPhotoRequestPlayerItem(path, attachItem);
         else attachItem([AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:path]]);
     }
 
+    [self syncNowPlayingInfo];
     [self showHudTemporarily];
     __weak LPVideoHostView *weakSelf = self;
     _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {
@@ -2003,6 +2911,7 @@ static double LoadResumePosition(NSString *path) {
     }
     if (_path.length) SaveResumePosition(_path, 0, [self durationSeconds]);
     [self setSleepPrevented:NO];
+    [self syncNowPlayingInfo];
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"]) {
         LPEvent(@"next", @"", 0);
     }
@@ -2013,6 +2922,18 @@ static double LoadResumePosition(NSString *path) {
     [self setSleepPrevented:NO];
     [_uiTimer invalidate]; _uiTimer = nil;
     [_hideHudTimer invalidate]; _hideHudTimer = nil;
+    [_singleClickTimer invalidate]; _singleClickTimer = nil;
+    [_hold2xTimer invalidate]; _hold2xTimer = nil;
+    [_badgeTimer invalidate]; _badgeTimer = nil;
+    _holding2x = NO;
+    _trimMode = NO;
+    _scrubber.trimMode = NO;
+    _previewCard.hidden = YES;
+    _centerBadge.alphaValue = 0;
+    [_avPreviewGen cancelAllCGImageGeneration];
+    _avPreviewGen = nil;
+    [_mkvPreviewGen invalidate];
+    _mkvPreviewGen = nil;
     if (_pip.isPictureInPictureActive) [_pip stopPictureInPicture];
     _pip = nil;
     _routePicker.player = nil;
@@ -2025,6 +2946,11 @@ static double LoadResumePosition(NSString *path) {
     _avLayer = nil;
     if (_engine) { [_engine close]; [_engine.displayLayer removeFromSuperlayer]; _engine = nil; }
     if (_remuxTempPath) { [NSFileManager.defaultManager removeItemAtPath:_remuxTempPath error:nil]; _remuxTempPath = nil; }
+    if (activeMediaHost == self) {
+        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+        [MPNowPlayingInfoCenter defaultCenter].playbackState = MPNowPlayingPlaybackStateStopped;
+        activeMediaHost = nil;
+    }
     _subLabel.hidden = YES;
     _audioCard.hidden = YES;
     _path = nil;
@@ -2050,20 +2976,26 @@ static double LoadResumePosition(NSString *path) {
 
 - (void)updateUI {
     double cur = [self currentSeconds], dur = [self durationSeconds];
-    // Enforce A-B loop when both markers are set
     if (_abStart >= 0 && _abEnd > _abStart && cur >= _abEnd && [self isCurrentlyPlaying]) {
         [self seekTo:_abStart];
         cur = _abStart;
     }
-    if (!_scrubbing && dur > 0) {
-        _scrubber.maxValue = dur;
-        _scrubber.doubleValue = MIN(dur, cur);
-        if (_ticks.duration != dur) { _ticks.duration = dur; _ticks.needsDisplay = YES; }
+    if (!_scrubber.dragging && dur > 0) {
+        _scrubber.duration = dur;
+        _scrubber.currentTime = MIN(dur, cur);
+        _scrubber.needsDisplay = YES;
     }
-    _timeLabel.stringValue = [NSString stringWithFormat:@"%@ / %@", LPFormatDuration(cur), LPFormatDuration(dur)];
+    _elapsedLabel.stringValue = LPFormatDuration(cur);
+    _remainBtn.title = (_showRemaining && dur > 0)
+        ? [@"−" stringByAppendingString:LPFormatDuration(MAX(0, dur - cur))]
+        : LPFormatDuration(dur);
     BOOL playing = [self isCurrentlyPlaying];
     _playBtn.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
     [self setSleepPrevented:playing];
+
+    // Refresh Now Playing periodically (~every 1s)
+    static int npTick = 0;
+    if ((++npTick % 10) == 0 && activeMediaHost == self) [self syncNowPlayingInfo];
 
     // Subtitle lookup with sync delay offset
     int64_t ms = (int64_t)((cur - _subDelaySec) * 1000.0);
@@ -2087,8 +3019,16 @@ static double LoadResumePosition(NSString *path) {
     }
 }
 
+- (void)toggleRemainingTime:(id)sender {
+    _showRemaining = !_showRemaining;
+    [NSUserDefaults.standardUserDefaults setBool:_showRemaining forKey:@"videoShowRemaining"];
+    [self updateUI];
+}
+
 - (void)togglePlay:(id)sender {
-    if ([self isCurrentlyPlaying]) {
+    activeMediaHost = self;
+    BOOL wasPlaying = [self isCurrentlyPlaying];
+    if (wasPlaying) {
         if (_engine) [_engine pause]; else [_avPlayer pause];
         if (_path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
     } else {
@@ -2097,7 +3037,9 @@ static double LoadResumePosition(NSString *path) {
         if (_engine) [_engine play]; else _avPlayer.rate = _speed;
     }
     [self updateUI];
+    [self syncNowPlayingInfo];
     [self showHudTemporarily];
+    if (!sender) [self flashCenterBadge:wasPlaying ? @"Paused" : @"Playing" persistent:NO];
 }
 
 - (void)seekTo:(double)seconds {
@@ -2105,19 +3047,29 @@ static double LoadResumePosition(NSString *path) {
     double target = dur > 0 ? MAX(0, MIN(dur, seconds)) : MAX(0, seconds);
     if (_engine) [_engine seekToSeconds:target];
     else [_avPlayer seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    _scrubber.currentTime = target;
+    _scrubber.needsDisplay = YES;
     [self updateUI];
+    [self syncNowPlayingInfo];
 }
 
-- (void)scrubMoved:(NSSlider *)slider {
-    NSEvent *ev = NSApp.currentEvent;
-    _scrubbing = (ev.type == NSEventTypeLeftMouseDragged || ev.type == NSEventTypeLeftMouseDown);
-    [self seekTo:slider.doubleValue];
+- (void)seekBy:(double)delta announce:(BOOL)announce {
+    [self seekTo:[self currentSeconds] + delta];
+    if (announce) {
+        NSString *lbl = (delta >= 0) ? [NSString stringWithFormat:@"+%.0fs", delta]
+                                     : [NSString stringWithFormat:@"−%.0fs", fabs(delta)];
+        [self flashCenterBadge:lbl persistent:NO];
+    }
     [self showHudTemporarily];
 }
 
+- (void)hitBack10:(id)sender { [self seekBy:-10.0 announce:YES]; }
+- (void)hitFwd10:(id)sender  { [self seekBy:10.0 announce:YES]; }
+
 - (void)applyVolume:(float)vol announce:(BOOL)announce {
     _volume = MAX(0.0f, MIN(2.0f, vol));
-    _volSlider.doubleValue = _volume;
+    _volBar.value = _volume;
+    _volBar.needsDisplay = YES;
     if (_muted && _volume > 0) _muted = NO;
     if (_engine) { _engine.muted = _muted; _engine.volume = _volume; }
     if (_avPlayer) {
@@ -2128,35 +3080,37 @@ static double LoadResumePosition(NSString *path) {
     NSString *sym = (_muted || _volume < 0.01f) ? @"speaker.slash.fill"
                   : (_volume > 1.05f ? @"speaker.wave.3.fill" : @"speaker.wave.2.fill");
     _muteBtn.image = LPSymbol(sym);
-    _muteBtn.contentTintColor = (_volume > 1.05f) ? NSColor.controlAccentColor : NSColor.whiteColor;
-    if (announce) LPToast([NSString stringWithFormat:@"Volume · %ld%%%@", (long)llround(_volume * 100), _volume > 1.05f ? @" (Boost)" : @""]);
+    _muteBtn.contentTintColor = (_volume > 1.05f) ? [NSColor colorWithRed:1.0 green:0.35 blue:0.40 alpha:1.0] : NSColor.whiteColor;
+    if (announce) {
+        [self flashCenterBadge:[NSString stringWithFormat:@"Volume %ld%%%@",
+                                (long)llround(_volume * 100), _volume > 1.05f ? @" Boost" : @""] persistent:NO];
+    }
 }
 
-- (void)volumeMoved:(NSSlider *)slider { [self applyVolume:(float)slider.doubleValue announce:NO]; }
-
-- (void)applySpeed:(float)next {
+- (void)applySpeed:(float)next announce:(BOOL)announce {
     _speed = MAX(0.25f, MIN(4.0f, next));
     _speedBtn.title = (fabsf(_speed - roundf(_speed)) < 0.01f)
         ? [NSString stringWithFormat:@"%.0f×", _speed]
         : [NSString stringWithFormat:@"%.2g×", _speed];
     if (_engine) _engine.rate = _speed;
     else if (_avPlayer.rate > 0) _avPlayer.rate = _speed;
-    LPToast([@"Speed · " stringByAppendingString:_speedBtn.title]);
+    [self syncNowPlayingInfo];
+    if (announce) [self flashCenterBadge:[@"Speed " stringByAppendingString:_speedBtn.title] persistent:NO];
     [self showHudTemporarily];
 }
 
 - (void)cycleSpeed:(id)sender {
     static const float steps[] = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
     for (int i = 0; i < 9; i++) {
-        if (_speed < steps[i] - 0.01f) { [self applySpeed:steps[i]]; return; }
+        if (_speed < steps[i] - 0.01f) { [self applySpeed:steps[i] announce:YES]; return; }
     }
-    [self applySpeed:1.0f];
+    [self applySpeed:1.0f announce:YES];
 }
 
 - (void)toggleLoop:(id)sender {
     _loop = !_loop;
     if (_engine) _engine.loop = _loop;
-    _loopBtn.contentTintColor = _loop ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+    _loopBtn.contentTintColor = _loop ? [NSColor colorWithRed:1.0 green:0.35 blue:0.40 alpha:1.0] : NSColor.secondaryLabelColor;
     LPToast(_loop ? @"Loop on" : @"Loop off");
 }
 
@@ -2165,10 +3119,93 @@ static double LoadResumePosition(NSString *path) {
     if (_engine) _engine.muted = _muted;
     else _avPlayer.muted = _muted;
     _muteBtn.image = LPSymbol(_muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill");
-    LPToast(_muted ? @"Muted" : @"Unmuted");
+    [self flashCenterBadge:_muted ? @"Muted" : @"Unmuted" persistent:NO];
 }
 
-- (void)hitPiP:(id)sender { [self togglePictureInPicture]; }
+- (void)hitTrim:(id)sender { [self toggleTrimMode]; }
+
+- (void)updateTrimLabel {
+    double s = _scrubber.trimStart, e = _scrubber.trimEnd;
+    _trimInfoLabel.stringValue = [NSString stringWithFormat:@"Trim  %@ – %@  (%@)",
+                                  LPFormatDuration(s), LPFormatDuration(e), LPFormatDuration(MAX(0, e - s))];
+}
+
+- (void)toggleTrimMode {
+    if (_audioOnly || LPIsPhotoURI(_path) || LPIsStreamURL(_path)) return;
+    double dur = [self durationSeconds];
+    if (!_trimMode && dur < 0.4) { LPToast(@"Video is too short to trim"); return; }
+    _trimMode = !_trimMode;
+    _scrubber.trimMode = _trimMode;
+    if (_trimMode) {
+        if ([self isCurrentlyPlaying]) [self togglePlay:_playBtn];
+        _scrubber.trimStart = 0.0;
+        _scrubber.trimEnd = dur;
+        [self updateTrimLabel];
+        [self showHudTemporarily];
+    }
+    _scrubber.needsDisplay = YES;
+    self.needsLayout = YES;
+}
+
+- (void)cancelTrim:(id)sender {
+    if (!_trimMode) return;
+    _trimMode = NO;
+    _scrubber.trimMode = NO;
+    _scrubber.needsDisplay = YES;
+    self.needsLayout = YES;
+}
+
+- (void)saveTrim:(id)sender {
+    if (!_trimMode || !_path.length) return;
+    double s = _scrubber.trimStart, e = _scrubber.trimEnd;
+    NSString *p = _path;
+    [self cancelTrim:nil];
+    ExecuteLosslessTrim(host, p, s, e);
+}
+
+- (void)fitWindowToVideo {
+    if (_audioOnly || !self.window || (self.window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    CGSize nat = CGSizeZero;
+    if (_engine) {
+        nat = _engine.videoSize;
+    } else if (_avPlayer.currentItem) {
+        AVAssetTrack *vt = [_avPlayer.currentItem.asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (vt) {
+            CGSize raw = vt.naturalSize;
+            CGAffineTransform tr = vt.preferredTransform;
+            BOOL rot = (fabs(tr.b) > 0.5 && fabs(tr.c) > 0.5);
+            nat = rot ? CGSizeMake(fabs(raw.height), fabs(raw.width)) : CGSizeMake(fabs(raw.width), fabs(raw.height));
+        }
+    }
+    if (nat.width <= 0 || nat.height <= 0) return;
+    if (_rotQuarter % 2 == 1) nat = CGSizeMake(nat.height, nat.width);
+
+    NSScreen *scr = self.window.screen ?: NSScreen.mainScreen;
+    NSRect vis = scr ? NSInsetRect(scr.visibleFrame, 24, 24) : NSMakeRect(0, 0, 1440, 900);
+    CGFloat ar = nat.width / nat.height;
+    NSRect curWin = self.window.frame;
+    NSRect curContent = [self.window contentRectForFrameRect:curWin];
+    CGFloat chromeW = curWin.size.width - curContent.size.width;
+    CGFloat chromeH = curWin.size.height - curContent.size.height;
+    CGFloat sideW = (!host.sidebar.collapsed && host.table) ? host.table.superview.superview.frame.size.width : 0;
+    CGFloat maxVideoW = MAX(480, vis.size.width - chromeW - sideW);
+    CGFloat maxVideoH = MAX(320, vis.size.height - chromeH);
+
+    CGFloat curVideoW = MAX(480, curContent.size.width - sideW);
+    CGFloat targetW = MIN(maxVideoW, MAX(480, curVideoW));
+    CGFloat targetH = targetW / ar;
+    if (targetH > maxVideoH) { targetH = maxVideoH; targetW = targetH * ar; }
+    if (targetW < 460) { targetW = 460; targetH = targetW / ar; }
+
+    CGFloat newWinW = floor(targetW + sideW + chromeW);
+    CGFloat newWinH = floor(targetH + chromeH);
+    CGFloat nx = floor(NSMidX(curWin) - newWinW / 2);
+    CGFloat ny = floor(NSMidY(curWin) - newWinH / 2);
+    nx = MAX(vis.origin.x, MIN(NSMaxX(vis) - newWinW, nx));
+    ny = MAX(vis.origin.y, MIN(NSMaxY(vis) - newWinH, ny));
+    [self.window setFrame:NSMakeRect(nx, ny, newWinW, newWinH) display:YES animate:YES];
+    LPToast([NSString stringWithFormat:@"Fit window · %.0f × %.0f", nat.width, nat.height]);
+}
 
 - (void)togglePictureInPicture {
     if (!_pip) { LPToast(@"Picture in Picture unavailable"); return; }
@@ -2179,7 +3216,6 @@ static double LoadResumePosition(NSString *path) {
 - (void)triggerAirPlayOrRemux {
     if (!self.playingVideo) return;
     if (_avPlayer) {
-        // Click the native AVRoutePickerView button inside the HUD to pop the AirPlay picker.
         [self showHudTemporarily];
         for (NSView *sub in _routePicker.subviews) {
             if ([sub isKindOfClass:NSButton.class]) { [(NSButton *)sub performClick:nil]; return; }
@@ -2188,7 +3224,6 @@ static double LoadResumePosition(NSString *path) {
         return;
     }
     if (_engine && !_audioOnly && _path.length) {
-        // Instant lossless MP4 remux -> hand off at current timestamp to AVPlayer for AirPlay!
         NSString *srcPath = _path;
         double cur = [self currentSeconds];
         NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -2205,7 +3240,6 @@ static double LoadResumePosition(NSString *path) {
                     return;
                 }
                 if (!ok) { LPToast(@"Use Screen Mirroring for this codec"); return; }
-                // Swap playback seamlessly to AVPlayer backed by the remuxed MP4 at current time.
                 [s->_engine close];
                 [s->_engine.displayLayer removeFromSuperlayer];
                 s->_engine = nil;
@@ -2241,6 +3275,9 @@ static double LoadResumePosition(NSString *path) {
         _abStart = -1.0; _abEnd = -1.0;
         LPToast(@"A–B Loop cleared");
     }
+    _scrubber.abStart = _abStart;
+    _scrubber.abEnd = _abEnd;
+    _scrubber.needsDisplay = YES;
 }
 
 - (void)cycleAspectRatio {
@@ -2349,7 +3386,7 @@ static double LoadResumePosition(NSString *path) {
         ext.target = self; ext.state = _externalSubsEnabled ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:ext];
     }
-    NSMenuItem *load = [[NSMenuItem alloc] initWithTitle:@"Load Subtitle File (.srt / .vtt)…" action:@selector(openSubtitlePanel:) keyEquivalent:@""];
+    NSMenuItem *load = [[NSMenuItem alloc] initWithTitle:@"Load Subtitle File (.srt / .vtt / .ass)…" action:@selector(openSubtitlePanel:) keyEquivalent:@""];
     load.target = self; [menu addItem:load];
 
     if (_chapters.count) {
@@ -2390,21 +3427,109 @@ static double LoadResumePosition(NSString *path) {
 
 - (void)showHudTemporarily {
     _hud.animator.alphaValue = 1.0;
+    self.needsLayout = YES;
     [_hideHudTimer invalidate];
-    if (_audioOnly) return; // keep HUD visible for audio-only player
+    _hideHudTimer = nil;
+    if (_audioOnly || _trimMode || _cursorInHud || _scrubber.dragging) return;
     __weak LPVideoHostView *weakSelf = self;
     _hideHudTimer = [NSTimer scheduledTimerWithTimeInterval:2.6 repeats:NO block:^(NSTimer *t) {
         LPVideoHostView *s = weakSelf;
-        if (s && [s isCurrentlyPlaying] && !s->_audioOnly) s->_hud.animator.alphaValue = 0.0;
+        if (!s || ![s isCurrentlyPlaying] || s->_audioOnly || s->_trimMode || s->_cursorInHud || s->_scrubber.dragging) return;
+        s->_hud.animator.alphaValue = 0.0;
+        s->_previewCard.hidden = YES;
+        s.needsLayout = YES;
+        if (s.window && (s.window.styleMask & NSWindowStyleMaskFullScreen) && NSApp.isActive) {
+            [NSCursor setHiddenUntilMouseMoves:YES];
+        }
     }];
 }
 
-- (void)mouseEntered:(NSEvent *)event { [self showHudTemporarily]; }
-- (void)mouseMoved:(NSEvent *)event { [self showHudTemporarily]; }
+- (void)mouseEntered:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    _cursorInHud = NSPointInRect(pt, NSInsetRect(_hud.frame, -6, -6));
+    [self showHudTemporarily];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    _cursorInHud = NSPointInRect(pt, NSInsetRect(_hud.frame, -6, -6));
+    [self showHudTemporarily];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    _cursorInHud = NO;
+    [self showHudTemporarily];
+}
+
 - (void)mouseDown:(NSEvent *)event {
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!NSPointInRect(pt, _hud.frame)) [self togglePlay:nil];
+    if (NSPointInRect(pt, _hud.frame)) return;
+    [_singleClickTimer invalidate]; _singleClickTimer = nil;
+    [_hold2xTimer invalidate]; _hold2xTimer = nil;
+
+    if (event.clickCount == 2 && !_audioOnly) {
+        [self.window toggleFullScreen:nil];
+        return;
+    }
+    if (event.clickCount == 1 && [self isCurrentlyPlaying] && !_trimMode) {
+        __weak LPVideoHostView *weakSelf = self;
+        _hold2xTimer = [NSTimer scheduledTimerWithTimeInterval:0.28 repeats:NO block:^(NSTimer *t) {
+            LPVideoHostView *s = weakSelf;
+            if (!s || ![s isCurrentlyPlaying]) return;
+            s->_holding2x = YES;
+            s->_preHoldSpeed = s->_speed;
+            float fast = MAX(2.0f, s->_speed);
+            if (s->_engine) s->_engine.rate = fast;
+            else s->_avPlayer.rate = fast;
+            [s flashCenterBadge:@"2×  ▸▸" persistent:YES];
+        }];
+    }
 }
+
+- (void)mouseUp:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (NSPointInRect(pt, _hud.frame)) return;
+    [_hold2xTimer invalidate]; _hold2xTimer = nil;
+    if (_holding2x) {
+        _holding2x = NO;
+        float restore = _preHoldSpeed > 0 ? _preHoldSpeed : 1.0f;
+        if (_engine) _engine.rate = restore;
+        else if (_avPlayer.rate > 0) _avPlayer.rate = restore;
+        [self flashCenterBadge:@"" persistent:NO];
+        return;
+    }
+    if (event.clickCount == 1) {
+        __weak LPVideoHostView *weakSelf = self;
+        _singleClickTimer = [NSTimer scheduledTimerWithTimeInterval:0.22 repeats:NO block:^(NSTimer *t) {
+            [weakSelf togglePlay:nil];
+        }];
+    }
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (!self.playingVideo) { [super scrollWheel:event]; return; }
+    if (event.momentumPhase != NSEventPhaseNone) return;
+    CGFloat dx = event.scrollingDeltaX, dy = event.scrollingDeltaY;
+    if (fabs(dx) > fabs(dy) && fabs(dx) > 0.4) {
+        // Two-finger horizontal trackpad scrub
+        double dir = event.isDirectionInvertedFromDevice ? -1.0 : 1.0;
+        double deltaSec = dx * dir * 0.08;
+        if (event.phase == NSEventPhaseBegan) _scrollScrubAccum = 0;
+        _scrollScrubAccum += deltaSec;
+        [self seekTo:[self currentSeconds] + deltaSec];
+        NSString *badge = (_scrollScrubAccum >= 0)
+            ? [NSString stringWithFormat:@"+%.0fs · %@", fabs(_scrollScrubAccum), LPFormatDuration([self currentSeconds])]
+            : [NSString stringWithFormat:@"−%.0fs · %@", fabs(_scrollScrubAccum), LPFormatDuration([self currentSeconds])];
+        [self flashCenterBadge:badge persistent:NO];
+        [self showHudTemporarily];
+    } else if (fabs(dy) > 0.4) {
+        // Two-finger vertical trackpad volume (0-200%)
+        double dir = event.isDirectionInvertedFromDevice ? 1.0 : -1.0;
+        [self applyVolume:_volume + (float)(dy * dir * 0.008) announce:YES];
+        [self showHudTemporarily];
+    }
+}
+
 - (NSMenu *)menuForEvent:(NSEvent *)event { return LPContextMenu(_path); }
 
 - (BOOL)handleKeyEvent:(NSEvent *)event {
@@ -2412,14 +3537,39 @@ static double LoadResumePosition(NSString *path) {
     NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagShift |
         NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
     unsigned short kc = event.keyCode;
+
+    // Inline Trim shortcuts: Esc cancels, Return saves.
+    if (_trimMode && !flags) {
+        if (kc == 53) { [self cancelTrim:nil]; return YES; }
+        if (kc == 36 || kc == 76) { [self saveTrim:nil]; return YES; }
+    }
     // Space (49) or K (40): play/pause
     if (!flags && (kc == 49 || kc == 40)) { [self togglePlay:nil]; return YES; }
+    // Left (123) / Right (124): seek -5s / +5s; Cmd+Left/Right switches prev/next file in folder!
+    if (!flags && kc == 123) { [self seekBy:-5.0 announce:YES]; return YES; }
+    if (!flags && kc == 124) { [self seekBy:5.0 announce:YES]; return YES; }
+    if (flags == NSEventModifierFlagOption && kc == 123) { [self seekBy:-5.0 announce:YES]; return YES; }
+    if (flags == NSEventModifierFlagOption && kc == 124) { [self seekBy:5.0 announce:YES]; return YES; }
+    if (flags == NSEventModifierFlagCommand && kc == 123) { LPEvent(@"previous", @"", 0); return YES; }
+    if (flags == NSEventModifierFlagCommand && kc == 124) { LPEvent(@"next", @"", 0); return YES; }
     // J (38) / L (37): seek -10s / +10s
-    if (!flags && kc == 38) { [self seekTo:[self currentSeconds] - 10.0]; LPToast(@"−10s"); return YES; }
-    if (!flags && kc == 37) { [self seekTo:[self currentSeconds] + 10.0]; LPToast(@"+10s"); return YES; }
-    // Option+Left (123) / Option+Right (124): seek -5s / +5s
-    if (flags == NSEventModifierFlagOption && kc == 123) { [self seekTo:[self currentSeconds] - 5.0]; LPToast(@"−5s"); return YES; }
-    if (flags == NSEventModifierFlagOption && kc == 124) { [self seekTo:[self currentSeconds] + 5.0]; LPToast(@"+5s"); return YES; }
+    if (!flags && kc == 38) { [self seekBy:-10.0 announce:YES]; return YES; }
+    if (!flags && kc == 37) { [self seekBy:10.0 announce:YES]; return YES; }
+    // Number keys 0-9: jump to 0%..90% of video duration
+    if (!flags) {
+        static const unsigned short numCodes[10] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
+        for (int d = 0; d < 10; d++) {
+            if (kc == numCodes[d]) {
+                double dur = [self durationSeconds];
+                if (dur > 0) {
+                    [self seekTo:dur * (d / 10.0)];
+                    [self flashCenterBadge:[NSString stringWithFormat:@"%d%% · %@", d * 10, LPFormatDuration(dur * (d / 10.0))] persistent:NO];
+                    [self showHudTemporarily];
+                }
+                return YES;
+            }
+        }
+    }
     // Up (126) / Down (125): volume +/-10% (up to 200% boost)
     if (!flags && kc == 126) { [self applyVolume:_volume + 0.10f announce:YES]; return YES; }
     if (!flags && kc == 125) { [self applyVolume:_volume - 0.10f announce:YES]; return YES; }
@@ -2437,8 +3587,8 @@ static double LoadResumePosition(NSString *path) {
         [self updateUI]; return YES;
     }
     // [ (33) / ] (30): speed down/up; Cmd+[ / Cmd+] jump chapter
-    if (!flags && kc == 33) { [self applySpeed:_speed <= 0.5f ? 0.25f : _speed - 0.25f]; return YES; }
-    if (!flags && kc == 30) { [self applySpeed:_speed + 0.25f]; return YES; }
+    if (!flags && kc == 33) { [self applySpeed:_speed <= 0.5f ? 0.25f : _speed - 0.25f announce:YES]; return YES; }
+    if (!flags && kc == 30) { [self applySpeed:_speed + 0.25f announce:YES]; return YES; }
     if (flags == NSEventModifierFlagCommand && kc == 33) { [self jumpChapter:-1]; return YES; }
     if (flags == NSEventModifierFlagCommand && kc == 30) { [self jumpChapter:1]; return YES; }
     // M (46): mute, A (0): A-B loop, V (9): aspect ratio
@@ -2565,33 +3715,7 @@ void LPGrabVideoFrame(LPHost *target, NSString *path) {
     NSString *path = _path;
     LPHost *target = _host;
     [_host.window endSheet:_sheet returnCode:NSModalResponseOK];
-
-    NSURL *src = [NSURL fileURLWithPath:path];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:src options:nil];
-    AVAssetExportSession *exp = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetPassthrough];
-    if (!exp) { LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t trim video"); return YES; }); return; }
-    NSString *ext = path.pathExtension.lowercaseString;
-    AVFileType ft = [ext isEqualToString:@"mov"] ? AVFileTypeQuickTimeMovie : AVFileTypeMPEG4;
-    NSString *outExt = [ext isEqualToString:@"mov"] ? @"mov" : @"mp4";
-    NSURL *dir = src.URLByDeletingLastPathComponent;
-    NSString *base = [path.lastPathComponent.stringByDeletingPathExtension stringByAppendingString:@"-trimmed"];
-    NSURL *dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", base, outExt]];
-    for (int n = 2; n < 1000 && [NSFileManager.defaultManager fileExistsAtPath:dst.path]; n++)
-        dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.%@", base, n, outExt]];
-    exp.outputURL = dst;
-    exp.outputFileType = ft;
-    exp.timeRange = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(start, 600), CMTimeMakeWithSeconds(end, 600));
-    LPRunOnHost(target, ^BOOL { LPToast(@"Trimming video losslessly…"); return YES; });
-    [exp exportAsynchronouslyWithCompletionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
-            LPRunOnHost(target, ^BOOL {
-                LPToast(ok ? [@"Saved " stringByAppendingString:dst.lastPathComponent] : @"Couldn’t trim video");
-                if (ok) [target dispatch:@"changed" value:@"" number:0];
-                return YES;
-            });
-        });
-    }];
+    ExecuteLosslessTrim(target, path, start, end);
 }
 @end
 

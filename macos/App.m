@@ -274,10 +274,6 @@ static NSArray *Files(NSPasteboard *board) {
             [event.window.firstResponder isKindOfClass:NSTextView.class]) return event;
         NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagShift |
             NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
-        NSString *mods = @"";
-        if (flags == NSEventModifierFlagShift) mods = @"shift";
-        else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) mods = @"plus";
-        else if (flags) return event;
         if (!flags && event.keyCode == 53) {
             if (winHost.pane.cropVisible) { [winHost.pane endCrop]; return nil; }
             if (winHost.pane.compareVisible) { [winHost.pane endCompare]; return nil; }
@@ -287,6 +283,10 @@ static NSArray *Files(NSPasteboard *board) {
         if (!winHost.pane.gridVisible && !winHost.pane.compareVisible &&
             winHost.pane.canvas.videoHost.playingVideo &&
             [winHost.pane.canvas.videoHost handleKeyEvent:event]) return nil;
+        NSString *mods = @"";
+        if (flags == NSEventModifierFlagShift) mods = @"shift";
+        else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) mods = @"plus";
+        else if (flags) return event;
         if (!flags && winHost.pane.gridVisible && [winHost.pane.grid handleKeyCode:event.keyCode]) return nil;
         return [winHost dispatch:@"key" value:mods number:event.keyCode] ? nil : event;
     }];
@@ -375,12 +375,13 @@ static NSArray *Files(NSPasteboard *board) {
         [command isEqual:@"prevChapter"] || [command isEqual:@"nextChapter"] ||
         [command isEqual:@"subDelayMinus"] || [command isEqual:@"subDelayPlus"] || [command isEqual:@"subSize"])
         return target.pane.canvas.videoHost.playingVideo && !inGrid;
-    if ([command isEqual:@"togglePiP"] || [command isEqual:@"videoAspect"] || [command isEqual:@"videoRotate"])
+    if ([command isEqual:@"togglePiP"] || [command isEqual:@"videoAspect"] ||
+        [command isEqual:@"videoRotate"] || [command isEqual:@"fitVideoWindow"])
         return target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly && !inGrid;
     if ([command isEqual:@"ocr"] || [command isEqual:@"copySubject"]) return hasPhoto && !bulk && !isMedia;
     if ([command isEqual:@"wallpaper"]) return !bulk && LPCanReadDiskFile(cur) && !isMedia && !LPIsSVGPath(cur);
     if ([command isEqual:@"grabFrame"]) return !bulk && target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly && !inGrid;
-    if ([command isEqual:@"trimVideo"]) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsDemuxedPath(cur) && !inGrid;
+    if ([command isEqual:@"trimVideo"]) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsStreamURL(cur) && !inGrid;
     if ([command isEqual:@"rename"]) {
         if (!bulk) return LPCanModifyDiskFile(cur);
         NSUInteger mod = 0;

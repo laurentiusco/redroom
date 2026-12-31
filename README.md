@@ -4,12 +4,12 @@
 
 # Redroom
 
-**A 784 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
+**A 816 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
 
 Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, compress a 400 MB screen recording under 10 MB on-device, cast over AirPlay, or browse your Apple Photos library.<br />
 Signed, Apple notarized, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.7.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.8.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
@@ -21,7 +21,7 @@ Redroom opens photos, videos, and audio straight from disk and stays out of your
 
 For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, AirPlay casting (with instant lossless MP4 remux for MKV/TS/AVI/FLV), Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, HLS network streams, and on-device Compress to Target Size (`⇧⌥⌘E`) so a 400 MB screen recording or iPhone clip fits under 8 MB, 10 MB, 25 MB, or 100 MB for Discord, Slack, or email without uploading private footage or wrestling with HandBrake.
 
-The signed, Apple-notarized `Redroom.app` bundle is 784 KB (369 KB zipped).
+The signed, Apple-notarized `Redroom.app` bundle is 816 KB (392 KB zipped).
 
 ## Why Redroom
 
@@ -42,7 +42,7 @@ The signed, Apple-notarized `Redroom.app` bundle is 784 KB (369 KB zipped).
 | AirPlay casting (including 1-click lossless remux for MKV/TS/AVI/FLV) | Yes | No | MP4/MOV only | No |
 | Picture-in-Picture (`⌃⌘P`), Float-on-Top (`⌃⌘T`), 200% boost | Yes | No | PiP & Float | Partial |
 | Chapters, SRT/VTT/ASS subtitles with sync & size, A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
-| Signed & notarized bundle size | **784 KB** | System app | System app | ~120 MB+ |
+| Signed & notarized bundle size | **816 KB** | System app | System app | ~120 MB+ |
 
 Redroom talks directly to AppKit, ImageIO, VideoToolbox, AudioToolbox, AVKit, and PhotoKit. Trackpad gestures (pinch-to-zoom, two-finger double-tap, horizontal swipe, inertial pan), AirPlay, Picture-in-Picture, and HDR output work natively instead of through a cross-platform wrapper.
 
@@ -58,7 +58,7 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.7.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
+Download `Redroom-1.8.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
 
 ### Build from source
 
@@ -91,7 +91,7 @@ Pass `--photos-only` or `--videos-only` to limit the CLI script. To revert any f
 
 Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the notarized `Redroom.app` bundle at 784 KB (721 KB stripped Mach-O binary), including five container demuxers, subtitle parsers, target-size compression planner, and Vision tools.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the notarized `Redroom.app` bundle at 816 KB (755 KB stripped Mach-O binary), including five container demuxers, subtitle parsers, target-size compression planner, and Vision tools.
 - **Explicit OS boundary (`needs { Mac }`).** Every platform call (AppKit views, ImageIO, PhotoKit, AVKit, FSEvents, Finder operations, preferences) crosses one `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
 - **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`, `MkvPacket`) and borrowed `[u8]` slices pass directly between Blood and Objective-C. Folder scans, Photos fetches, track metadata, and EXIF data move as packed little-endian byte buffers instead of JSON.
 - **Five pure-Blood container demuxers.** `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` parse Matroska/WebM (tracks, `SeekHead`, `Cues`, clusters, chapters, Xiph/Fixed/EBML lacing), MPEG-TS/BDAV (`PAT`/`PMT`/`PES`, Annex-B to `avcC`/`hvcC`, ADTS to AAC), RIFF AVI (`hdrl`/`strl`/`movi`/`idx1`), FLV (AVC/AAC/MP3), Ogg (OpusHead, 3-header Vorbis Xiph, OggFLAC), and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file. Compressed packets go directly into macOS `VideoToolbox` (H.264, HEVC, VP9, AV1, ProRes, MPEG-2, MJPEG) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No FFmpeg, no `libmpv`, no external codecs.
@@ -102,8 +102,8 @@ Measured on an Apple silicon Mac against a 10,000-photo folder tree (20 subfolde
 
 | Metric | Result |
 | --- | --- |
-| Signed & notarized `Redroom.app` bundle | **784 KB** (369 KB zip download) |
-| Stripped arm64 executable | **721 KB** (738,352 bytes) |
+| Signed & notarized `Redroom.app` bundle | **816 KB** (392 KB zip download) |
+| Stripped arm64 executable | **755 KB** (773536 bytes) |
 | Open 1 photo in a 10,000-photo folder | **29 ms** to pixels on screen |
 | Scan and sort 10,000 photos | **~52 ms** end to end (~2 ms to re-sort by name) |
 | Full-resolution 12 MP decode | **~20 ms** JPEG, **~25 ms** PNG |
@@ -153,13 +153,14 @@ Opening a single file automatically hides the sidebar for edge-to-edge viewing (
 | Interactive Crop / Convert & Resize | C / ⌥⌘E (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG 2×/4×, Video -> MP4/HEVC/GIF) |
 | Compress to Target Size (images & video, single or bulk) | ⇧⌥⌘E (8/10/25/100 MB video presets, 200 KB–5 MB photo presets, custom MB/KB, H.264/HEVC, JPEG/HEIC/AVIF) |
 | Strip EXIF & GPS / Vision OCR / Remove Background | Image / Edit / right-click context menu |
-| Play / pause, seek, frame-step, speed | Space or K, J/L (±10s), ⌥←/⌥→ (±5s), , / . (frame-step), [ / ] (0.25× to 4×) |
-| Volume (up to 200% boost) & Mute | ↑ / ↓ (while playing media), HUD volume slider, M mute |
-| AirPlay / Cast & Picture-in-Picture | HUD AirPlay button or Playback -> AirPlay / Cast…, ⌃⌘P for PiP |
-| Lossless Remux to MP4 (MKV/WebM/TS/AVI/FLV) | File -> Remux to MP4 (Lossless) or 1-click inside AirPlay menu |
+| Play / pause, seek, frame-step, speed | Space/K, click video (double-click fullscreen, hold for 2×), ←/→ (±5s), J/L (±10s), 0–9 (0–90%), two-finger trackpad scrub/volume, , / . frame-step, [ / ] speed |
+| Hardware media keys & Now Playing | MacBook Play/Pause (F8), AirPods, Control Center, Lock Screen |
+| Volume (up to 200% boost) & Mute | ↑ / ↓, two-finger vertical scroll, HUD volume bar (crimson >100%), M mute |
+| AirPlay / Cast, PiP & Fit Window to Video | Top toolbar AirPlay / PiP, ⌃⌘P for PiP, ⌘2 Fit Window to Video |
+| Inline Visual Trim & Lossless MP4 Remux | ⌘T (drag trim handles live on timeline), File -> Remux to MP4 (Lossless) |
 | Chapters, A-B Loop, Aspect Ratio, Preview Rotate | ⌘[ / ⌘] (chapters), A (set A -> B -> clear), V (aspect), Playback -> Rotate Video Preview 90° |
-| Subtitles (embedded + drag `.srt`/`.vtt`/`.ass`) | CC button, ⇧, / ⇧. (±0.25s sync), Playback -> Cycle Subtitle Size |
-| Auto-Play Next in Folder / Save Video Frame / Trim | Playback menu (also prevents display sleep while playing) |
+| Subtitles (embedded + sibling / `Subs/` `.srt`/`.vtt`/`.ass`) | CC button, ⇧, / ⇧. (±0.25s sync), Playback -> Cycle Subtitle Size |
+| Auto-Play Next in Folder / Save Video Frame | Playback menu (also prevents display sleep & hides fullscreen cursor) |
 | Slideshow play / pause / Favorite (Photos Library) | P (2s to 10s) / . |
 | Rename / Batch Rename / Copy or Move to Folder | ⇧⌘E / File menu / right-click |
 | Copy / Copy Path / Show in Finder / Print / Trash / Undo | ⌘C / ⌥⌘C / ⇧⌘R / ⌘P / ⌘⌫ / ⌘Z |

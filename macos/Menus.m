@@ -364,7 +364,7 @@ NSMenu *LPContextMenu(NSString *path) {
     if (canStrip) AddItem(menu, target, path, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
     if (isVideo) {
         AddItem(menu, target, path, @"Save Video Frame…", @"grabFrame", @"camera.aperture");
-        if (!LPIsDemuxedPath(path)) AddItem(menu, target, path, @"Trim Video…", @"trimVideo", @"scissors");
+        AddItem(menu, target, path, @"Trim Video…", @"trimVideo", @"scissors");
     }
     if (isMedia) {
         AddItem(menu, target, path, @"AirPlay / Cast…", @"airplayCast", @"airplayvideo");
@@ -490,6 +490,8 @@ void redroom_action(TEXT(action), TEXT(file)) {
         [target.pane.canvas.videoHost cycleAspectRatio];
     } else if ([command isEqual:@"videoRotate"]) {
         [target.pane.canvas.videoHost rotatePreview90];
+    } else if ([command isEqual:@"fitVideoWindow"]) {
+        [target.pane.canvas.videoHost fitWindowToVideo];
     } else if ([command isEqual:@"prevChapter"]) {
         [target.pane.canvas.videoHost jumpChapter:-1];
     } else if ([command isEqual:@"nextChapter"]) {
@@ -565,7 +567,11 @@ void redroom_action(TEXT(action), TEXT(file)) {
     } else if ([command isEqual:@"grabFrame"]) {
         LPGrabVideoFrame(target, path);
     } else if ([command isEqual:@"trimVideo"]) {
-        LPPresentTrimVideoSheet(target, path);
+        if (target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly) {
+            [target.pane.canvas.videoHost toggleTrimMode];
+        } else {
+            LPPresentTrimVideoSheet(target, path);
+        }
     } else if ([command isEqual:@"copy"]) {
         if (isPhotos) { LPPhotoCopy(path); return; }
         NSMutableArray<NSURL *> *urls = [NSMutableArray array];

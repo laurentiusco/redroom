@@ -157,6 +157,8 @@ BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, do
 - (void)cycleABLoop;
 - (void)cycleAspectRatio;
 - (void)rotatePreview90;
+- (void)fitWindowToVideo;
+- (void)toggleTrimMode;
 - (void)jumpChapter:(NSInteger)delta;
 - (void)adjustSubtitleDelay:(double)deltaSeconds;
 - (void)cycleSubtitleSize;
