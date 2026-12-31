@@ -249,7 +249,7 @@ void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^is
                 dispatch_async(dispatch_get_main_queue(), ^{
                     uint32_t zero = 0;
                     [target dispatchData:@"scanned" data:[NSData dataWithBytes:&zero length:4] number:generation];
-                    LPRunOnHost(target, ^BOOL { LPToastC("Allow Photos access in System Settings"); return YES; });
+                    LPToastCOnHost(target, "Allow Photos access in System Settings");
                 });
             }
         }];
@@ -258,7 +258,7 @@ void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^is
     dispatch_async(dispatch_get_main_queue(), ^{
         uint32_t zero = 0;
         [target dispatchData:@"scanned" data:[NSData dataWithBytes:&zero length:4] number:generation];
-        LPRunOnHost(target, ^BOOL { LPToastC("Allow Photos access in System Settings"); return YES; });
+        LPToastCOnHost(target, "Allow Photos access in System Settings");
     });
 }
 
@@ -437,11 +437,8 @@ void LPPhotoDeleteMany(NSArray<NSString *> *uris) {
             if (success) {
                 for (NSString *u in uris) [target.images invalidate:u];
                 [target dispatch:@"changed" value:@"" number:0];
-                LPRunOnHost(target, ^BOOL {
-                    LPToast(assets.count == 1 ? @"Moved to Recently Deleted in Photos"
-                            : [NSString stringWithFormat:@"Deleted %lu items from Photos", (unsigned long)assets.count]);
-                    return YES;
-                });
+                LPToastOnHost(target, assets.count == 1 ? @"Moved to Recently Deleted in Photos"
+                              : [NSString stringWithFormat:@"Deleted %lu items from Photos", (unsigned long)assets.count]);
             }
         });
     }];
@@ -479,12 +476,9 @@ void LPPhotoToggleFavoriteMany(NSArray<NSString *> *uris) {
         for (PHAsset *a in refreshed) assetCache[EncodeID(a.localIdentifier)] = a;
         os_unfair_lock_unlock(&photoLock);
         dispatch_async(dispatch_get_main_queue(), ^{
-            LPRunOnHost(target, ^BOOL {
-                if (assets.count == 1) LPToast(nextFav ? @"Added to Favorites" : @"Removed from Favorites");
-                else LPToast([NSString stringWithFormat:@"%@ %lu items",
-                              nextFav ? @"Favorited" : @"Unfavorited", (unsigned long)assets.count]);
-                return YES;
-            });
+            LPToastOnHost(target, assets.count == 1 ? (nextFav ? @"Added to Favorites" : @"Removed from Favorites")
+                          : [NSString stringWithFormat:@"%@ %lu items",
+                             nextFav ? @"Favorited" : @"Unfavorited", (unsigned long)assets.count]);
             [target dispatch:@"sync" value:@"" number:0];
         });
     }];

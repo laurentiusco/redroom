@@ -178,6 +178,7 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
     commands[@"grid"].state = grid;
     commands[@"floatTop"].state = (host.window.level == NSFloatingWindowLevel);
     commands[@"autoPlayNext"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"];
+    commands[@"multiPlayer"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"multiVideoPlayer"];
     commands[@"play"].title = playing ? @"Pause Slideshow" : @"Play Slideshow";
     if (LPIsPhotoURI(host.current)) {
         commands[@"favorite"].state = LPPhotoIsFavorite(host.current);
@@ -214,6 +215,34 @@ static __attribute__((noinline)) void AddItemC(NSMenu *menu, LPHost *target, id 
 static void AddSeparator(NSMenu *menu) {
     if (menu.numberOfItems > 0 && !menu.itemArray.lastObject.isSeparatorItem)
         [menu addItem:NSMenuItem.separatorItem];
+}
+
+NSMenu *LPFolderContextMenu(NSArray<NSString *> *paths, NSString *title) {
+    if (!paths.count) return nil;
+    LPHost *target = host;
+    NSMenu *menu = [NSMenu new];
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%@  (%lu items)", title ?: @"Folder", (unsigned long)paths.count]
+                                                 action:NULL keyEquivalent:@""];
+    hdr.enabled = NO;
+    [menu addItem:hdr];
+    AddSeparator(menu);
+    NSUInteger imgs = 0, vids = 0;
+    for (NSString *p in paths) {
+        if (LPIsVideoPath(p)) vids++;
+        else if (!LPIsAudioPath(p)) imgs++;
+    }
+    if (imgs + vids >= 2 && imgs + vids <= 4) {
+        AddItemC(menu, target, paths, imgs == 0 ? "Watch Videos Side by Side" : "Compare Side by Side",
+                 "compare", "rectangle.split.2x1");
+    }
+    if (imgs + vids > 0) {
+        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Convert / Change File Type (%lu)…", (unsigned long)(imgs + vids)],
+                   "convert", "arrow.triangle.2.circlepath");
+        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Compress Folder to Size (%lu)…", (unsigned long)(imgs + vids)],
+                   "compress", "doc.zipper");
+    }
+    if (paths.count <= 4) AddItemC(menu, target, paths, "Open in New Windows", "openInNewWindow", "macwindow.badge.plus");
+    return menu;
 }
 
 NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths) {
@@ -401,14 +430,14 @@ static void PromptRename(LPHost *target, NSString *path) {
         if (!nextName.length || [nextName isEqual:oldName] || [nextName containsString:@"/"]) return;
         NSString *newPath = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:nextName];
         if ([NSFileManager.defaultManager fileExistsAtPath:newPath]) {
-            LPRunOnHost(target, ^BOOL { LPToastC("A file with that name already exists"); return YES; });
+            LPToastCOnHost(target, "A file with that name already exists");
             return;
         }
         if ([NSFileManager.defaultManager moveItemAtPath:path toPath:newPath error:nil]) {
             [target dispatchData:@"renamed" data:LPEncodePaths(@[path, newPath]) number:0];
-            LPRunOnHost(target, ^BOOL { LPToast([@"Renamed to " stringByAppendingString:nextName]); return YES; });
+            LPToastOnHost(target, [@"Renamed to " stringByAppendingString:nextName]);
         } else {
-            LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t rename file"); return YES; });
+            LPToastCOnHost(target, "Couldn’t rename file");
         }
     }];
     // Pre-select filename stem (leaving extension intact) for fast typing.
@@ -481,6 +510,8 @@ void redroom_action(TEXT(action), TEXT(file)) {
         LPPresentOpenURLSheet(target);
     } else if (CMD("setDefaultViewer")) {
         LPPresentDefaultViewerPrompt(target, NO);
+    } else if (CMD("installQuickActions")) {
+        LPInstallFinderQuickActions(target);
     } else if (CMD("autoSidebar")) {
         BOOL show = [path isEqual:@"1"];
         target.openedSingleFile = !show;
@@ -499,6 +530,11 @@ void redroom_action(TEXT(action), TEXT(file)) {
         [NSUserDefaults.standardUserDefaults setBool:next forKey:@"autoPlayNext"];
         appDelegate.commands[@"autoPlayNext"].state = next;
         LPToastC(next ? "Auto-play next on" : "Auto-play next off");
+    } else if (CMD("multiPlayer")) {
+        BOOL next = ![NSUserDefaults.standardUserDefaults boolForKey:@"multiVideoPlayer"];
+        [NSUserDefaults.standardUserDefaults setBool:next forKey:@"multiVideoPlayer"];
+        appDelegate.commands[@"multiPlayer"].state = next;
+        LPToastC(next ? "Multiple video players enabled" : "Single video player mode");
     } else if (CMD("airplayCast")) [vh triggerAirPlayOrRemux];
     else if (CMD("togglePiP")) [vh togglePictureInPicture];
     else if (CMD("abLoop")) [vh cycleABLoop];

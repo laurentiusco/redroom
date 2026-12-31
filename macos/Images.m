@@ -294,7 +294,7 @@ void LPComputeHistogram(NSImage *image, void (^completion)(NSData *bins)) {
     if (!cg) { completion(nil); return; }
     CGImageRetain(cg);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        const int dim = 160;
+        const int dim = 64;
         uint8_t *rgba = calloc((size_t)(dim * dim * 4), 1);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGContextRef ctx = CGBitmapContextCreate(rgba, dim, dim, 8, dim * 4, cs,

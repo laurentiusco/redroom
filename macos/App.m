@@ -74,7 +74,7 @@ static NSArray *Files(NSPasteboard *board) {
         if (([ext isEqualToString:@"srt"] || [ext isEqualToString:@"vtt"]) &&
             self.pane.canvas.videoHost.playingVideo) {
             if ([self.pane.canvas.videoHost loadSubtitleURL:urls[0]])
-                LPRunOnHost(self, ^BOOL { LPToast([@"Loaded " stringByAppendingString:urls[0].lastPathComponent]); return YES; });
+                LPToastOnHost(self, [@"Loaded " stringByAppendingString:urls[0].lastPathComponent]);
             return;
         }
     }
@@ -265,8 +265,9 @@ static BOOL AllDiskVideos(NSArray<NSURL *> *urls) {
 static void OpenURLsSmart(LPApp *app, NSArray<NSURL *> *urls, BOOL preferPrimary) {
     if (!urls.count) return;
     LPHost *target = preferPrimary ? app.windows.firstObject : (app.active ?: app.windows.firstObject);
-    BOOL multiVid = AllDiskVideos(urls);
-    BOOL singleNewVid = (urls.count == 1 && urls[0].isFileURL && LPIsVideoPath(urls[0].path) &&
+    BOOL multiEnabled = [NSUserDefaults.standardUserDefaults boolForKey:@"multiVideoPlayer"];
+    BOOL multiVid = multiEnabled && AllDiskVideos(urls);
+    BOOL singleNewVid = (multiEnabled && urls.count == 1 && urls[0].isFileURL && LPIsVideoPath(urls[0].path) &&
                          target && (target.pane.canvas.videoHost.playingVideo || target.pane.compareVisible) &&
                          ![target.pane.canvas.videoHost.currentPath isEqual:urls[0].path]);
     if (!target || (!preferPrimary && (singleNewVid || (multiVid && (target.pane.canvas.videoHost.playingVideo || target.pane.compareVisible))))) {
@@ -288,18 +289,89 @@ static void OpenURLsSmart(LPApp *app, NSArray<NSURL *> *urls, BOOL preferPrimary
     }
 }
 
+static void LPHandleQuickAction(LPApp *app, NSString *kind, NSArray<NSURL *> *urls) {
+    if (!urls.count) return;
+    [NSApp activate];
+    LPHost *target = app.active ?: app.windows.firstObject;
+    if (!target) {
+        uint64_t h = redroom_new_viewer();
+        if (h) target = [app spawnWindowWithHandle:h ownsHandle:YES cascade:NO];
+    }
+    if (!target) return;
+    [target.window makeKeyAndOrderFront:nil];
+    BOOL anyDir = NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSURL *u in urls) {
+        BOOL d = NO;
+        if (u.isFileURL && [fm fileExistsAtPath:u.path isDirectory:&d] && d) { anyDir = YES; break; }
+    }
+    BOOL recursive = ([NSUserDefaults.standardUserDefaults objectForKey:@"includeSubfolders"] == nil)
+        ? YES : [NSUserDefaults.standardUserDefaults boolForKey:@"includeSubfolders"];
+    if (anyDir) LPToastCOnHostMain(target, "Scanning folder…");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSArray<NSString *> *expanded = LPExpandURLsToMediaPaths(urls, recursive, 20000);
+            NSMutableArray<NSString *> *eligible = [NSMutableArray arrayWithCapacity:expanded.count];
+            BOOL isCompress = [kind isEqualToString:@"compress"];
+            for (NSString *p in expanded) {
+                if (LPIsAudioPath(p) || LPIsStreamURL(p)) continue;
+                if (!isCompress && LPIsVideoPath(p) && LPIsDemuxedPath(p)) continue;
+                [eligible addObject:p];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!eligible.count) {
+                    LPToastCOnHost(target, "No supported images or videos found");
+                    return;
+                }
+                if (target.table.photoCount == 0) [target openURLs:urls];
+                LPRunOnHost(target, ^BOOL {
+                    if (isCompress) LPPresentCompressSheet(target, eligible);
+                    else LPPresentConvertSheet(target, eligible);
+                    return YES;
+                });
+            });
+        }
+    });
+}
+
+static BOOL LPHandleCustomURL(LPApp *app, NSURL *url) {
+    if (![url.scheme.lowercaseString isEqualToString:@"redroom"]) return NO;
+    NSString *cmd = url.host.lowercaseString;
+    if (![cmd isEqualToString:@"compress"] && ![cmd isEqualToString:@"convert"]) return NO;
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSMutableArray<NSURL *> *fileURLs = [NSMutableArray array];
+    for (NSURLQueryItem *q in comps.queryItems) {
+        if ([q.name isEqualToString:@"list"] && q.value.length) {
+            NSString *raw = [NSString stringWithContentsOfFile:q.value encoding:NSUTF8StringEncoding error:nil];
+            [NSFileManager.defaultManager removeItemAtPath:q.value error:nil];
+            for (NSString *line in [raw componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+                if (line.length) [fileURLs addObject:[NSURL fileURLWithPath:line]];
+            }
+        } else if ([q.name isEqualToString:@"path"] && q.value.length) {
+            [fileURLs addObject:[NSURL fileURLWithPath:q.value]];
+        }
+    }
+    LPHandleQuickAction(app, cmd, fileURLs);
+    return YES;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     LPHost *primary = self.windows.firstObject;
     [primary.window makeKeyAndOrderFront:nil];
     [NSApp activate];
     NSMutableArray *urls = [NSMutableArray array];
+    NSString *quickAction = nil;
     NSArray *args = NSProcessInfo.processInfo.arguments;
     for (NSUInteger i = 1; i < args.count; i++) {
-        NSString *path = [args[i] stringByExpandingTildeInPath];
+        NSString *arg = args[i];
+        if ([arg isEqualToString:@"--compress"]) { quickAction = @"compress"; continue; }
+        if ([arg isEqualToString:@"--convert"]) { quickAction = @"convert"; continue; }
+        NSString *path = [arg stringByExpandingTildeInPath];
         if (![path hasPrefix:@"-"] && [NSFileManager.defaultManager fileExistsAtPath:path])
             [urls addObject:[NSURL fileURLWithPath:path]];
     }
-    if (urls.count) OpenURLsSmart(self, urls, YES);
+    if (quickAction && urls.count) LPHandleQuickAction(self, quickAction, urls);
+    else if (urls.count) OpenURLsSmart(self, urls, YES);
     else [primary dispatch:@"restore" value:@"" number:0];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -332,7 +404,11 @@ static void OpenURLsSmart(LPApp *app, NSArray<NSURL *> *urls, BOOL preferPrimary
 }
 
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
-    OpenURLsSmart(self, urls, NO);
+    NSMutableArray<NSURL *> *normal = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *u in urls) {
+        if (!LPHandleCustomURL(self, u)) [normal addObject:u];
+    }
+    if (normal.count) OpenURLsSmart(self, normal, NO);
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (void)applicationWillTerminate:(NSNotification *)note {
@@ -341,6 +417,12 @@ static void OpenURLsSmart(LPApp *app, NSArray<NSURL *> *urls, BOOL preferPrimary
 - (void)openInRedroom:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
     OpenURLsSmart(self, Files(pb), NO);
     [NSApp activate];
+}
+- (void)compressInRedroom:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
+    LPHandleQuickAction(self, @"compress", Files(pb));
+}
+- (void)convertInRedroom:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
+    LPHandleQuickAction(self, @"convert", Files(pb));
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {

@@ -261,6 +261,11 @@ static void CheckWindow(NSURL *folder) {
         CHECK(LPEvent(@"fit", @"", 0));
         CHECK(fabs(host.pane.canvas.videoHost.zoomScale - 1.0) < 0.01);
         CHECK([host.buttons[@"zoom"].title isEqual:@"Fit"]);
+        // Plain Up/Down arrows must pass through for folder navigation (not swallowed for volume).
+        NSEvent *downEv = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                           timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@""
+                           isARepeat:NO keyCode:125];
+        CHECK(![host.pane.canvas.videoHost handleKeyEvent:downEv]);
         // Exercise inline Trim toggle & Fit Window to Video without crashing or leaving modal state.
         CHECK(LPEvent(@"trimVideo", @"", 0));
         CHECK(LPEvent(@"trimVideo", @"", 0));
@@ -279,13 +284,19 @@ static void CheckWindow(NSURL *folder) {
         CHECK(webmThumb && webmThumb.image.isValid && webmThumb.pixels.width == 320 && webmThumb.pixels.height == 180);
         LPOpen(@[webmURL]);
         WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
-        // Side-by-side multi-video Watch (MKV + WebM simultaneously) + synced zoom + clean teardown.
+        // Side-by-side multi-video Watch (MKV + WebM simultaneously) + synced zoom + hover-only badges + close pane.
         if ([NSFileManager.defaultManager fileExistsAtPath:mkvURL.path]) {
             [host.pane beginCompare:@[mkvURL.path, webmURL.path]];
-            CHECK(host.pane.compareVisible && host.pane.compareView.active);
+            CHECK(host.pane.compareVisible && host.pane.compareView.active && host.pane.compareView.tileCount == 2);
+            // Filenames must stay hidden when not hovering.
+            for (NSView *sv in host.pane.compareView.subviews) {
+                if ([sv isKindOfClass:NSTextField.class]) CHECK(sv.alphaValue < 0.01);
+            }
             CHECK(LPEvent(@"zoomIn", @"", 0));
-            [host.pane endCompare];
-            CHECK(!host.pane.compareVisible);
+            // Closing one pane in a 2-up split exits compare cleanly and opens the remaining video.
+            [host.pane.compareView closeTileAtIndex:0];
+            CHECK(!host.pane.compareVisible && !host.pane.compareView.active);
+            WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
 
             // Multi-window simultaneous video playback (Open in New Window).
             LPHost *primary = host;
@@ -365,17 +376,40 @@ static void CheckWindow(NSURL *folder) {
     if ([NSFileManager.defaultManager fileExistsAtPath:mkvURL.path]) {
         NSURL *remuxed = [mediaDir URLByAppendingPathComponent:@"clip.mp4"];
         LPRemuxToMP4(host, mkvURL.path);
-        WAIT_FOR([NSFileManager.defaultManager fileExistsAtPath:remuxed.path]);
+        WAIT_FOR([NSFileManager.defaultManager fileExistsAtPath:remuxed.path] && [host.pane.toast.stringValue hasPrefix:@"Remuxed "]);
         AVURLAsset *mp4Asset = [AVURLAsset URLAssetWithURL:remuxed options:nil];
         CHECK(CMTimeGetSeconds(mp4Asset.duration) > 0.5 && [mp4Asset tracksWithMediaType:AVMediaTypeVideo].count == 1);
 
-        // Compress to Target Size: image (under 30 KB), MP4 video (under 150 KB), and MKV video (under 150 KB).
+        // Compress to Target Size: JPEG, AVIF, PNG (auto-resize), JPEG XL, WebP, MP4, and MKV.
         NSURL *cmpImg = [mediaDir URLByAppendingPathComponent:@"photo-30KB.jpg"];
         uint64_t imgOutBytes = 0;
         CHECK(LPCompressImageToTarget(second.path, cmpImg, @"public.jpeg", 30 * 1024, YES, &imgOutBytes));
         CHECK(imgOutBytes > 0 && imgOutBytes <= 30 * 1024);
         NSImage *decImg = [[NSImage alloc] initWithContentsOfURL:cmpImg];
         CHECK(decImg.isValid);
+
+        NSURL *cmpAvif = [mediaDir URLByAppendingPathComponent:@"photo-30KB.avif"];
+        uint64_t avifBytes = 0;
+        CHECK(LPCompressImageToTarget(second.path, cmpAvif, @"public.avif", 30 * 1024, YES, &avifBytes));
+        CHECK(avifBytes > 0 && avifBytes <= 30 * 1024);
+
+        NSURL *cmpPng = [mediaDir URLByAppendingPathComponent:@"photo-40KB.png"];
+        uint64_t pngBytes = 0;
+        CHECK(LPCompressImageToTarget(second.path, cmpPng, @"public.png", 40 * 1024, YES, &pngBytes));
+        CHECK(pngBytes > 0 && pngBytes <= 40 * 1024);
+
+        if (access("/opt/homebrew/bin/cjxl", X_OK) == 0) {
+            NSURL *cmpJxl = [mediaDir URLByAppendingPathComponent:@"photo-30KB.jxl"];
+            uint64_t jxlBytes = 0;
+            CHECK(LPCompressImageToTarget(second.path, cmpJxl, @"public.jpeg-xl", 30 * 1024, YES, &jxlBytes));
+            CHECK(jxlBytes > 0 && jxlBytes <= 30 * 1024);
+        }
+        if (access("/opt/homebrew/bin/cwebp", X_OK) == 0) {
+            NSURL *cmpWebp = [mediaDir URLByAppendingPathComponent:@"photo-30KB.webp"];
+            uint64_t webpBytes = 0;
+            CHECK(LPCompressImageToTarget(second.path, cmpWebp, @"org.webmproject.webp", 30 * 1024, YES, &webpBytes));
+            CHECK(webpBytes > 0 && webpBytes <= 30 * 1024);
+        }
 
         NSURL *cmpMp4 = [mediaDir URLByAppendingPathComponent:@"clip-150KB.mp4"];
         uint64_t vidOutBytes = 0;
@@ -414,6 +448,29 @@ static void CheckWindow(NSURL *folder) {
     WAIT_FOR([host.window.title isEqual:@"tiny.gif"]);
     CHECK(![appDelegate validateMenuItem:appDelegate.commands[@"right"]]);
     CHECK([appDelegate validateMenuItem:appDelegate.commands[@"rename"]]);
+
+    // 3-way split view: closing one tile drops to 2 tiles; closing another exits compare cleanly.
+    [host.pane beginCompare:@[first.path, second.path, nested.path]];
+    CHECK(host.pane.compareVisible && host.pane.compareView.tileCount == 3);
+    for (NSView *sv in host.pane.compareView.subviews) {
+        if ([sv isKindOfClass:NSTextField.class]) CHECK(sv.alphaValue < 0.01);
+    }
+    [host.pane.compareView closeTileAtIndex:1];
+    CHECK(host.pane.compareVisible && host.pane.compareView.tileCount == 2);
+    [host.pane.compareView closeTileAtIndex:0];
+    CHECK(!host.pane.compareVisible);
+
+    // Quick-action recursive folder expansion via getattrlistbulk() skips hidden files & bundles.
+    NSArray<NSString *> *expanded = LPExpandURLsToMediaPaths(@[folder], YES, 1000);
+    CHECK(expanded.count >= 3);
+    BOOL foundHidden = NO, foundPkg = NO;
+    for (NSString *ep in expanded) {
+        if ([ep containsString:@".hidden"]) foundHidden = YES;
+        if ([ep containsString:@".app/"]) foundPkg = YES;
+    }
+    CHECK(!foundHidden && !foundPkg);
+    NSMenu *folderMenu = LPFolderContextMenu(expanded, @"Folder");
+    CHECK(menuHas(folderMenu, @"compress") && menuHas(folderMenu, @"convert"));
 
     // Read-only folder omits mutating actions (Rotate, Rename, Move, Trash) while keeping Copy/Reveal/Copy to Folder.
     NSURL *roDir = [folder URLByAppendingPathComponent:@"Locked"];

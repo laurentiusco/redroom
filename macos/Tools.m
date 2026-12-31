@@ -139,6 +139,55 @@ static CGImageRef RemoveBackgroundCGImage(CGImageRef src) {
     return NULL;
 }
 
+static NSString *FindCLITool(const char *name) {
+    static const char *const dirs[] = {"/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/"};
+    char buf[128];
+    for (size_t i = 0; i < 3; i++) {
+        snprintf(buf, sizeof(buf), "%s%s", dirs[i], name);
+        if (access(buf, X_OK) == 0) return LPS(buf);
+    }
+    return nil;
+}
+
+static BOOL RunToolSync(NSString *exe, NSArray<NSString *> *args) {
+    if (!exe.length) return NO;
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:exe];
+    t.arguments = args;
+    t.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![t launchAndReturnError:nil]) return NO;
+    [t waitUntilExit];
+    return t.terminationStatus == 0;
+}
+
+static BOOL IsExternalImgUTI(NSString *uti) {
+    return [uti isEqualToString:LPS("public.jpeg-xl")] || [uti isEqualToString:LPS("org.webmproject.webp")];
+}
+
+static NSData *EncodeExternalFromPNG(NSString *pngPath, NSString *uti, double quality, uint64_t targetBytes, BOOL stripMeta) {
+    BOOL isJxl = [uti isEqualToString:LPS("public.jpeg-xl")];
+    NSString *tool = FindCLITool(isJxl ? "cjxl" : "cwebp");
+    if (!tool) return nil;
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"redroom-enc-%@.%@", NSUUID.UUID.UUIDString, LPS(isJxl ? "jxl" : "webp")]];
+    int q = (int)llround(MAX(1.0, MIN(100.0, quality * 100.0)));
+    NSArray<NSString *> *args;
+    if (isJxl) {
+        args = @[pngPath, outPath, LPS("-q"), @(q).stringValue, LPS("-e"), LPS(targetBytes > 0 ? "5" : "7"), LPS("--quiet")];
+    } else if (targetBytes > 0) {
+        uint64_t safeTarget = MAX(1024ULL, (uint64_t)((double)targetBytes * 0.96));
+        args = @[LPS("-quiet"), LPS("-metadata"), LPS(stripMeta ? "none" : "all"),
+                 LPS("-size"), @(safeTarget).stringValue, LPS("-pass"), LPS("6"), pngPath, LPS("-o"), outPath];
+    } else {
+        args = @[LPS("-quiet"), LPS("-metadata"), LPS(stripMeta ? "none" : "all"),
+                 LPS("-q"), @(q).stringValue, pngPath, LPS("-o"), outPath];
+    }
+    NSData *data = RunToolSync(tool, args) ? [NSData dataWithContentsOfFile:outPath] : nil;
+    [NSFileManager.defaultManager removeItemAtPath:outPath error:nil];
+    return data.length ? data : nil;
+}
+
 static BOOL WriteCGImageToURL(CGImageRef cg, NSURL *dstURL, NSString *uti, double quality, NSDictionary *metadata, BOOL stripMeta) {
     if (!cg || !dstURL || !uti.length) return NO;
     if ([uti isEqualToString:@"com.adobe.pdf"]) {
@@ -154,9 +203,18 @@ static BOOL WriteCGImageToURL(CGImageRef cg, NSURL *dstURL, NSString *uti, doubl
     }
     CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)dstURL,
                                                                  (__bridge CFStringRef)uti, 1, NULL);
+    if (!dest && IsExternalImgUTI(uti)) {
+        NSURL *tmpPng = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"redroom-src-%@.png", NSUUID.UUID.UUIDString]]];
+        BOOL wrotePng = WriteCGImageToURL(cg, tmpPng, @"public.png", 1.0, metadata, stripMeta);
+        NSData *enc = wrotePng ? EncodeExternalFromPNG(tmpPng.path, uti, quality, 0, stripMeta) : nil;
+        [NSFileManager.defaultManager removeItemAtURL:tmpPng error:nil];
+        return enc.length && [enc writeToURL:dstURL atomically:YES];
+    }
     if (!dest) return NO;
     NSMutableDictionary *opts = [NSMutableDictionary dictionary];
-    if ([uti isEqualToString:@"public.jpeg"] || [uti isEqualToString:@"public.heic"] || [uti isEqualToString:@"public.avif"]) {
+    if ([uti isEqualToString:@"public.jpeg"] || [uti isEqualToString:@"public.heic"] ||
+        [uti isEqualToString:@"public.avif"] || [uti isEqualToString:@"public.jpeg-2000"]) {
         opts[(__bridge id)kCGImageDestinationLossyCompressionQuality] = @(MAX(0.1, MIN(1.0, quality)));
     }
     if (!stripMeta && metadata) {
@@ -183,14 +241,12 @@ static BOOL WriteCGImageToURL(CGImageRef cg, NSURL *dstURL, NSString *uti, doubl
 
 void LPOcrImage(LPHost *target, NSString *path) {
     if (!path.length || LPIsVideoPath(path)) return;
-    LPRunOnHost(target, ^BOOL { LPToastC("Recognizing text…"); return YES; });
+    LPToastCOnHost(target, "Recognizing text…");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             CGImageRef cg = LoadUprightCGImage(path, 2.0, nil, nil);
             if (!cg) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t read image"); return YES; });
-                });
+                LPToastCOnHostMain(target, "Couldn’t read image");
                 return;
             }
             VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
@@ -207,19 +263,13 @@ void LPOcrImage(LPHost *target, NSString *path) {
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                LPRunOnHost(target, ^BOOL {
-                    if (!lines.count) {
-                        LPToastC("No text found");
-                        return YES;
-                    }
-                    NSString *joined = [lines componentsJoinedByString:@"\n"];
-                    NSPasteboard *pb = NSPasteboard.generalPasteboard;
-                    [pb clearContents];
-                    [pb setString:joined forType:NSPasteboardTypeString];
-                    LPToast(lines.count == 1 ? @"Copied 1 line of text"
-                            : [NSString stringWithFormat:@"Copied %lu lines of text", (unsigned long)lines.count]);
-                    return YES;
-                });
+                if (!lines.count) { LPToastCOnHost(target, "No text found"); return; }
+                NSString *joined = [lines componentsJoinedByString:@"\n"];
+                NSPasteboard *pb = NSPasteboard.generalPasteboard;
+                [pb clearContents];
+                [pb setString:joined forType:NSPasteboardTypeString];
+                LPToastOnHost(target, lines.count == 1 ? @"Copied 1 line of text"
+                              : [NSString stringWithFormat:@"Copied %lu lines of text", (unsigned long)lines.count]);
             });
         }
     });
@@ -227,7 +277,7 @@ void LPOcrImage(LPHost *target, NSString *path) {
 
 void LPCopySubject(LPHost *target, NSString *path) {
     if (!path.length || LPIsVideoPath(path)) return;
-    LPRunOnHost(target, ^BOOL { LPToastC("Lifting subject…"); return YES; });
+    LPToastCOnHost(target, "Lifting subject…");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             CGImageRef cg = LoadUprightCGImage(path, 2.0, nil, nil);
@@ -246,19 +296,13 @@ void LPCopySubject(LPHost *target, NSString *path) {
                 CGImageRelease(cut);
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                LPRunOnHost(target, ^BOOL {
-                    if (!pngData.length) {
-                        LPToastC("No foreground subject found");
-                        return YES;
-                    }
-                    NSPasteboard *pb = NSPasteboard.generalPasteboard;
-                    [pb clearContents];
-                    [pb setData:pngData forType:NSPasteboardTypePNG];
-                    NSImage *img = [[NSImage alloc] initWithData:pngData];
-                    if (img.TIFFRepresentation) [pb setData:img.TIFFRepresentation forType:NSPasteboardTypeTIFF];
-                    LPToastC("Copied subject (transparent PNG)");
-                    return YES;
-                });
+                if (!pngData.length) { LPToastCOnHost(target, "No foreground subject found"); return; }
+                NSPasteboard *pb = NSPasteboard.generalPasteboard;
+                [pb clearContents];
+                [pb setData:pngData forType:NSPasteboardTypePNG];
+                NSImage *img = [[NSImage alloc] initWithData:pngData];
+                if (img.TIFFRepresentation) [pb setData:img.TIFFRepresentation forType:NSPasteboardTypeTIFF];
+                LPToastCOnHost(target, "Copied subject (transparent PNG)");
             });
         }
     });
@@ -326,7 +370,7 @@ void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths) {
     NSMutableArray<NSString *> *eligible = [NSMutableArray array];
     for (NSString *p in paths) if (LPCanStripPath(p)) [eligible addObject:p];
     if (!eligible.count) {
-        LPRunOnHost(target, ^BOOL { LPToastC("No writable image files to strip"); return YES; });
+        LPToastCOnHost(target, "No writable image files to strip");
         return;
     }
     if (eligible.count == 1) {
@@ -336,14 +380,14 @@ void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths) {
         BOOL ok = StripMetadataSingleFile(url);
         if (ok && backup) {
             [target dispatchData:@"backup" data:LPEncodePaths(@[p, backup, @"Undo Strip Metadata"]) number:0];
-            LPRunOnHost(target, ^BOOL { LPToastC("Stripped EXIF & GPS  ·  ⌘Z to undo"); return YES; });
+            LPToastCOnHost(target, "Stripped EXIF & GPS  ·  ⌘Z to undo");
         } else {
             if (backup) [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
-            LPRunOnHost(target, ^BOOL { LPToast(ok ? @"Stripped EXIF & GPS" : @"Couldn’t strip metadata"); return YES; });
+            LPToastCOnHost(target, ok ? "Stripped EXIF & GPS" : "Couldn’t strip metadata");
         }
         return;
     }
-    LPRunOnHost(target, ^BOOL { LPToast([NSString stringWithFormat:@"Stripping metadata from %lu items…", (unsigned long)eligible.count]); return YES; });
+    LPToastOnHost(target, [NSString stringWithFormat:@"Stripping metadata from %lu items…", (unsigned long)eligible.count]);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         __block atomic_int done = 0;
         dispatch_apply(eligible.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -355,10 +399,7 @@ void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths) {
         dispatch_async(dispatch_get_main_queue(), ^{
             for (NSString *p in eligible) [target.images invalidate:p];
             [target dispatch:@"sync" value:@"" number:0];
-            LPRunOnHost(target, ^BOOL {
-                LPToast([NSString stringWithFormat:@"Stripped EXIF & GPS from %d items", count]);
-                return YES;
-            });
+            LPToastOnHost(target, [NSString stringWithFormat:@"Stripped EXIF & GPS from %d items", count]);
         });
     });
 }
@@ -368,7 +409,7 @@ void LPSetWallpaper(LPHost *target, NSString *path) {
     NSURL *url = [NSURL fileURLWithPath:path];
     NSScreen *screen = target.window.screen ?: NSScreen.mainScreen;
     BOOL ok = [NSWorkspace.sharedWorkspace setDesktopImageURL:url forScreen:screen options:@{} error:nil];
-    LPRunOnHost(target, ^BOOL { LPToast(ok ? @"Desktop wallpaper updated" : @"Couldn’t set wallpaper"); return YES; });
+    LPToastCOnHost(target, ok ? "Desktop wallpaper updated" : "Couldn’t set wallpaper");
 }
 
 void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL move) {
@@ -397,18 +438,15 @@ void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL mo
             BOOL ok = move ? [fm moveItemAtURL:src toURL:dst error:nil] : [fm copyItemAtURL:src toURL:dst error:nil];
             if (ok) moved++;
         }
-        LPRunOnHost(target, ^BOOL {
-            if (moved > 0) {
-                NSString *verb = move ? @"Moved" : @"Copied";
-                LPToast(moved == 1
-                    ? [NSString stringWithFormat:@"%@ to %@", verb, panel.URL.lastPathComponent]
-                    : [NSString stringWithFormat:@"%@ %lu items to %@", verb, (unsigned long)moved, panel.URL.lastPathComponent]);
-                if (move) [target dispatch:@"changed" value:@"" number:0];
-            } else {
-                LPToast(move ? @"Couldn’t move files" : @"Couldn’t copy files");
-            }
-            return YES;
-        });
+        if (moved > 0) {
+            NSString *verb = move ? @"Moved" : @"Copied";
+            LPToastOnHost(target, moved == 1
+                ? [NSString stringWithFormat:@"%@ to %@", verb, panel.URL.lastPathComponent]
+                : [NSString stringWithFormat:@"%@ %lu items to %@", verb, (unsigned long)moved, panel.URL.lastPathComponent]);
+            if (move) [target dispatch:@"changed" value:@"" number:0];
+        } else {
+            LPToastCOnHost(target, move ? "Couldn’t move files" : "Couldn’t copy files");
+        }
     }];
 }
 
@@ -735,10 +773,10 @@ LP_DIRECT_MEMBERS
     LPHost *target = _owner;
     if (ok && backup) {
         [target dispatchData:@"backup" data:LPEncodePaths(@[_path, backup, @"Undo Crop"]) number:0];
-        LPRunOnHost(target, ^BOOL { LPToastC("Cropped  ·  ⌘Z to undo"); return YES; });
+        LPToastCOnHost(target, "Cropped  ·  ⌘Z to undo");
     } else {
         if (backup) [fm removeItemAtPath:backup error:nil];
-        LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t save crop"); return YES; });
+        LPToastCOnHost(target, "Couldn’t save crop");
     }
     if (_onFinish) _onFinish(ok);
 }
@@ -764,10 +802,7 @@ LP_DIRECT_MEMBERS
         BOOL ok = NO;
         if (resp == NSModalResponseOK && panel.URL) {
             ok = WriteCGImageToURL(cropped, panel.URL, uti, 0.94, nil, NO);
-            LPRunOnHost(target, ^BOOL {
-                LPToast(ok ? [@"Saved " stringByAppendingString:panel.URL.lastPathComponent] : @"Couldn’t save crop");
-                return YES;
-            });
+            LPToastOnHost(target, ok ? [@"Saved " stringByAppendingString:panel.URL.lastPathComponent] : LPS("Couldn’t save crop"));
             if (ok) [target dispatch:@"changed" value:@"" number:0];
         }
         CGImageRelease(cropped);
@@ -781,7 +816,6 @@ LP_DIRECT_MEMBERS
 LP_DIRECT_MEMBERS
 @interface LPCompareTile : NSScrollView
 @property (nonatomic) NSImageView *imgView;
-@property (nonatomic) NSTextField *badge;
 @property (nonatomic) NSString *path;
 @property (nonatomic, copy) void (^onSync)(LPCompareTile *sender, CGFloat mag, NSPoint normCenter);
 - (void)fitImage;
@@ -810,22 +844,13 @@ LP_DIRECT_MEMBERS
         _imgView.imageScaling = NSImageScaleAxesIndependently;
         _imgView.preferredImageDynamicRange = NSImageDynamicRangeHigh;
         self.documentView = _imgView;
-
-        _badge = [NSTextField labelWithString:@""];
-        _badge.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
-        _badge.textColor = NSColor.whiteColor;
-        _badge.wantsLayer = YES;
-        _badge.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.68].CGColor;
-        _badge.layer.cornerRadius = 6;
-        [self addSubview:_badge];
     }
     return self;
 }
 
-- (void)layout {
-    [super layout];
-    NSSize s = _badge.fittingSize;
-    _badge.frame = NSMakeRect(10, NSMaxY(self.bounds) - 28, MIN(self.bounds.size.width - 20, s.width + 14), 20);
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    if ([self.superview isKindOfClass:LPCompareView.class]) return [self.superview menuForEvent:event];
+    return LPContextMenu(_path);
 }
 
 - (void)fitImage {
@@ -915,25 +940,71 @@ LP_DIRECT_MEMBERS
 }
 @end
 
+typedef NS_ENUM(NSInteger, LPSplitDrag) {
+    LPSplitDragNone = 0,
+    LPSplitDragX,
+    LPSplitDragY,
+    LPSplitDragBoth,
+};
+
+LP_DIRECT_MEMBERS
+@interface LPCompareView ()
+- (NSInteger)tileIndexAtPoint:(NSPoint)pt;
+- (LPSplitDrag)hitTestDividerAtPoint:(NSPoint)pt;
+- (void)setHoveredTile:(NSInteger)idx;
+- (void)showBarTemporarily;
+- (void)scheduleBarHideAfter:(NSTimeInterval)delay;
+- (void)soloTileAtIndex:(NSUInteger)idx;
+- (void)popOutTileAtIndex:(NSUInteger)idx;
+@end
+
 @implementation LPCompareView {
+    NSMutableArray<NSString *> *_paths;
     NSMutableArray<NSView *> *_tiles;
+    NSMutableArray<NSTextField *> *_badges;
+    NSMutableArray<NSView *> *_controls;
     NSMutableArray<LPVideoHostView *> *_videoTiles;
-    NSMutableArray<NSTextField *> *_videoBadges;
+    NSView *_vLine;
+    NSView *_hLine;
     NSView *_bar;
     NSButton *_playAllBtn;
     NSButton *_syncBtn;
     NSButton *_fitBtn;
     NSButton *_actualBtn;
     NSButton *_exitBtn;
+    CGFloat _splitX;
+    CGFloat _splitY;
+    LPSplitDrag _dragMode;
+    NSInteger _hoveredTile;
+    BOOL _cursorInBar;
+    NSTimer *_hideBarTimer;
     BOOL _active;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.wantsLayer = YES;
+        _paths = [NSMutableArray array];
         _tiles = [NSMutableArray array];
+        _badges = [NSMutableArray array];
+        _controls = [NSMutableArray array];
         _videoTiles = [NSMutableArray array];
-        _videoBadges = [NSMutableArray array];
+        _splitX = 0.5;
+        _splitY = 0.5;
+        _hoveredTile = -1;
+
+        _vLine = [NSView new];
+        _vLine.wantsLayer = YES;
+        _vLine.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        _vLine.hidden = YES;
+        [self addSubview:_vLine];
+
+        _hLine = [NSView new];
+        _hLine.wantsLayer = YES;
+        _hLine.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        _hLine.hidden = YES;
+        [self addSubview:_hLine];
+
         _bar = [NSView new];
         _bar.wantsLayer = YES;
         _bar.layer.backgroundColor = [NSColor colorWithWhite:0.12 alpha:0.92].CGColor;
@@ -962,46 +1033,83 @@ LP_DIRECT_MEMBERS
         _exitBtn.contentTintColor = NSColor.controlAccentColor;
         [_bar addSubview:_exitBtn];
         [self addSubview:_bar];
+
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
+                    NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
     }
     return self;
 }
 
 - (BOOL)active { return _active; }
+- (NSUInteger)tileCount { return _tiles.count; }
+
+static NSView *MakeTileControlPill(id target, NSInteger idx) {
+    NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 84, 26)];
+    pill.wantsLayer = YES;
+    pill.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.76].CGColor;
+    pill.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+    pill.layer.borderWidth = 0.5;
+    pill.layer.cornerRadius = 13;
+    pill.alphaValue = 0.0;
+    static const char *const syms[3] = {"macwindow.badge.plus", "arrow.up.left.and.arrow.down.right", "xmark"};
+    static const char *const tips[3] = {"Pop out to new window", "Keep only this", "Close pane"};
+    for (int k = 0; k < 3; k++) {
+        NSButton *b = [NSButton buttonWithImage:LPSymbol(LPS(syms[k])) target:target action:@selector(hitTileAction:)];
+        b.bordered = NO;
+        b.refusesFirstResponder = YES;
+        b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightSemibold];
+        b.contentTintColor = (k == 2) ? [NSColor colorWithRed:1.0 green:0.42 blue:0.44 alpha:1.0] : NSColor.whiteColor;
+        b.toolTip = LPS(tips[k]);
+        b.tag = idx * 3 + k;
+        b.frame = NSMakeRect(4 + k * 26, 1, 24, 24);
+        [pill addSubview:b];
+    }
+    return pill;
+}
 
 - (void)showPaths:(NSArray<NSString *> *)paths images:(LPImages *)images {
     [self closeCompare];
     NSUInteger count = MIN((NSUInteger)4, paths.count);
     _active = count >= 2;
     if (!_active) return;
+    _splitX = 0.5;
+    _splitY = 0.5;
+    _hoveredTile = -1;
 
     __weak LPCompareView *weakSelf = self;
     for (NSUInteger i = 0; i < count; i++) {
         NSString *p = paths[i];
         NSString *name = LPIsPhotoURI(p) ? LPPhotoTitle(p, YES) : p.lastPathComponent;
+        [_paths addObject:p];
+        NSTextField *badge = [NSTextField labelWithString:[NSString stringWithFormat:@" %@ ", name]];
+        badge.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
+        badge.textColor = NSColor.whiteColor;
+        badge.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        badge.wantsLayer = YES;
+        badge.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.76].CGColor;
+        badge.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+        badge.layer.borderWidth = 0.5;
+        badge.layer.cornerRadius = 6;
+        badge.alphaValue = 0.0;
+        NSView *ctrl = MakeTileControlPill(self, (NSInteger)i);
         if (LPIsVideoPath(p)) {
             LPVideoHostView *vh = [[LPVideoHostView alloc] initWithFrame:NSZeroRect];
             vh.wantsLayer = YES;
-            vh.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
-            vh.layer.borderWidth = 0.5;
             vh.compactMode = YES;
             vh.startMuted = (_videoTiles.count > 0);
-            NSTextField *badge = [NSTextField labelWithString:[NSString stringWithFormat:@" %@ ", name]];
-            badge.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-            badge.textColor = NSColor.whiteColor;
-            badge.wantsLayer = YES;
-            badge.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.65].CGColor;
-            badge.layer.cornerRadius = 4;
-            [vh addSubview:badge];
-            [self addSubview:vh positioned:NSWindowBelow relativeTo:_bar];
+            [self addSubview:vh positioned:NSWindowBelow relativeTo:_vLine];
+            [self addSubview:badge positioned:NSWindowBelow relativeTo:_bar];
+            [self addSubview:ctrl positioned:NSWindowBelow relativeTo:_bar];
             [_tiles addObject:vh];
+            [_badges addObject:badge];
+            [_controls addObject:ctrl];
             [_videoTiles addObject:vh];
-            [_videoBadges addObject:badge];
             [vh openPath:p];
             continue;
         }
         LPCompareTile *tile = [[LPCompareTile alloc] initWithFrame:NSZeroRect];
         tile.path = p;
-        tile.badge.stringValue = [NSString stringWithFormat:@" %@ ", name];
         tile.onSync = ^(LPCompareTile *sender, CGFloat mag, NSPoint nc) {
             LPCompareView *s = weakSelf;
             if (!s) return;
@@ -1011,15 +1119,19 @@ LP_DIRECT_MEMBERS
                 }
             }
         };
-        [self addSubview:tile positioned:NSWindowBelow relativeTo:_bar];
+        [self addSubview:tile positioned:NSWindowBelow relativeTo:_vLine];
+        [self addSubview:badge positioned:NSWindowBelow relativeTo:_bar];
+        [self addSubview:ctrl positioned:NSWindowBelow relativeTo:_bar];
         [_tiles addObject:tile];
+        [_badges addObject:badge];
+        [_controls addObject:ctrl];
 
         void (^apply)(LPImage *) = ^(LPImage *img) {
             if (!img.image) return;
             tile.imgView.image = img.image;
             tile.imgView.frame = (NSRect){NSZeroPoint, img.pixels};
-            tile.badge.stringValue = [NSString stringWithFormat:@" %@  ·  %.0f × %.0f ", name, img.pixels.width, img.pixels.height];
-            tile.needsLayout = YES;
+            badge.stringValue = [NSString stringWithFormat:@" %@  ·  %.0f × %.0f ", name, img.pixels.width, img.pixels.height];
+            weakSelf.needsLayout = YES;
             [tile fitImage];
         };
         LPImage *hit = [images cached:p full:YES];
@@ -1027,16 +1139,271 @@ LP_DIRECT_MEMBERS
         else [images request:p full:YES priority:NSOperationQueuePriorityVeryHigh completion:apply];
     }
     _playAllBtn.title = @"Pause All";
+    _bar.alphaValue = 1.0;
+    [self scheduleBarHideAfter:1.1];
     self.needsLayout = YES;
 }
 
 - (void)closeCompare {
     _active = NO;
+    [_hideBarTimer invalidate]; _hideBarTimer = nil;
+    _hoveredTile = -1;
+    _dragMode = LPSplitDragNone;
     for (LPVideoHostView *vh in _videoTiles) [vh stop];
     [_videoTiles removeAllObjects];
-    [_videoBadges removeAllObjects];
+    for (NSTextField *b in _badges) [b removeFromSuperview];
+    [_badges removeAllObjects];
+    for (NSView *c in _controls) [c removeFromSuperview];
+    [_controls removeAllObjects];
+    [_paths removeAllObjects];
     for (NSView *t in _tiles) [t removeFromSuperview];
     [_tiles removeAllObjects];
+    _vLine.hidden = YES;
+    _hLine.hidden = YES;
+}
+
+- (void)openSinglePath:(NSString *)path onOwner:(LPHost *)owner {
+    if (!path.length || !owner) return;
+    if ([owner.order containsObject:path]) {
+        [owner dispatch:@"select" value:path number:0];
+    } else if (LPIsVideoPath(path)) {
+        owner.window.title = LPIsPhotoURI(path) ? LPPhotoTitle(path, YES) : path.lastPathComponent;
+        [owner.pane.canvas showVideo:path];
+    } else if (!LPIsPhotoURI(path)) {
+        [owner openURLs:@[[NSURL fileURLWithPath:path]]];
+    }
+}
+
+- (void)closeTileAtIndex:(NSUInteger)idx {
+    if (idx >= _tiles.count) return;
+    NSView *t = _tiles[idx];
+    if ([t isKindOfClass:LPVideoHostView.class]) {
+        LPVideoHostView *vh = (LPVideoHostView *)t;
+        [vh stop];
+        [_videoTiles removeObjectIdenticalTo:vh];
+    }
+    [t removeFromSuperview];
+    [_badges[idx] removeFromSuperview];
+    [_controls[idx] removeFromSuperview];
+    [_tiles removeObjectAtIndex:idx];
+    [_badges removeObjectAtIndex:idx];
+    [_controls removeObjectAtIndex:idx];
+    [_paths removeObjectAtIndex:idx];
+    if (_tiles.count <= 1) {
+        NSString *remaining = _paths.firstObject;
+        LPHost *owner = _owner;
+        [owner.pane endCompare];
+        [self openSinglePath:remaining onOwner:owner];
+        return;
+    }
+    // Re-tag remaining hover control pills so indices stay accurate
+    for (NSUInteger i = 0; i < _controls.count; i++) {
+        NSArray<NSView *> *btns = _controls[i].subviews;
+        for (NSUInteger k = 0; k < btns.count; k++) {
+            if ([btns[k] isKindOfClass:NSControl.class]) ((NSControl *)btns[k]).tag = (NSInteger)(i * 3 + k);
+        }
+    }
+    _hoveredTile = -1;
+    self.needsLayout = YES;
+}
+
+- (void)soloTileAtIndex:(NSUInteger)idx {
+    if (idx >= _paths.count) return;
+    NSString *keep = _paths[idx];
+    LPHost *owner = _owner;
+    [owner.pane endCompare];
+    [self openSinglePath:keep onOwner:owner];
+}
+
+- (void)popOutTileAtIndex:(NSUInteger)idx {
+    if (idx >= _paths.count) return;
+    NSString *p = _paths[idx];
+    uint64_t h = redroom_new_viewer();
+    if (h) {
+        LPHost *w = [appDelegate spawnWindowWithHandle:h ownsHandle:YES cascade:YES];
+        if (LPIsPhotoURI(p)) [w dispatch:@"photos" value:p number:0];
+        else [w openURLs:@[[NSURL fileURLWithPath:p]]];
+    }
+    [self closeTileAtIndex:idx];
+}
+
+- (void)hitTileAction:(NSButton *)sender {
+    NSInteger idx = sender.tag / 3, act = sender.tag % 3;
+    if (act == 0) [self popOutTileAtIndex:(NSUInteger)idx];
+    else if (act == 1) [self soloTileAtIndex:(NSUInteger)idx];
+    else if (act == 2) [self closeTileAtIndex:(NSUInteger)idx];
+}
+
+- (void)hitSplitMenu:(NSMenuItem *)sender {
+    NSUInteger idx = [sender.representedObject unsignedIntegerValue];
+    if (sender.tag == 1) [self closeTileAtIndex:idx];
+    else if (sender.tag == 2) [self soloTileAtIndex:idx];
+    else if (sender.tag == 3) [self popOutTileAtIndex:idx];
+    else if (sender.tag == 4) { _splitX = 0.5; _splitY = 0.5; self.needsLayout = YES; }
+}
+
+- (NSInteger)tileIndexAtPoint:(NSPoint)pt {
+    for (NSUInteger i = 0; i < _tiles.count; i++) {
+        if (NSPointInRect(pt, _tiles[i].frame)) return (NSInteger)i;
+    }
+    return -1;
+}
+
+- (LPSplitDrag)hitTestDividerAtPoint:(NSPoint)pt {
+    NSUInteger n = _tiles.count;
+    if (n < 2) return LPSplitDragNone;
+    NSRect b = self.bounds;
+    CGFloat xSplit = floor(b.size.width * _splitX);
+    CGFloat ySplit = floor(b.size.height * _splitY);
+    BOOL nearX = fabs(pt.x - xSplit) <= 6.0 && (n != 3 || pt.y >= ySplit - 6.0);
+    BOOL nearY = (n >= 3) && fabs(pt.y - ySplit) <= 6.0;
+    if (nearX && nearY && n == 4) return LPSplitDragBoth;
+    if (nearX) return LPSplitDragX;
+    if (nearY) return LPSplitDragY;
+    return LPSplitDragNone;
+}
+
+- (void)setHoveredTile:(NSInteger)idx {
+    if (_hoveredTile == idx) return;
+    _hoveredTile = idx;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = (idx >= 0) ? 0.10 : 0.14;
+        for (NSUInteger i = 0; i < self->_badges.count; i++) {
+            CGFloat a = ((NSInteger)i == idx) ? 1.0 : 0.0;
+            self->_badges[i].animator.alphaValue = a;
+            if (i < self->_controls.count) self->_controls[i].animator.alphaValue = a;
+        }
+    } completionHandler:nil];
+}
+
+- (void)scheduleBarHideAfter:(NSTimeInterval)delay {
+    [_hideBarTimer invalidate]; _hideBarTimer = nil;
+    if (_cursorInBar || _dragMode != LPSplitDragNone) return;
+    __weak LPCompareView *weakSelf = self;
+    _hideBarTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *t) {
+        LPCompareView *s = weakSelf;
+        if (!s || s->_cursorInBar || s->_dragMode != LPSplitDragNone) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.14;
+            s->_bar.animator.alphaValue = 0.0;
+        } completionHandler:nil];
+    }];
+}
+
+- (void)showBarTemporarily {
+    if (_bar.alphaValue < 0.99) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.09;
+            self->_bar.animator.alphaValue = 1.0;
+        } completionHandler:nil];
+    }
+    [self scheduleBarHideAfter:0.85];
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    NSPoint pt = [self convertPoint:point fromView:self.superview];
+    if (_active && !NSPointInRect(pt, _bar.frame) && [self hitTestDividerAtPoint:pt] != LPSplitDragNone) {
+        return self;
+    }
+    return [super hitTest:point];
+}
+
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+
+- (void)mouseMoved:(NSEvent *)event {
+    if (!_active) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    _cursorInBar = NSPointInRect(pt, NSInsetRect(_bar.frame, -8, -8));
+    LPSplitDrag div = _cursorInBar ? LPSplitDragNone : [self hitTestDividerAtPoint:pt];
+    _vLine.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:(div == LPSplitDragX || div == LPSplitDragBoth) ? 0.55 : 0.18].CGColor;
+    _hLine.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:(div == LPSplitDragY || div == LPSplitDragBoth) ? 0.55 : 0.18].CGColor;
+    if (div == LPSplitDragX) [NSCursor.resizeLeftRightCursor set];
+    else if (div == LPSplitDragY) [NSCursor.resizeUpDownCursor set];
+    else if (div == LPSplitDragBoth) [NSCursor.crosshairCursor set];
+    else [NSCursor.arrowCursor set];
+    [self setHoveredTile:[self tileIndexAtPoint:pt]];
+    [self showBarTemporarily];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    _cursorInBar = NO;
+    _vLine.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+    _hLine.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+    if (_dragMode == LPSplitDragNone) [NSCursor.arrowCursor set];
+    [self setHoveredTile:-1];
+    [self scheduleBarHideAfter:0.16];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    LPSplitDrag div = [self hitTestDividerAtPoint:pt];
+    if (div != LPSplitDragNone) {
+        if (event.clickCount == 2) {
+            _splitX = 0.5; _splitY = 0.5;
+            self.needsLayout = YES;
+            return;
+        }
+        _dragMode = div;
+        return;
+    }
+    [super mouseDown:event];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (_dragMode == LPSplitDragNone) { [super mouseDragged:event]; return; }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect b = self.bounds;
+    if ((_dragMode == LPSplitDragX || _dragMode == LPSplitDragBoth) && b.size.width > 100)
+        _splitX = MAX(0.18, MIN(0.82, pt.x / b.size.width));
+    if ((_dragMode == LPSplitDragY || _dragMode == LPSplitDragBoth) && b.size.height > 100)
+        _splitY = MAX(0.18, MIN(0.82, pt.y / b.size.height));
+    self.needsLayout = YES;
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if (_dragMode != LPSplitDragNone) {
+        _dragMode = LPSplitDragNone;
+        [self scheduleBarHideAfter:1.1];
+        return;
+    }
+    [super mouseUp:event];
+}
+
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger idx = [self tileIndexAtPoint:pt];
+    if (idx < 0 || (NSUInteger)idx >= _paths.count) return nil;
+    NSMenu *menu = [NSMenu new];
+    static const struct { const char *title; const char *sym; NSInteger tag; } items[] = {
+        {"Close This Pane", "xmark", 1},
+        {"Keep Only This", "arrow.up.left.and.arrow.down.right", 2},
+        {"Pop Out to New Window", "macwindow.badge.plus", 3},
+    };
+    for (int k = 0; k < 3; k++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:LPS(items[k].title) action:@selector(hitSplitMenu:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = items[k].tag;
+        it.representedObject = @((NSUInteger)idx);
+        it.image = LPSymbol(LPS(items[k].sym));
+        [menu addItem:it];
+    }
+    if (fabs(_splitX - 0.5) > 0.01 || fabs(_splitY - 0.5) > 0.01) {
+        NSMenuItem *rst = [[NSMenuItem alloc] initWithTitle:LPS("Reset Split Sizes") action:@selector(hitSplitMenu:) keyEquivalent:@""];
+        rst.target = self;
+        rst.tag = 4;
+        rst.representedObject = @((NSUInteger)idx);
+        rst.image = LPSymbol(LPS("rectangle.split.2x1"));
+        [menu addItem:rst];
+    }
+    NSMenu *fileMenu = LPContextMenu(_paths[(NSUInteger)idx]);
+    if (fileMenu.numberOfItems > 0) {
+        [menu addItem:NSMenuItem.separatorItem];
+        for (NSMenuItem *fi in [fileMenu.itemArray copy]) {
+            [fileMenu removeItem:fi];
+            [menu addItem:fi];
+        }
+    }
+    return menu;
 }
 
 - (void)adjustZoom:(NSString *)command {
@@ -1113,28 +1480,40 @@ LP_DIRECT_MEMBERS
     [super layout];
     NSRect b = self.bounds;
     NSUInteger n = _tiles.count;
+    CGFloat w = floor(b.size.width * _splitX);
+    CGFloat h = floor(b.size.height * _splitY);
     if (n == 2) {
-        CGFloat w = floor(b.size.width / 2);
         _tiles[0].frame = NSMakeRect(0, 0, w, b.size.height);
         _tiles[1].frame = NSMakeRect(w, 0, b.size.width - w, b.size.height);
+        _vLine.frame = NSMakeRect(w, 0, 1, b.size.height);
+        _vLine.hidden = NO;
+        _hLine.hidden = YES;
     } else if (n >= 3) {
-        CGFloat w = floor(b.size.width / 2), h = floor(b.size.height / 2);
         _tiles[0].frame = NSMakeRect(0, h, w, b.size.height - h);
         _tiles[1].frame = NSMakeRect(w, h, b.size.width - w, b.size.height - h);
         _tiles[2].frame = NSMakeRect(0, 0, n == 3 ? b.size.width : w, h);
         if (n >= 4) _tiles[3].frame = NSMakeRect(w, 0, b.size.width - w, h);
+        _vLine.frame = NSMakeRect(w, n == 3 ? h : 0, 1, n == 3 ? (b.size.height - h) : b.size.height);
+        _hLine.frame = NSMakeRect(0, h, b.size.width, 1);
+        _vLine.hidden = NO;
+        _hLine.hidden = NO;
     }
-    for (NSView *v in _tiles) {
+    for (NSUInteger i = 0; i < _tiles.count; i++) {
+        NSView *v = _tiles[i];
+        NSRect tf = v.frame;
         if ([v isKindOfClass:LPCompareTile.class]) {
             LPCompareTile *t = (LPCompareTile *)v;
             if (t.imgView.image && t.magnification <= t.minMagnification + 0.001) [t fitImage];
         }
-    }
-    for (NSUInteger i = 0; i < _videoTiles.count && i < _videoBadges.count; i++) {
-        NSRect tb = _videoTiles[i].bounds;
-        NSTextField *badge = _videoBadges[i];
-        NSSize bs = badge.fittingSize;
-        badge.frame = NSMakeRect(10, tb.size.height - bs.height - 10, MIN(bs.width + 6, tb.size.width - 20), bs.height + 2);
+        if (i < _badges.count) {
+            NSTextField *badge = _badges[i];
+            NSSize bs = badge.fittingSize;
+            CGFloat bw = MIN(bs.width + 8, MAX(40, tf.size.width - 112));
+            badge.frame = NSMakeRect(tf.origin.x + 10, NSMaxY(tf) - bs.height - 12, bw, bs.height + 4);
+        }
+        if (i < _controls.count) {
+            _controls[i].frame = NSMakeRect(NSMaxX(tf) - 94, NSMaxY(tf) - 36, 84, 26);
+        }
     }
     BOOL hasVideos = (_videoTiles.count > 0);
     _playAllBtn.hidden = !hasVideos;
@@ -1168,6 +1547,30 @@ LP_DIRECT_MEMBERS
 - (void)convertSingleVideo:(NSString *)path fmtIdx:(NSInteger)fmtIdx outFolder:(NSURL *)outFolder target:(LPHost *)target;
 @end
 
+typedef struct { const char *label, *uti, *ext; BOOL lossy, alpha; } LPImgFmt;
+static const LPImgFmt kConvFmts[] = {
+    {"JPEG (.jpg)",      "public.jpeg",         "jpg",  YES, NO},
+    {"PNG (.png)",       "public.png",          "png",  NO,  YES},
+    {"HEIC (.heic)",     "public.heic",         "heic", YES, YES},
+    {"AVIF (.avif)",     "public.avif",         "avif", YES, YES},
+    {"JPEG XL (.jxl)",   "public.jpeg-xl",      "jxl",  YES, YES},
+    {"WebP (.webp)",     "org.webmproject.webp","webp", YES, YES},
+    {"JPEG 2000 (.jp2)", "public.jpeg-2000",    "jp2",  YES, YES},
+    {"GIF (.gif)",       "com.compuserve.gif",  "gif",  NO,  YES},
+    {"TIFF (.tiff)",     "public.tiff",         "tiff", NO,  YES},
+    {"BMP (.bmp)",       "com.microsoft.bmp",   "bmp",  NO,  NO},
+    {"PDF (.pdf)",       "com.adobe.pdf",       "pdf",  NO,  NO},
+};
+enum { kConvFmtCount = (int)(sizeof(kConvFmts) / sizeof(kConvFmts[0])) };
+
+static NSString *MissingEncoderHint(NSString *uti) {
+    if ([uti isEqualToString:@"public.jpeg-xl"] && !FindCLITool("cjxl"))
+        return LPS("Install JPEG XL encoder: brew install jpeg-xl");
+    if ([uti isEqualToString:@"org.webmproject.webp"] && !FindCLITool("cwebp"))
+        return LPS("Install WebP encoder: brew install webp");
+    return nil;
+}
+
 @implementation LPConvertController
 - (void)formatChanged:(id)sender {
     NSInteger idx = _formatPop.indexOfSelectedItem;
@@ -1177,13 +1580,11 @@ LP_DIRECT_MEMBERS
         _removeBgCheck.enabled = NO;
         return;
     }
-    // 0=JPEG, 1=PNG, 2=HEIC, 3=AVIF, 4=TIFF, 5=PDF
-    BOOL lossy = (idx == 0 || idx == 2 || idx == 3);
-    BOOL alpha = (idx == 1 || idx == 2 || idx == 3 || idx == 4);
-    _qualitySlider.enabled = lossy;
-    _qualityLabel.textColor = lossy ? NSColor.labelColor : NSColor.tertiaryLabelColor;
-    _removeBgCheck.enabled = alpha;
-    if (!alpha) _removeBgCheck.state = NSControlStateValueOff;
+    const LPImgFmt *f = &kConvFmts[MIN(kConvFmtCount - 1, MAX(0, (int)idx))];
+    _qualitySlider.enabled = f->lossy;
+    _qualityLabel.textColor = f->lossy ? NSColor.labelColor : NSColor.tertiaryLabelColor;
+    _removeBgCheck.enabled = f->alpha;
+    if (!f->alpha) _removeBgCheck.state = NSControlStateValueOff;
 }
 
 - (void)qualityChanged:(id)sender {
@@ -1235,10 +1636,11 @@ LP_DIRECT_MEMBERS
         return;
     }
 
-    static NSString *const utis[6] = {@"public.jpeg", @"public.png", @"public.heic", @"public.avif", @"public.tiff", @"com.adobe.pdf"};
-    static NSString *const exts[6] = {@"jpg", @"png", @"heic", @"avif", @"tiff", @"pdf"};
-    NSString *uti = utis[MIN(5, MAX(0, fmtIdx))];
-    NSString *ext = exts[MIN(5, MAX(0, fmtIdx))];
+    const LPImgFmt *cf = &kConvFmts[MIN(kConvFmtCount - 1, MAX(0, (int)fmtIdx))];
+    NSString *uti = LPS(cf->uti);
+    NSString *ext = LPS(cf->ext);
+    NSString *hint = MissingEncoderHint(uti);
+    if (hint) { LPToastOnHost(target, hint); return; }
 
     size_t maxEdge = 0;
     double scalePct = 0.0;
@@ -1254,10 +1656,8 @@ LP_DIRECT_MEMBERS
         default: break;
     }
 
-    LPRunOnHost(target, ^BOOL {
-        LPToast(items.count == 1 ? @"Converting…" : [NSString stringWithFormat:@"Converting %lu items…", (unsigned long)items.count]);
-        return YES;
-    });
+    LPToastOnHost(target, items.count == 1 ? LPS("Converting…")
+                  : [NSString stringWithFormat:@"Converting %lu items…", (unsigned long)items.count]);
 
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1300,23 +1700,15 @@ LP_DIRECT_MEMBERS
         dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         int n = atomic_load(&okCount);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LPRunOnHost(target, ^BOOL {
-                if (n > 0) {
-                    LPToast([NSString stringWithFormat:@"Converted %d %@ in %.1fs", n, n == 1 ? @"image" : @"images", elapsed]);
-                    [target dispatch:@"changed" value:@"" number:0];
-                } else {
-                    LPToastC("Couldn’t convert selected items");
-                }
-                return YES;
-            });
-        });
+        LPToastAndChangeOnHostMain(target, n > 0
+            ? [NSString stringWithFormat:@"Converted %d %@ in %.1fs", n, n == 1 ? @"image" : @"images", elapsed]
+            : LPS("Couldn’t convert selected items"), n > 0);
     });
 }
 
 - (void)convertSingleVideo:(NSString *)path fmtIdx:(NSInteger)fmtIdx outFolder:(NSURL *)outFolder target:(LPHost *)target {
     if (LPIsPhotoURI(path) || LPIsMKVPath(path)) {
-        LPRunOnHost(target, ^BOOL { LPToastC("Video export supports MP4/MOV/M4V files on disk"); return YES; });
+        LPToastCOnHost(target, "Video export supports MP4/MOV/M4V files on disk");
         return;
     }
     NSURL *src = [NSURL fileURLWithPath:path];
@@ -1324,7 +1716,7 @@ LP_DIRECT_MEMBERS
     NSString *stem = path.lastPathComponent.stringByDeletingPathExtension;
     if (fmtIdx == 2) {
         // Animated GIF export (up to 10s at 12fps, max 480px)
-        LPRunOnHost(target, ^BOOL { LPToastC("Exporting animated GIF…"); return YES; });
+        LPToastCOnHost(target, "Exporting animated GIF…");
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 AVURLAsset *asset = [AVURLAsset URLAssetWithURL:src options:nil];
@@ -1353,13 +1745,7 @@ LP_DIRECT_MEMBERS
                 }
                 BOOL ok = CGImageDestinationFinalize(dest);
                 CFRelease(dest);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    LPRunOnHost(target, ^BOOL {
-                        LPToast(ok ? [@"Exported " stringByAppendingString:dst.lastPathComponent] : @"Couldn’t export GIF");
-                        if (ok) [target dispatch:@"changed" value:@"" number:0];
-                        return YES;
-                    });
-                });
+                LPToastAndChangeOnHostMain(target, ok ? [@"Exported " stringByAppendingString:dst.lastPathComponent] : LPS("Couldn’t export GIF"), ok);
             }
         });
         return;
@@ -1370,19 +1756,13 @@ LP_DIRECT_MEMBERS
     NSURL *dst = UniqueOutURL(dir, [NSString stringWithFormat:@"%@.%@", stem, ext]);
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:src options:nil];
     AVAssetExportSession *exp = [AVAssetExportSession exportSessionWithAsset:asset presetName:preset];
-    if (!exp) { LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t export video"); return YES; }); return; }
+    if (!exp) { LPToastCOnHost(target, "Couldn’t export video"); return; }
     exp.outputURL = dst;
     exp.outputFileType = ftype;
-    LPRunOnHost(target, ^BOOL { LPToastC("Exporting video…"); return YES; });
+    LPToastCOnHost(target, "Exporting video…");
     [exp exportAsynchronouslyWithCompletionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
-            LPRunOnHost(target, ^BOOL {
-                LPToast(ok ? [@"Exported " stringByAppendingString:dst.lastPathComponent] : @"Couldn’t export video");
-                if (ok) [target dispatch:@"changed" value:@"" number:0];
-                return YES;
-            });
-        });
+        BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
+        LPToastAndChangeOnHostMain(target, ok ? [@"Exported " stringByAppendingString:dst.lastPathComponent] : LPS("Couldn’t export video"), ok);
     }];
 }
 @end
@@ -1435,7 +1815,7 @@ void LPPresentConvertSheet(LPHost *target, NSArray<NSString *> *paths) {
     addLabel(@"Format:", 212);
     NSPopUpButton *fmt = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(124, 210, 276, 26) pullsDown:NO];
     if (allVideo) [fmt addItemsWithTitles:@[@"MP4 (H.264)", @"MOV (HEVC)", @"Animated GIF (up to 10s)"]];
-    else [fmt addItemsWithTitles:@[@"JPEG (.jpg)", @"PNG (.png)", @"HEIC (.heic)", @"AVIF (.avif)", @"TIFF (.tiff)", @"PDF (.pdf)"]];
+    else { for (int i = 0; i < kConvFmtCount; i++) [fmt addItemWithTitle:LPS(kConvFmts[i].label)]; }
     fmt.target = ctrl; fmt.action = @selector(formatChanged:);
     ctrl.formatPop = fmt;
     [cv addSubview:fmt];
@@ -1611,10 +1991,7 @@ LP_DIRECT_MEMBERS
     [_host.window endSheet:_sheet returnCode:NSModalResponseOK];
     if (pairs.count >= 2) {
         [target dispatchData:@"renamed" data:LPEncodePaths(pairs) number:0];
-        LPRunOnHost(target, ^BOOL {
-            LPToast([NSString stringWithFormat:@"Renamed %lu files", (unsigned long)(pairs.count / 2)]);
-            return YES;
-        });
+        LPToastOnHost(target, [NSString stringWithFormat:@"Renamed %lu files", (unsigned long)(pairs.count / 2)]);
     }
 }
 @end
@@ -1745,6 +2122,9 @@ static NSData *EncodeCGImageData(CGImageRef cg, NSString *uti, double quality, N
 BOOL LPCompressImageToTarget(NSString *srcPath, NSURL *dstURL, NSString *uti, uint64_t targetBytes, BOOL stripMeta, uint64_t *outFinalBytes) {
     if (!srcPath.length || !dstURL || targetBytes < 4096) return NO;
     if (!uti.length) uti = @"public.jpeg";
+    BOOL isJxl = [uti isEqualToString:@"public.jpeg-xl"];
+    BOOL isWebp = [uti isEqualToString:@"org.webmproject.webp"];
+    BOOL isLossless = [uti isEqualToString:@"public.png"] || [uti isEqualToString:@"com.compuserve.gif"] || [uti isEqualToString:@"public.tiff"];
     NSDictionary *props = nil;
     CGImageRef orig = LoadUprightCGImage(srcPath, 2.0, &props, nil);
     if (!orig) return NO;
@@ -1753,48 +2133,75 @@ BOOL LPCompressImageToTarget(NSString *srcPath, NSURL *dstURL, NSString *uti, ui
     CGImageRef current = CGImageRetain(orig);
 
     for (int scaleRound = 0; scaleRound < 5; scaleRound++) {
-        // Quick check at high quality first.
-        NSData *hi = EncodeCGImageData(current, uti, 0.94, props, stripMeta);
-        if (hi.length > 0 && hi.length <= targetBytes) {
-            NSData *top = EncodeCGImageData(current, uti, 0.98, props, stripMeta);
-            bestData = (top.length > 0 && top.length <= targetBytes) ? top : hi;
-            break;
-        }
-
-        double loQ = (scaleRound == 0) ? 0.45 : (scaleRound < 4 ? 0.35 : 0.12);
-        NSData *loData = EncodeCGImageData(current, uti, loQ, props, stripMeta);
-        if (loData.length > 0 && loData.length <= targetBytes) {
-            // Secant-guided binary search for highest quality fitting strictly under targetBytes,
-            // stopping early once within 95% of budget (~2x fewer encodes).
-            double lo = loQ, hiQ = 0.94;
-            double loSz = (double)loData.length, hiSz = (double)(hi.length ?: targetBytes * 2);
-            bestData = loData;
-            uint64_t sweetSpot = (uint64_t)((double)targetBytes * 0.95);
-            for (int it = 0; it < 6 && bestData.length < sweetSpot; it++) {
-                double mid = 0.5 * (lo + hiQ);
-                if (it < 2 && hiSz > loSz + 512.0) {
-                    double frac = ((double)targetBytes - loSz) / (hiSz - loSz);
-                    double est = lo + (hiQ - lo) * MAX(0.15, MIN(0.85, frac));
-                    mid = 0.5 * (mid + est);
-                }
-                NSData *d = EncodeCGImageData(current, uti, mid, props, stripMeta);
-                if (d.length > 0 && d.length <= targetBytes) {
-                    bestData = d;
-                    lo = mid;
-                    loSz = (double)d.length;
-                } else {
-                    hiQ = mid;
-                    if (d.length > 0) hiSz = (double)d.length;
-                }
+        NSString *roundPng = nil;
+        if (isJxl || isWebp) {
+            roundPng = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"redroom-cmp-%@.png", NSUUID.UUID.UUIDString]];
+            if (!WriteCGImageToURL(current, [NSURL fileURLWithPath:roundPng], @"public.png", 1.0, props, stripMeta)) {
+                roundPng = nil;
+                break;
             }
-            break;
         }
+        NSData *(^encodeQ)(double) = ^NSData *(double q) {
+            if (roundPng) return EncodeExternalFromPNG(roundPng, uti, q, 0, stripMeta);
+            return EncodeCGImageData(current, uti, q, props, stripMeta);
+        };
+
+        NSData *roundProbe = nil;
+        if (isWebp && roundPng) {
+            // cwebp supports direct multi-pass byte-target sizing in one shot.
+            NSData *d = EncodeExternalFromPNG(roundPng, uti, 0.85, targetBytes, stripMeta);
+            if (d.length > 0 && d.length <= targetBytes) { bestData = d; [NSFileManager.defaultManager removeItemAtPath:roundPng error:nil]; break; }
+            roundProbe = d;
+        } else if (isLossless) {
+            NSData *d = encodeQ(1.0);
+            if (d.length > 0 && d.length <= targetBytes) { bestData = d; break; }
+            roundProbe = d;
+        } else {
+            NSData *hi = encodeQ(0.94);
+            if (hi.length > 0 && hi.length <= targetBytes) {
+                NSData *top = encodeQ(0.98);
+                bestData = (top.length > 0 && top.length <= targetBytes) ? top : hi;
+                if (roundPng) [NSFileManager.defaultManager removeItemAtPath:roundPng error:nil];
+                break;
+            }
+
+            double loQ = (scaleRound == 0) ? 0.45 : (scaleRound < 4 ? 0.35 : 0.12);
+            NSData *loData = encodeQ(loQ);
+            if (loData.length > 0 && loData.length <= targetBytes) {
+                double lo = loQ, hiQ = 0.94;
+                double loSz = (double)loData.length, hiSz = (double)(hi.length ?: targetBytes * 2);
+                bestData = loData;
+                uint64_t sweetSpot = (uint64_t)((double)targetBytes * 0.95);
+                for (int it = 0; it < 6 && bestData.length < sweetSpot; it++) {
+                    double mid = 0.5 * (lo + hiQ);
+                    if (it < 2 && hiSz > loSz + 512.0) {
+                        double frac = ((double)targetBytes - loSz) / (hiSz - loSz);
+                        double est = lo + (hiQ - lo) * MAX(0.15, MIN(0.85, frac));
+                        mid = 0.5 * (mid + est);
+                    }
+                    NSData *d = encodeQ(mid);
+                    if (d.length > 0 && d.length <= targetBytes) {
+                        bestData = d;
+                        lo = mid;
+                        loSz = (double)d.length;
+                    } else {
+                        hiQ = mid;
+                        if (d.length > 0) hiSz = (double)d.length;
+                    }
+                }
+                if (roundPng) [NSFileManager.defaultManager removeItemAtPath:roundPng error:nil];
+                break;
+            }
+            roundProbe = loData ?: hi;
+        }
+        if (roundPng) [NSFileManager.defaultManager removeItemAtPath:roundPng error:nil];
 
         // Even minimum quality at this resolution exceeds target: downscale proportionally.
-        bestData = loData ?: hi;
+        bestData = roundProbe;
         size_t cw = CGImageGetWidth(current), ch = CGImageGetHeight(current);
         if (MAX(cw, ch) <= 160 || scaleRound == 4) break;
-        double ratio = (loData.length > 0) ? sqrt((double)targetBytes / (double)loData.length) * 0.90 : 0.70;
+        double ratio = (roundProbe.length > 0) ? sqrt((double)targetBytes / (double)roundProbe.length) * 0.90 : 0.70;
         double factor = MAX(0.25, MIN(0.82, ratio));
         CGImageRef smaller = ResizeCGImage(current, 0, factor);
         CGImageRelease(current);
@@ -2164,6 +2571,28 @@ LP_DIRECT_MEMBERS
     [_host.window endSheet:_sheet returnCode:NSModalResponseCancel];
 }
 
+static const struct { const char *label, *uti, *ext; } kCmpImgFmts[] = {
+    {"JPEG (.jpg — Most Compatible)",     "public.jpeg",         "jpg"},
+    {"HEIC (.heic — Smaller)",            "public.heic",         "heic"},
+    {"AVIF (.avif — Smallest)",           "public.avif",         "avif"},
+    {"JPEG XL (.jxl — Next-Gen)",         "public.jpeg-xl",      "jxl"},
+    {"WebP (.webp — Web)",                "org.webmproject.webp","webp"},
+    {"PNG (.png — Auto-Resize)",          "public.png",          "png"},
+    {"JPEG 2000 (.jp2)",                  "public.jpeg-2000",    "jp2"},
+    {"GIF (.gif)",                        "com.compuserve.gif",  "gif"},
+    {"TIFF (.tiff)",                      "public.tiff",         "tiff"},
+};
+enum { kCmpImgFmtCount = (int)(sizeof(kCmpImgFmts) / sizeof(kCmpImgFmts[0])) };
+
+static const struct { const char *label, *uti, *ext; BOOL hevc; } kCmpMixFmts[] = {
+    {"JPEG + MP4 H.264 (Compatible)", "public.jpeg",          "jpg",  NO},
+    {"HEIC + MP4 HEVC (Smaller)",     "public.heic",          "heic", YES},
+    {"AVIF + MP4 HEVC (Smallest)",    "public.avif",          "avif", YES},
+    {"JPEG XL + MP4 HEVC",            "public.jpeg-xl",       "jxl",  YES},
+    {"WebP + MP4 H.264",              "org.webmproject.webp", "webp", NO},
+};
+enum { kCmpMixFmtCount = (int)(sizeof(kCmpMixFmts) / sizeof(kCmpMixFmts[0])) };
+
 - (void)runCompress:(id)sender {
     uint64_t targetBytes = [self currentTargetBytes];
     if (targetBytes < (_anyVideo ? 50000ULL : 4096ULL)) {
@@ -2179,14 +2608,30 @@ LP_DIRECT_MEMBERS
     BOOL anyVid = _anyVideo, anyImg = _anyImage;
     NSString *tag = TargetSizeTag(targetBytes);
 
+    NSString *imgUTI = @"public.jpeg", *imgExt = @"jpg";
+    BOOL hevc = NO;
+    if (anyVid && !anyImg) {
+        hevc = (fmtIdx == 1);
+    } else if (!anyVid && anyImg) {
+        int fi = MIN(kCmpImgFmtCount - 1, MAX(0, (int)fmtIdx));
+        imgUTI = LPS(kCmpImgFmts[fi].uti);
+        imgExt = LPS(kCmpImgFmts[fi].ext);
+    } else {
+        int fi = MIN(kCmpMixFmtCount - 1, MAX(0, (int)fmtIdx));
+        imgUTI = LPS(kCmpMixFmts[fi].uti);
+        imgExt = LPS(kCmpMixFmts[fi].ext);
+        hevc = kCmpMixFmts[fi].hevc;
+    }
+    if (anyImg) {
+        NSString *hint = MissingEncoderHint(imgUTI);
+        if (hint) { LPToastOnHost(target, hint); return; }
+    }
+
     [_host.window endSheet:_sheet returnCode:NSModalResponseOK];
 
-    LPRunOnHost(target, ^BOOL {
-        LPToast(items.count == 1
-            ? [NSString stringWithFormat:@"Compressing under %@…", FormatByteSize(targetBytes)]
-            : [NSString stringWithFormat:@"Compressing %lu items under %@…", (unsigned long)items.count, FormatByteSize(targetBytes)]);
-        return YES;
-    });
+    LPToastOnHost(target, items.count == 1
+        ? [NSString stringWithFormat:@"Compressing under %@…", FormatByteSize(targetBytes)]
+        : [NSString stringWithFormat:@"Compressing %lu items under %@…", (unsigned long)items.count, FormatByteSize(targetBytes)]);
 
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2195,24 +2640,8 @@ LP_DIRECT_MEMBERS
         __block uint64_t totalDst = 0;
         __block NSString *singleOutName = nil;
 
-        NSString *imgUTI = @"public.jpeg", *imgExt = @"jpg";
-        BOOL hevc = NO;
         BOOL muteAudio = (anyVid && !anyImg) ? optOn : NO;
         BOOL stripMeta = (!anyVid || anyImg) ? optOn : NO;
-
-        if (anyVid && !anyImg) {
-            hevc = (fmtIdx == 1);
-        } else if (!anyVid && anyImg) {
-            static NSString *const utis[3] = {@"public.jpeg", @"public.heic", @"public.avif"};
-            static NSString *const exts[3] = {@"jpg", @"heic", @"avif"};
-            imgUTI = utis[MIN(2, MAX(0, fmtIdx))];
-            imgExt = exts[MIN(2, MAX(0, fmtIdx))];
-        } else {
-            // Mixed selection
-            hevc = (fmtIdx == 1);
-            imgUTI = hevc ? @"public.heic" : @"public.jpeg";
-            imgExt = hevc ? @"heic" : @"jpg";
-        }
 
         // Process images in parallel, videos sequentially (VideoToolbox hardware encoder saturates silicon cleanly).
         NSMutableArray<NSString *> *imgs = [NSMutableArray array];
@@ -2266,15 +2695,10 @@ LP_DIRECT_MEMBERS
                 uint64_t finalBytes = 0;
                 void (^prog)(double) = ^(double frac) {
                     int pct = (int)llround(frac * 100.0);
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        LPRunOnHost(target, ^BOOL {
-                            LPToast(vids.count == 1
-                                ? [NSString stringWithFormat:@"Compressing video… %d%%", pct]
-                                : [NSString stringWithFormat:@"Compressing video %lu/%lu… %d%%",
-                                   (unsigned long)(vi + 1), (unsigned long)vids.count, pct]);
-                            return YES;
-                        });
-                    });
+                    LPToastOnHostMain(target, vids.count == 1
+                        ? [NSString stringWithFormat:@"Compressing video… %d%%", pct]
+                        : [NSString stringWithFormat:@"Compressing video %lu/%lu… %d%%",
+                           (unsigned long)(vi + 1), (unsigned long)vids.count, pct]);
                 };
                 if (LPCompressVideoToTarget(p, dst, targetBytes, hevc, muteAudio, prog, &finalBytes)) {
                     atomic_fetch_add(&okCount, 1);
@@ -2287,27 +2711,23 @@ LP_DIRECT_MEMBERS
 
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         int n = atomic_load(&okCount);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LPRunOnHost(target, ^BOOL {
-                if (n > 0) {
-                    if (n == 1 && totalDst > 0) {
-                        NSString *delta = (totalSrc > totalDst)
-                            ? [NSString stringWithFormat:@" (from %@, %d%% smaller)", FormatByteSize(totalSrc),
-                               (int)llround((1.0 - (double)totalDst / (double)totalSrc) * 100.0)]
-                            : @"";
-                        LPToast([NSString stringWithFormat:@"Saved %@ · %@%@ in %.1fs",
-                                 singleOutName ?: @"file", FormatByteSize(totalDst), delta, elapsed]);
-                    } else {
-                        LPToast([NSString stringWithFormat:@"Compressed %d items (%@ total) in %.1fs",
-                                 n, FormatByteSize(totalDst), elapsed]);
-                    }
-                    [target dispatch:@"changed" value:@"" number:0];
-                } else {
-                    LPToastC("Couldn’t compress selected items");
-                }
-                return YES;
-            });
-        });
+        NSString *msg = nil;
+        if (n > 0) {
+            if (n == 1 && totalDst > 0) {
+                NSString *delta = (totalSrc > totalDst)
+                    ? [NSString stringWithFormat:@" (from %@, %d%% smaller)", FormatByteSize(totalSrc),
+                       (int)llround((1.0 - (double)totalDst / (double)totalSrc) * 100.0)]
+                    : @"";
+                msg = [NSString stringWithFormat:@"Saved %@ · %@%@ in %.1fs",
+                       singleOutName ?: @"file", FormatByteSize(totalDst), delta, elapsed];
+            } else {
+                msg = [NSString stringWithFormat:@"Compressed %d items (%@ total) in %.1fs",
+                       n, FormatByteSize(totalDst), elapsed];
+            }
+        } else {
+            msg = LPS("Couldn’t compress selected items");
+        }
+        LPToastAndChangeOnHostMain(target, msg, n > 0);
     });
 }
 @end
@@ -2427,12 +2847,13 @@ void LPPresentCompressSheet(LPHost *target, NSArray<NSString *> *paths) {
 
     addLabel(@"Format:", 130);
     NSPopUpButton *fmtPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(114, 128, 310, 26) pullsDown:NO];
-    if (anyVideo && !anyImage)
+    if (anyVideo && !anyImage) {
         [fmtPop addItemsWithTitles:@[@"MP4 (H.264 — Most Compatible)", @"MP4 (HEVC — Smaller / Sharper)"]];
-    else if (!anyVideo && anyImage)
-        [fmtPop addItemsWithTitles:@[@"JPEG (.jpg — Most Compatible)", @"HEIC (.heic — Smaller)", @"AVIF (.avif — Smallest)"]];
-    else
-        [fmtPop addItemsWithTitles:@[@"JPEG + MP4 H.264 (Compatible)", @"HEIC + MP4 HEVC (Smaller)"]];
+    } else if (!anyVideo && anyImage) {
+        for (int i = 0; i < kCmpImgFmtCount; i++) [fmtPop addItemWithTitle:LPS(kCmpImgFmts[i].label)];
+    } else {
+        for (int i = 0; i < kCmpMixFmtCount; i++) [fmtPop addItemWithTitle:LPS(kCmpMixFmts[i].label)];
+    }
     fmtPop.target = ctrl; fmtPop.action = @selector(optionChanged:);
     ctrl.formatPop = fmtPop;
     [cv addSubview:fmtPop];
@@ -2477,43 +2898,32 @@ void LPPresentCompressSheet(LPHost *target, NSArray<NSString *> *paths) {
 
 #pragma mark - Set as Default Photo & Video Viewer
 
-static NSArray<UTType *> *LPPhotoDefaultTypes(void) {
-    NSMutableSet<NSString *> *ids = [NSMutableSet setWithArray:@[
-        UTTypeJPEG.identifier, UTTypePNG.identifier, UTTypeHEIC.identifier, UTTypeHEIF.identifier,
-        UTTypeGIF.identifier, UTTypeTIFF.identifier, UTTypeBMP.identifier, UTTypeWebP.identifier,
-        UTTypeSVG.identifier,
-    ]];
-    static const char *const extra[] = {"public.avif", "public.jpeg-xl", "public.jpeg-2000", "com.adobe.raw-image", "public.camera-raw-image"};
-    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) [ids addObject:LPS(extra[i])];
-    NSArray<NSString *> *supported = CFBridgingRelease(CGImageSourceCopyTypeIdentifiers());
-    for (NSString *tid in supported) {
-        UTType *t = [UTType typeWithIdentifier:tid];
-        if (t && [t conformsToType:UTTypeRAWImage]) [ids addObject:tid];
-    }
-    NSMutableArray<UTType *> *out = [NSMutableArray arrayWithCapacity:ids.count];
-    for (NSString *tid in ids) {
-        UTType *t = [UTType typeWithIdentifier:tid];
-        if (t) [out addObject:t];
-    }
-    return out;
-}
+typedef struct { const char *name, *idOrExt; BOOL isExt, isVideo, common; } LPDefFmt;
+static const LPDefFmt kDefFmts[] = {
+    {"JPEG", "public.jpeg",                    NO,  NO,  YES},
+    {"PNG",  "public.png",                     NO,  NO,  YES},
+    {"HEIC", "public.heic",                    NO,  NO,  YES},
+    {"WebP", "org.webmproject.webp",           NO,  NO,  YES},
+    {"GIF",  "com.compuserve.gif",             NO,  NO,  NO},
+    {"TIFF", "public.tiff",                    NO,  NO,  NO},
+    {"AVIF", "public.avif",                    NO,  NO,  NO},
+    {"JXL",  "public.jpeg-xl",                 NO,  NO,  NO},
+    {"SVG",  "public.svg-image",               NO,  NO,  NO},
+    {"DNG",  "com.adobe.raw-image",            NO,  NO,  NO},
+    {"MP4",  "public.mpeg-4",                  NO,  YES, YES},
+    {"MOV",  "com.apple.quicktime-movie",      NO,  YES, YES},
+    {"MKV",  "mkv",                            YES, YES, YES},
+    {"WebM", "org.webmproject.webm",           NO,  YES, YES},
+    {"M4V",  "com.apple.m4v-video",            NO,  YES, NO},
+    {"TS",   "public.mpeg-2-transport-stream", NO,  YES, NO},
+    {"AVI",  "public.avi",                     NO,  YES, NO},
+    {"FLV",  "com.adobe.flash-video",          NO,  YES, NO},
+};
+enum { kDefFmtCount = (int)(sizeof(kDefFmts) / sizeof(kDefFmts[0])) };
 
-static NSArray<UTType *> *LPVideoDefaultTypes(void) {
-    NSMutableSet<UTType *> *types = [NSMutableSet setWithObjects:UTTypeMPEG4Movie, UTTypeQuickTimeMovie, nil];
-    static const char *const tids[] = {
-        "com.apple.m4v-video", "public.mpeg", "public.mpeg-2-transport-stream", "public.avi",
-        "org.matroska.mkv", "org.webmproject.webm", "com.adobe.flash-video",
-    };
-    for (size_t i = 0; i < sizeof(tids) / sizeof(tids[0]); i++) {
-        UTType *t = [UTType typeWithIdentifier:LPS(tids[i])];
-        if (t) [types addObject:t];
-    }
-    static const char *const exts[] = {"mp4", "mov", "m4v", "mkv", "webm", "ts", "m2ts", "avi", "flv"};
-    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
-        UTType *t = [UTType typeWithFilenameExtension:LPS(exts[i])];
-        if (t) [types addObject:t];
-    }
-    return types.allObjects;
+static UTType *ResolveDefType(int i) {
+    const LPDefFmt *f = &kDefFmts[i];
+    return f->isExt ? [UTType typeWithFilenameExtension:LPS(f->idOrExt)] : [UTType typeWithIdentifier:LPS(f->idOrExt)];
 }
 
 static BOOL LPIsAppDefaultForType(UTType *type) {
@@ -2524,66 +2934,159 @@ static BOOL LPIsAppDefaultForType(UTType *type) {
     return [cur.URLByResolvingSymlinksInPath.path isEqualToString:me.URLByResolvingSymlinksInPath.path];
 }
 
-static void LPApplyDefaultViewer(LPHost *target, BOOL photos, BOOL videos) {
-    NSURL *appURL = NSBundle.mainBundle.bundleURL;
-    if (!appURL || ![appURL.path hasSuffix:@".app"]) return;
-    NSMutableArray<UTType *> *types = [NSMutableArray array];
-    if (photos) [types addObjectsFromArray:LPPhotoDefaultTypes()];
-    if (videos) [types addObjectsFromArray:LPVideoDefaultTypes()];
-    if (!types.count) return;
-
-    dispatch_group_t grp = dispatch_group_create();
-    __block atomic_int okCount = 0;
-    for (UTType *t in types) {
-        dispatch_group_enter(grp);
-        [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:appURL toOpenContentType:t completionHandler:^(NSError *err) {
-            if (!err) atomic_fetch_add(&okCount, 1);
-            dispatch_group_leave(grp);
-        }];
+// Applies chosen default associations sequentially (one macOS confirmation at a time, never stacked).
+static void LPApplyDefaultTypesSeq(LPHost *target, NSURL *appURL, NSArray<UTType *> *types, NSUInteger idx, int okCount) {
+    if (idx >= types.count) {
+        LPToastOnHostMain(target, okCount > 0
+            ? [NSString stringWithFormat:@"Updated %d default file %@", okCount, okCount == 1 ? @"type" : @"types"]
+            : LPS("No default file associations changed"));
+        return;
     }
-    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-        int ok = atomic_load(&okCount);
-        LPRunOnHost(target, ^BOOL {
-            if (ok > 0) {
-                NSString *what = (photos && videos) ? @"photo & video" : (photos ? @"photo" : @"video");
-                LPToast([NSString stringWithFormat:@"Redroom is now your default %@ viewer", what]);
-            } else {
-                LPToastC("Couldn’t update default file associations");
-            }
-            return YES;
+    [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:appURL toOpenContentType:types[idx] completionHandler:^(NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPApplyDefaultTypesSeq(target, appURL, types, idx + 1, okCount + (err ? 0 : 1));
         });
-    });
+    }];
 }
+
+LP_DIRECT_MEMBERS
+@interface LPDefaultViewerController : NSObject
+@property (nonatomic, weak) LPHost *host;
+@property (nonatomic) NSWindow *sheet;
+@property (nonatomic) NSMutableArray<NSButton *> *checks;
+@property (nonatomic) NSTextField *statusLabel;
+@property (nonatomic) NSButton *applyBtn;
+- (void)refreshCount;
+@end
+
+@implementation LPDefaultViewerController
+- (void)refreshCount {
+    int n = 0;
+    for (NSButton *b in _checks) if (b.enabled && b.state == NSControlStateValueOn) n++;
+    _applyBtn.enabled = (n > 0);
+    _statusLabel.stringValue = n > 0
+        ? [NSString stringWithFormat:@"%d %@ to update · macOS asks to confirm each once", n, n == 1 ? @"format" : @"formats"]
+        : LPS("Selected formats already open in Redroom");
+}
+- (void)checkChanged:(id)s { [self refreshCount]; }
+- (void)presetHit:(NSSegmentedControl *)seg {
+    NSInteger m = seg.selectedSegment;
+    for (int i = 0; i < kDefFmtCount; i++) {
+        NSButton *b = _checks[(NSUInteger)i];
+        if (!b.enabled) continue;
+        BOOL on = (m == 0) ? kDefFmts[i].common : (m == 1) ? !kDefFmts[i].isVideo : (m == 2) ? kDefFmts[i].isVideo : (m == 3);
+        b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [self refreshCount];
+}
+- (void)cancel:(id)s { [_host.window endSheet:_sheet returnCode:NSModalResponseCancel]; }
+- (void)apply:(id)s {
+    NSMutableArray<UTType *> *todo = [NSMutableArray array];
+    for (int i = 0; i < kDefFmtCount; i++) {
+        NSButton *b = _checks[(NSUInteger)i];
+        if (b.enabled && b.state == NSControlStateValueOn) {
+            UTType *t = ResolveDefType(i);
+            if (t && !LPIsAppDefaultForType(t)) [todo addObject:t];
+        }
+    }
+    LPHost *target = _host;
+    [_host.window endSheet:_sheet returnCode:NSModalResponseOK];
+    if (todo.count) LPApplyDefaultTypesSeq(target, NSBundle.mainBundle.bundleURL, todo, 0, 0);
+}
+@end
+
+static LPDefaultViewerController *activeDefCtrl;
 
 void LPPresentDefaultViewerPrompt(LPHost *target, BOOL automatic) {
     if (!target.window) return;
     NSURL *appURL = NSBundle.mainBundle.bundleURL;
     if (!appURL || ![appURL.path hasSuffix:@".app"]) return;
 
-    BOOL photosDef = LPIsAppDefaultForType(UTTypeJPEG);
-    BOOL videosDef = LPIsAppDefaultForType(UTTypeMPEG4Movie);
     if (automatic) {
         if ([NSUserDefaults.standardUserDefaults boolForKey:@"defaultViewerPromptShown"]) return;
-        if (photosDef && videosDef) {
+        if (LPIsAppDefaultForType(UTTypeJPEG) || LPIsAppDefaultForType(UTTypeMPEG4Movie)) {
             [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"defaultViewerPromptShown"];
             return;
         }
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"defaultViewerPromptShown"];
     }
 
-    NSAlert *alert = [NSAlert new];
-    alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = @"Make Redroom your default viewer?";
-    alert.informativeText = @"Open photos and videos straight from Finder in Redroom (JPEG, PNG, HEIC, RAW, WebP, SVG, JXL, MP4, MOV, MKV, WebM, TS, AVI, and FLV). You can revert any file type anytime in Finder’s Get Info.";
-    [alert addButtonWithTitle:@"Photos & Videos"];
-    [alert addButtonWithTitle:@"Photos Only"];
-    [alert addButtonWithTitle:@"Videos Only"];
-    [alert addButtonWithTitle:@"Not Now"];
-    alert.buttons.lastObject.keyEquivalent = @"\033";
+    LPDefaultViewerController *ctrl = [LPDefaultViewerController new];
+    ctrl.host = target;
+    ctrl.checks = [NSMutableArray arrayWithCapacity:kDefFmtCount];
+    activeDefCtrl = ctrl;
 
-    [alert beginSheetModalForWindow:target.window completionHandler:^(NSModalResponse resp) {
-        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"defaultViewerPromptShown"];
-        if (resp == NSAlertFirstButtonReturn) LPApplyDefaultViewer(target, YES, YES);
-        else if (resp == NSAlertSecondButtonReturn) LPApplyDefaultViewer(target, YES, NO);
-        else if (resp == NSAlertThirdButtonReturn) LPApplyDefaultViewer(target, NO, YES);
-    }];
+    NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 424, 308)
+                                                  styleMask:NSWindowStyleMaskTitled
+                                                    backing:NSBackingStoreBuffered defer:NO];
+    ctrl.sheet = sheet;
+    NSView *cv = sheet.contentView;
+
+    NSTextField *hdr = [NSTextField labelWithString:LPS("Set Redroom as Default Viewer")];
+    hdr.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    hdr.frame = NSMakeRect(20, 270, 384, 22);
+    [cv addSubview:hdr];
+
+    NSTextField *sub = [NSTextField labelWithString:LPS("Pick only the formats you want. Formats already set to Redroom are skipped.")];
+    sub.font = [NSFont systemFontOfSize:11.5];
+    sub.textColor = NSColor.secondaryLabelColor;
+    sub.frame = NSMakeRect(20, 248, 384, 18);
+    [cv addSubview:sub];
+
+    NSSegmentedControl *seg = [NSSegmentedControl segmentedControlWithLabels:@[LPS("Common"), LPS("Photos"), LPS("Videos"), LPS("All"), LPS("None")]
+                                                                trackingMode:NSSegmentSwitchTrackingMomentary
+                                                                      target:ctrl action:@selector(presetHit:)];
+    seg.frame = NSMakeRect(20, 214, 384, 24);
+    [cv addSubview:seg];
+
+    NSTextField *pHdr = [NSTextField labelWithString:LPS("Photos")];
+    pHdr.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    pHdr.frame = NSMakeRect(20, 188, 100, 16);
+    [cv addSubview:pHdr];
+
+    NSTextField *vHdr = [NSTextField labelWithString:LPS("Videos")];
+    vHdr.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    vHdr.frame = NSMakeRect(20, 118, 100, 16);
+    [cv addSubview:vHdr];
+
+    int pi = 0, vi = 0;
+    for (int i = 0; i < kDefFmtCount; i++) {
+        UTType *t = ResolveDefType(i);
+        BOOL already = t && LPIsAppDefaultForType(t);
+        NSString *title = already ? [LPS(kDefFmts[i].name) stringByAppendingString:@" ✓"] : LPS(kDefFmts[i].name);
+        NSButton *cb = [NSButton checkboxWithTitle:title target:ctrl action:@selector(checkChanged:)];
+        cb.state = (already || kDefFmts[i].common) ? NSControlStateValueOn : NSControlStateValueOff;
+        cb.enabled = !already && (t != nil);
+        if (!kDefFmts[i].isVideo) {
+            cb.frame = NSMakeRect(20 + (pi % 5) * 77, 164 - (pi / 5) * 22, 74, 18);
+            pi++;
+        } else {
+            cb.frame = NSMakeRect(20 + (vi % 4) * 96, 94 - (vi / 4) * 22, 92, 18);
+            vi++;
+        }
+        [cv addSubview:cb];
+        [ctrl.checks addObject:cb];
+    }
+
+    NSTextField *st = [NSTextField labelWithString:@""];
+    st.font = [NSFont systemFontOfSize:11.5];
+    st.textColor = NSColor.secondaryLabelColor;
+    st.frame = NSMakeRect(20, 44, 384, 16);
+    ctrl.statusLabel = st;
+    [cv addSubview:st];
+
+    NSButton *cancel = [NSButton buttonWithTitle:automatic ? @"Not Now" : @"Cancel" target:ctrl action:@selector(cancel:)];
+    cancel.frame = NSMakeRect(226, 12, 84, 28);
+    cancel.keyEquivalent = @"\033";
+    [cv addSubview:cancel];
+
+    NSButton *go = [NSButton buttonWithTitle:@"Apply" target:ctrl action:@selector(apply:)];
+    go.frame = NSMakeRect(318, 12, 86, 28);
+    go.keyEquivalent = @"\r";
+    go.bezelColor = NSColor.controlAccentColor;
+    ctrl.applyBtn = go;
+    [cv addSubview:go];
+
+    [ctrl refreshCount];
+    [target.window beginSheet:sheet completionHandler:^(NSModalResponse resp) { activeDefCtrl = nil; }];
 }

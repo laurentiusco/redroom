@@ -99,6 +99,8 @@ LP_DIRECT_MEMBERS
 LP_DIRECT_MEMBERS
 @interface LPGridHeader : NSView
 @property (nonatomic) NSTextField *label;
+@property (nonatomic) NSArray<NSString *> *sectionPaths;
+@property (nonatomic) NSString *sectionTitle;
 @end
 @implementation LPGridHeader
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -116,6 +118,9 @@ LP_DIRECT_MEMBERS
 - (void)layout {
     [super layout];
     _label.frame = NSMakeRect(16, floor((self.bounds.size.height - 16) / 2), MAX(0, self.bounds.size.width - 32), 16);
+}
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    return LPFolderContextMenu(_sectionPaths, _sectionTitle);
 }
 @end
 
@@ -289,7 +294,10 @@ referenceSizeForHeaderInSection:(NSInteger)section {
 - (NSView *)collectionView:(NSCollectionView *)cv viewForSupplementaryElementOfKind:(NSCollectionViewSupplementaryElementKind)kind
                atIndexPath:(NSIndexPath *)indexPath {
     LPGridHeader *hdr = [cv makeSupplementaryViewOfKind:kind withIdentifier:@"header" forIndexPath:indexPath];
-    hdr.label.stringValue = _sections[(NSUInteger)indexPath.section].title;
+    LPGridSection *sec = _sections[(NSUInteger)indexPath.section];
+    hdr.label.stringValue = sec.title;
+    hdr.sectionTitle = sec.title;
+    hdr.sectionPaths = sec.paths;
     return hdr;
 }
 

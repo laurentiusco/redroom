@@ -80,6 +80,8 @@ void LPZoomLabel(NSString *text);
 void LPHover(BOOL inside);
 NSMenu *LPContextMenu(NSString *path);
 NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths);
+NSMenu *LPFolderContextMenu(NSArray<NSString *> *paths, NSString *title);
+NSArray<NSString *> *LPExpandURLsToMediaPaths(NSArray<NSURL *> *urls, BOOL recursive, uint64_t limit);
 void LPOpen(NSArray<NSURL *> *urls);
 void LPStopWatch(void);
 

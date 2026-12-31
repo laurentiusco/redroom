@@ -1050,22 +1050,14 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
     for (int n = 2; n < 1000 && [NSFileManager.defaultManager fileExistsAtPath:dst.path]; n++)
         dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.mp4", stem, n]];
 
-    LPRunOnHost(target, ^BOOL { LPToastC("Remuxing to MP4 losslessly…"); return YES; });
+    LPToastCOnHost(target, "Remuxing to MP4 losslessly…");
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = LPRemuxFileToMP4Sync(path, dst);
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LPRunOnHost(target, ^BOOL {
-                if (ok) {
-                    LPToast([NSString stringWithFormat:@"Remuxed %@ in %.1fs", dst.lastPathComponent, elapsed]);
-                    [target dispatch:@"changed" value:@"" number:0];
-                } else {
-                    LPToastC("Couldn’t remux codec into MP4 container");
-                }
-                return YES;
-            });
-        });
+        LPToastAndChangeOnHostMain(target, ok
+            ? [NSString stringWithFormat:@"Remuxed %@ in %.1fs", dst.lastPathComponent, elapsed]
+            : LPS("Couldn’t remux codec into MP4 container"), ok);
     });
 }
 
@@ -1544,7 +1536,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
     for (int n = 2; n < 1000 && [NSFileManager.defaultManager fileExistsAtPath:dst.path]; n++)
         dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.%@", base, n, outExt]];
 
-    LPRunOnHost(target, ^BOOL { LPToastC("Trimming video losslessly…"); return YES; });
+    LPToastCOnHost(target, "Trimming video losslessly…");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSURL *inputURL = src;
         NSURL *tempRemux = nil;
@@ -1553,9 +1545,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
                          [NSString stringWithFormat:@"redroom-trim-%@.mp4", NSUUID.UUID.UUIDString]]];
             if (!LPRemuxFileToMP4Sync(path, tempRemux)) {
                 [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t remux codec for lossless trim"); return YES; });
-                });
+                LPToastCOnHostMain(target, "Couldn’t remux codec for lossless trim");
                 return;
             }
             inputURL = tempRemux;
@@ -1564,9 +1554,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
         AVAssetExportSession *exp = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetPassthrough];
         if (!exp) {
             if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t trim video"); return YES; });
-            });
+            LPToastCOnHostMain(target, "Couldn’t trim video");
             return;
         }
         exp.outputURL = dst;
@@ -1576,13 +1564,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
         [exp exportAsynchronouslyWithCompletionHandler:^{
             if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
             BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LPRunOnHost(target, ^BOOL {
-                    LPToast(ok ? [@"Saved " stringByAppendingString:dst.lastPathComponent] : @"Couldn’t trim video");
-                    if (ok) [target dispatch:@"changed" value:@"" number:0];
-                    return YES;
-                });
-            });
+            LPToastAndChangeOnHostMain(target, ok ? [@"Saved " stringByAppendingString:dst.lastPathComponent] : LPS("Couldn’t trim video"), ok);
         }];
     });
 }
@@ -2132,6 +2114,7 @@ LP_DIRECT_MEMBERS
 - (void)applySpeed:(float)next announce:(BOOL)announce;
 - (void)updateTrimLabel;
 - (void)showHudTemporarily;
+- (void)scheduleHudHideAfter:(NSTimeInterval)delay;
 - (LPHost *)ownerHost;
 - (void)updateZoomToolbarLabel;
 - (void)setZoomLevel:(CGFloat)newZoom anchor:(NSPoint)anchor announce:(BOOL)announce;
@@ -2173,6 +2156,7 @@ LP_DIRECT_MEMBERS
     BOOL _muted;
     BOOL _trimMode;
     BOOL _cursorInHud;
+    BOOL _cursorInView;
     double _lastPreviewReqSec;
     NSImage *_lastPreviewThumb;
     double _scrollScrubAccum;
@@ -3076,7 +3060,8 @@ LP_DIRECT_MEMBERS
     }
 
     [self syncNowPlayingInfo];
-    [self showHudTemporarily];
+    if (_compactMode) _hud.alphaValue = 0.0;
+    else { _hud.alphaValue = 1.0; [self scheduleHudHideAfter:0.85]; }
     __weak LPVideoHostView *weakSelf = self;
     _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {
         [weakSelf updateUI];
@@ -3227,7 +3212,9 @@ LP_DIRECT_MEMBERS
     }
     [self updateUI];
     [self syncNowPlayingInfo];
-    [self showHudTemporarily];
+    if (_compactMode) _hud.alphaValue = 0.0;
+    else if (wasPlaying) [self showHudTemporarily];
+    else [self scheduleHudHideAfter:0.45];
     if (!sender) [self flashCenterBadge:wasPlaying ? @"Paused" : @"Playing" persistent:NO];
 }
 
@@ -3618,40 +3605,56 @@ LP_DIRECT_MEMBERS
     }];
 }
 
-- (void)showHudTemporarily {
-    _hud.animator.alphaValue = 1.0;
-    self.needsLayout = YES;
+- (void)scheduleHudHideAfter:(NSTimeInterval)delay {
     [_hideHudTimer invalidate];
     _hideHudTimer = nil;
     if (_audioOnly || _trimMode || _cursorInHud || _scrubber.dragging) return;
     __weak LPVideoHostView *weakSelf = self;
-    _hideHudTimer = [NSTimer scheduledTimerWithTimeInterval:2.6 repeats:NO block:^(NSTimer *t) {
+    _hideHudTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *t) {
         LPVideoHostView *s = weakSelf;
-        if (!s || ![s isCurrentlyPlaying] || s->_audioOnly || s->_trimMode || s->_cursorInHud || s->_scrubber.dragging) return;
-        s->_hud.animator.alphaValue = 0.0;
+        if (!s || s->_audioOnly || s->_trimMode || s->_cursorInHud || s->_scrubber.dragging) return;
+        if (!s->_compactMode && ![s isCurrentlyPlaying] && s->_cursorInView) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.14;
+            s->_hud.animator.alphaValue = 0.0;
+        } completionHandler:nil];
         s->_previewCard.hidden = YES;
-        s.needsLayout = YES;
-        if (s.window && (s.window.styleMask & NSWindowStyleMaskFullScreen) && NSApp.isActive) {
+        if (!s->_subLabel.hidden) s.needsLayout = YES;
+        if (!s->_compactMode && s.window && (s.window.styleMask & NSWindowStyleMaskFullScreen) && NSApp.isActive) {
             [NSCursor setHiddenUntilMouseMoves:YES];
         }
     }];
 }
 
+- (void)showHudTemporarily {
+    if (_hud.alphaValue < 0.99) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.09;
+            self->_hud.animator.alphaValue = 1.0;
+        } completionHandler:nil];
+        if (!_subLabel.hidden) self.needsLayout = YES;
+    }
+    [self scheduleHudHideAfter:0.85];
+}
+
 - (void)mouseEntered:(NSEvent *)event {
+    _cursorInView = YES;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     _cursorInHud = NSPointInRect(pt, NSInsetRect(_hud.frame, -6, -6));
     [self showHudTemporarily];
 }
 
 - (void)mouseMoved:(NSEvent *)event {
+    _cursorInView = YES;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     _cursorInHud = NSPointInRect(pt, NSInsetRect(_hud.frame, -6, -6));
     [self showHudTemporarily];
 }
 
 - (void)mouseExited:(NSEvent *)event {
+    _cursorInView = NO;
     _cursorInHud = NO;
-    [self showHudTemporarily];
+    [self scheduleHudHideAfter:0.10];
 }
 
 - (void)magnifyWithEvent:(NSEvent *)event {
@@ -3779,7 +3782,12 @@ LP_DIRECT_MEMBERS
     }
 }
 
-- (NSMenu *)menuForEvent:(NSEvent *)event { return LPContextMenu(_path); }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (_compactMode && [self.superview isKindOfClass:LPCompareView.class]) {
+        return [self.superview menuForEvent:event];
+    }
+    return LPContextMenu(_path);
+}
 
 - (BOOL)handleKeyEvent:(NSEvent *)event {
     if (!self.playingVideo) return NO;
@@ -3823,9 +3831,10 @@ LP_DIRECT_MEMBERS
             }
         }
     }
-    // Up (126) / Down (125): volume +/-10% (up to 200% boost)
-    if (!flags && kc == 126) { [self applyVolume:_volume + 0.10f announce:YES]; return YES; }
-    if (!flags && kc == 125) { [self applyVolume:_volume - 0.10f announce:YES]; return YES; }
+    // Option+Up (126) / Option+Down (125): volume +/-10% (up to 200% boost);
+    // plain Up/Down pass through to folder/sidebar item navigation.
+    if (flags == NSEventModifierFlagOption && kc == 126) { [self applyVolume:_volume + 0.10f announce:YES]; return YES; }
+    if (flags == NSEventModifierFlagOption && kc == 125) { [self applyVolume:_volume - 0.10f announce:YES]; return YES; }
     // Comma (43) / Period (47): frame-by-frame step (or Shift+, / Shift+. for subtitle sync)
     if (flags == NSEventModifierFlagShift && kc == 43) { [self adjustSubtitleDelay:-0.25]; return YES; }
     if (flags == NSEventModifierFlagShift && kc == 47) { [self adjustSubtitleDelay:0.25]; return YES; }
@@ -3884,7 +3893,7 @@ void LPPresentOpenURLSheet(LPHost *target) {
         NSString *raw = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSURL *url = [NSURL URLWithString:raw];
         if (!url || (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"])) {
-            LPRunOnHost(target, ^BOOL { LPToastC("Enter a valid http:// or https:// URL"); return YES; });
+            LPToastCOnHost(target, "Enter a valid http:// or https:// URL");
             return;
         }
         [target.pane endCrop];
@@ -3917,7 +3926,7 @@ void LPGrabVideoFrame(LPHost *target, NSString *path) {
         }
     }
     if (!cg) {
-        LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t capture video frame"); return YES; });
+        LPToastCOnHost(target, "Couldn’t capture video frame");
         return;
     }
     NSString *name = LPIsPhotoURI(path) ? LPPhotoTitle(path, YES) : path.lastPathComponent;
@@ -3934,11 +3943,8 @@ void LPGrabVideoFrame(LPHost *target, NSString *path) {
                 ok = CGImageDestinationFinalize(dest);
                 CFRelease(dest);
             }
-            LPRunOnHost(target, ^BOOL {
-                LPToast(ok ? [@"Saved " stringByAppendingString:panel.URL.lastPathComponent] : @"Couldn’t save frame");
-                if (ok) [target dispatch:@"changed" value:@"" number:0];
-                return YES;
-            });
+            LPToastOnHost(target, ok ? [@"Saved " stringByAppendingString:panel.URL.lastPathComponent] : LPS("Couldn’t save frame"));
+            if (ok) [target dispatch:@"changed" value:@"" number:0];
         }
         CGImageRelease(cg);
     }];

@@ -154,31 +154,49 @@ priv fn build_hvcc(vps: [u8], sps: [u8], pps: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-// Converts Annex-B bitstream into 4-byte length-prefixed AVCC/HVCC (filtering AUD/param NALs).
+// Converts Annex-B bitstream into 4-byte length-prefixed AVCC/HVCC in a single pass
+// (filtering AUD/param NALs without allocating an intermediate NAL offset Vec per frame).
 @overflow(wrap)
 priv fn annexb_to_avcc(data: [u8], is_hevc: bool) -> (Vec<u8>, bool) {
-    let nals = split_annexb_nals(data)
-    if nals.is_empty() { return ([], false) }
+    let .Some((s0, l0)) = find_start_code(data, 0) else { return ([], false) }
     let out = std.bytes.Bytes.with_capacity(data.len() + 16)
     let is_key = false
-    for pair in nals {
-        let off = pair.0
-        let len = pair.1
-        if len == 0 { continue }
-        if is_hevc {
-            let nt = (data[off] >> 1) & 0x3F
-            if nt == 35 || nt == 32 || nt == 33 || nt == 34 { continue } // AUD, VPS, SPS, PPS
-            if nt >= 16 && nt <= 21 { is_key = true }
-        } else {
-            let nt = data[off] & 0x1F
-            if nt == 9 || nt == 7 || nt == 8 { continue } // AUD, SPS, PPS
-            if nt == 5 { is_key = true }
+    let off = s0 + l0
+    loop {
+        let len: u64 = 0
+        let next_off: u64 = data.len()
+        let done = false
+        match find_start_code(data, off) {
+            .Some((ns, nl)) => {
+                len = if ns > off { ns - off } else { 0 }
+                next_off = ns + nl
+            },
+            .None => {
+                len = if data.len() > off { data.len() - off } else { 0 }
+                done = true
+            },
         }
-        out.push_byte(((len >> 24) & 0xFF).to_u8())
-        out.push_byte(((len >> 16) & 0xFF).to_u8())
-        out.push_byte(((len >> 8) & 0xFF).to_u8())
-        out.push_byte((len & 0xFF).to_u8())
-        out.push_bytes(data[off..(off + len)])
+        if len > 0 {
+            let skip = false
+            if is_hevc {
+                let nt = (data[off] >> 1) & 0x3F
+                if nt == 35 || nt == 32 || nt == 33 || nt == 34 { skip = true }
+                else if nt >= 16 && nt <= 21 { is_key = true }
+            } else {
+                let nt = data[off] & 0x1F
+                if nt == 9 || nt == 7 || nt == 8 { skip = true }
+                else if nt == 5 { is_key = true }
+            }
+            if !skip {
+                out.push_byte(((len >> 24) & 0xFF).to_u8())
+                out.push_byte(((len >> 16) & 0xFF).to_u8())
+                out.push_byte(((len >> 8) & 0xFF).to_u8())
+                out.push_byte((len & 0xFF).to_u8())
+                out.push_bytes(data[off..(off + len)])
+            }
+        }
+        if done { break }
+        off = next_off
     }
     (std.bytes.Bytes.into_vec(move out), is_key)
 }

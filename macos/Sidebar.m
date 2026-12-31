@@ -234,6 +234,20 @@ LP_DIRECT_MEMBERS
     NSString *path = _rows[row];
     return LPIsPhotoURI(path) ? nil : [NSURL fileURLWithPath:path];
 }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger row = [self rowAtPoint:pt];
+    if (row >= 0 && row < (NSInteger)_rows.count && [self tableView:self isGroupRow:row]) {
+        NSDictionary *group = _rows[row];
+        NSMutableArray<NSString *> *groupPaths = [NSMutableArray array];
+        for (NSInteger r = row + 1; r < (NSInteger)_rows.count; r++) {
+            if (![_rows[r] isKindOfClass:NSString.class]) break;
+            [groupPaths addObject:_rows[r]];
+        }
+        return LPFolderContextMenu(groupPaths, group[@"title"]);
+    }
+    return [super menuForEvent:event];
+}
 @end
 
 void redroom_begin_rows(void) { [host.table resetRows]; }

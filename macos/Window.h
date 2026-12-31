@@ -46,8 +46,10 @@ LP_DIRECT_MEMBERS
 @interface LPCompareView : NSView
 @property (nonatomic, weak) LPHost *owner;
 @property (nonatomic, readonly) BOOL active;
+@property (nonatomic, readonly) NSUInteger tileCount;
 - (void)showPaths:(NSArray<NSString *> *)paths images:(LPImages *)images;
 - (void)closeCompare;
+- (void)closeTileAtIndex:(NSUInteger)idx;
 - (void)adjustZoom:(NSString *)command;
 - (BOOL)handleKeyEvent:(NSEvent *)event;
 @end
@@ -184,6 +186,12 @@ BOOL LPCompressVideoToTarget(NSString *srcPath, NSURL *dstURL, uint64_t targetBy
 void LPPresentBatchRenameSheet(LPHost *target, NSArray<NSString *> *paths);
 void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL move);
 void LPPresentDefaultViewerPrompt(LPHost *target, BOOL automatic);
+void LPInstallFinderQuickActions(LPHost *target);
+void LPToastOnHost(LPHost *target, NSString *text);
+void LPToastCOnHost(LPHost *target, const char *text);
+void LPToastOnHostMain(LPHost *target, NSString *text);
+void LPToastCOnHostMain(LPHost *target, const char *text);
+void LPToastAndChangeOnHostMain(LPHost *target, NSString *text, BOOL changed);
 void LPUpdateToolbarForContext(LPHost *target);
 void LPGrabVideoFrame(LPHost *target, NSString *path);
 void LPRemuxToMP4(LPHost *target, NSString *path);
