@@ -150,9 +150,11 @@ LP_DIRECT_MEMBERS
         open.identifier = @"openPanel";
         open.controlSize = NSControlSizeLarge;
         open.keyEquivalent = @"\r";
+        open.toolTip = LPS("Open files or a folder (⌘O)");
         NSButton *photos = [NSButton buttonWithTitle:@"Photos Library" target:owner action:@selector(send:)];
         photos.identifier = @"photosAll";
         photos.controlSize = NSControlSizeLarge;
+        photos.toolTip = LPS("Browse your Apple Photos library (⇧⌘P)");
         NSStackView *buttons = [NSStackView stackViewWithViews:@[open, photos]];
         buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         buttons.spacing = 10;
@@ -174,8 +176,8 @@ LP_DIRECT_MEMBERS
         [_progress sizeToFit];
         [self addSubview:_progress];
 
-        self.previous = Arrow(owner, @"previous", @"chevron.left", @"Previous photo");
-        self.next = Arrow(owner, @"next", @"chevron.right", @"Next photo");
+        self.previous = Arrow(owner, @"previous", @"chevron.left", LPS("Previous item (← / ↑)"));
+        self.next = Arrow(owner, @"next", @"chevron.right", LPS("Next item (→ / ↓)"));
         [self addSubview:_previous];
         [self addSubview:_next];
 
@@ -275,7 +277,7 @@ LP_DIRECT_MEMBERS
         [bulk addSubview:blbl];
         self.bulkLabel = blbl;
 
-        NSButton *(^makeBulkBtn)(NSString *, NSString *, NSString *) = ^NSButton *(NSString *title, NSString *cmd, NSString *sym) {
+        NSButton *(^makeBulkBtn)(NSString *, NSString *, NSString *, const char *) = ^NSButton *(NSString *title, NSString *cmd, NSString *sym, const char *tip) {
             NSButton *b = title.length
                 ? [NSButton buttonWithTitle:title image:LPSymbol(sym) target:owner action:@selector(send:)]
                 : [NSButton buttonWithImage:LPSymbol(sym) target:owner action:@selector(send:)];
@@ -284,15 +286,17 @@ LP_DIRECT_MEMBERS
             b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
             b.contentTintColor = NSColor.whiteColor;
             b.identifier = cmd;
+            b.toolTip = LPS(tip);
+            [b setAccessibilityLabel:b.toolTip];
             [bulk addSubview:b];
             return b;
         };
-        _bulkCompare  = makeBulkBtn(@" Compare", @"compare", @"rectangle.split.2x1");
-        _bulkConvert  = makeBulkBtn(@" Convert…", @"convert", @"arrow.triangle.2.circlepath");
-        _bulkCompress = makeBulkBtn(@" Compress…", @"compress", @"doc.zipper");
-        _bulkRotate   = makeBulkBtn(@" Rotate", @"right", @"rotate.right");
-        _bulkRename  = makeBulkBtn(@" Rename…", @"rename", @"pencil");
-        _bulkTrash   = makeBulkBtn(@" Trash", @"trash", @"trash");
+        _bulkCompare  = makeBulkBtn(@" Compare", @"compare", @"rectangle.split.2x1", "Compare or watch side by side (⇧C)");
+        _bulkConvert  = makeBulkBtn(@" Convert…", @"convert", @"arrow.triangle.2.circlepath", "Convert or resize selected items (⌥⌘E)");
+        _bulkCompress = makeBulkBtn(@" Compress…", @"compress", @"doc.zipper", "Compress selected items to target size (⇧⌥⌘E)");
+        _bulkRotate   = makeBulkBtn(@" Rotate", @"right", @"rotate.right", "Rotate selected images 90° clockwise (⌘R)");
+        _bulkRename  = makeBulkBtn(@" Rename…", @"rename", @"pencil", "Batch rename selected files (⇧⌘E)");
+        _bulkTrash   = makeBulkBtn(@" Trash", @"trash", @"trash", "Move selected items to Trash (⌘⌫)");
         _bulkTrash.contentTintColor = NSColor.systemRedColor;
         _bulkClear   = [NSButton buttonWithImage:LPSymbol(@"xmark.circle.fill") target:self action:@selector(clearBulk:)];
         _bulkClear.bordered = NO;

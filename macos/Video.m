@@ -2427,7 +2427,7 @@ LP_DIRECT_MEMBERS
 
         _muteBtn = mkBtn(@"speaker.wave.2.fill", 14.0, @"Mute (M)", @selector(toggleMute:));
         _volBar = [LPVolumeBar new];
-        _volBar.toolTip = @"Volume (up to 200% boost, ↑/↓)";
+        _volBar.toolTip = LPS("Volume (up to 200% boost, ⌥↑ / ⌥↓)");
         _volBar.onChange = ^(float v) { [weakSelf applyVolume:v announce:NO]; };
         [_hud addSubview:_volBar];
 
@@ -2450,6 +2450,7 @@ LP_DIRECT_MEMBERS
         _trimCancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelTrim:)];
         _trimCancelBtn.controlSize = NSControlSizeSmall;
         _trimCancelBtn.refusesFirstResponder = YES;
+        _trimCancelBtn.toolTip = LPS("Cancel trim (Esc)");
         _trimCancelBtn.hidden = YES;
         [_hud addSubview:_trimCancelBtn];
 
@@ -2457,6 +2458,7 @@ LP_DIRECT_MEMBERS
         _trimSaveBtn.controlSize = NSControlSizeSmall;
         _trimSaveBtn.bezelColor = NSColor.controlAccentColor;
         _trimSaveBtn.refusesFirstResponder = YES;
+        _trimSaveBtn.toolTip = LPS("Save lossless trim (Return)");
         _trimSaveBtn.hidden = YES;
         [_hud addSubview:_trimSaveBtn];
 
@@ -3160,10 +3162,17 @@ LP_DIRECT_MEMBERS
         : LPFormatDuration(dur);
     BOOL playing = [self isCurrentlyPlaying];
     _playBtn.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
+    NSString *playTip = LPS(playing ? "Pause (Space / K)" : "Play (Space / K)");
+    if (![_playBtn.toolTip isEqualToString:playTip]) _playBtn.toolTip = playTip;
+    NSString *muteTip = LPS(_muted ? "Unmute (M)" : "Mute (M)");
+    if (![_muteBtn.toolTip isEqualToString:muteTip]) _muteBtn.toolTip = muteTip;
+    NSString *loopTip = LPS(_loop ? "Loop playback: On" : "Loop playback: Off");
+    if (![_loopBtn.toolTip isEqualToString:loopTip]) _loopBtn.toolTip = loopTip;
     if (!_fsBtn.hidden) {
         BOOL inFS = (self.window && (self.window.styleMask & NSWindowStyleMaskFullScreen));
         _fsBtn.image = LPSymbol(inFS ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right");
-        _fsBtn.toolTip = inFS ? @"Exit Full Screen (F)" : @"Full Screen (F)";
+        NSString *fsTip = LPS(inFS ? "Exit Full Screen (F)" : "Full Screen (F)");
+        if (![_fsBtn.toolTip isEqualToString:fsTip]) _fsBtn.toolTip = fsTip;
     }
     [self setSleepPrevented:playing];
 

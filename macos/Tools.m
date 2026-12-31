@@ -503,6 +503,7 @@ LP_DIRECT_MEMBERS
                                                              target:self action:@selector(aspectChanged:)];
         _aspectSeg.selectedSegment = 0;
         _aspectSeg.controlSize = NSControlSizeSmall;
+        _aspectSeg.toolTip = LPS("Crop aspect ratio");
         [_bar addSubview:_aspectSeg];
 
         _dimLabel = [NSTextField labelWithString:@""];
@@ -514,16 +515,19 @@ LP_DIRECT_MEMBERS
         _cancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelCrop:)];
         _cancelBtn.controlSize = NSControlSizeSmall;
         _cancelBtn.keyEquivalent = @"\033";
+        _cancelBtn.toolTip = LPS("Cancel crop (Esc)");
         [_bar addSubview:_cancelBtn];
 
         _saveCopyBtn = [NSButton buttonWithTitle:@"Save Copy…" target:self action:@selector(saveCopy:)];
         _saveCopyBtn.controlSize = NSControlSizeSmall;
+        _saveCopyBtn.toolTip = LPS("Save cropped image as a new file");
         [_bar addSubview:_saveCopyBtn];
 
         _applyBtn = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applyCrop:)];
         _applyBtn.controlSize = NSControlSizeSmall;
         _applyBtn.bezelColor = NSColor.controlAccentColor;
         _applyBtn.keyEquivalent = @"\r";
+        _applyBtn.toolTip = LPS("Apply crop in place (Return · ⌘Z to undo)");
         [_bar addSubview:_applyBtn];
     }
     return self;
@@ -1014,23 +1018,28 @@ LP_DIRECT_MEMBERS
 
         _playAllBtn = [NSButton buttonWithTitle:@"Pause All" target:self action:@selector(hitPlayAll:)];
         _playAllBtn.bordered = NO; _playAllBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        _playAllBtn.toolTip = LPS("Play or pause all videos (Space)");
         [_bar addSubview:_playAllBtn];
 
         _syncBtn = [NSButton buttonWithTitle:@"Sync" target:self action:@selector(hitSync:)];
         _syncBtn.bordered = NO; _syncBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        _syncBtn.toolTip = LPS("Sync all videos to the first tile’s timestamp (S)");
         [_bar addSubview:_syncBtn];
 
         _fitBtn = [NSButton buttonWithTitle:@"Fit" target:self action:@selector(hitFit:)];
         _fitBtn.bordered = NO; _fitBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        _fitBtn.toolTip = LPS("Fit all tiles to view (⌘0)");
         [_bar addSubview:_fitBtn];
 
         _actualBtn = [NSButton buttonWithTitle:@"100%" target:self action:@selector(hitActual:)];
         _actualBtn.bordered = NO; _actualBtn.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+        _actualBtn.toolTip = LPS("Zoom all tiles to 100% actual size (⌘1)");
         [_bar addSubview:_actualBtn];
 
         _exitBtn = [NSButton buttonWithTitle:@"Done (Esc)" target:self action:@selector(hitExit:)];
         _exitBtn.bordered = NO; _exitBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
         _exitBtn.contentTintColor = NSColor.controlAccentColor;
+        _exitBtn.toolTip = LPS("Exit split view (Esc)");
         [_bar addSubview:_exitBtn];
         [self addSubview:_bar];
 
@@ -1061,6 +1070,7 @@ static NSView *MakeTileControlPill(id target, NSInteger idx) {
         b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightSemibold];
         b.contentTintColor = (k == 2) ? [NSColor colorWithRed:1.0 green:0.42 blue:0.44 alpha:1.0] : NSColor.whiteColor;
         b.toolTip = LPS(tips[k]);
+        [b setAccessibilityLabel:b.toolTip];
         b.tag = idx * 3 + k;
         b.frame = NSMakeRect(4 + k * 26, 1, 24, 24);
         [pill addSubview:b];

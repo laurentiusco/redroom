@@ -88,6 +88,7 @@ void redroom_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
     NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
     NSButton *button = self.buttons[identifier];
     item.label = button.toolTip;
+    item.toolTip = button.toolTip;
     item.view = button;
     item.autovalidates = NO;
     self.toolbarItems[identifier] = item;
@@ -155,14 +156,20 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
         }
     }
 
-    NSUInteger count = host.table.photoCount;
+    NSString *gridTip = LPS(grid ? "Single View (G)" : "Grid View (G)");
     host.buttons[@"grid"].image = LPSymbol(grid ? @"rectangle" : @"square.grid.2x2");
-    host.buttons[@"grid"].toolTip = grid ? @"Single Photo View (G)" : @"Grid View (G)";
+    host.buttons[@"grid"].toolTip = gridTip;
+    host.toolbarItems[@"grid"].toolTip = gridTip;
     host.pane.playing = playing;
     NSButton *playBtn = host.buttons[@"play"];
+    NSString *playTip = LPS(playing ? "Pause Slideshow (P)" : "Play Slideshow (P)");
     playBtn.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
-    playBtn.toolTip = playing ? @"Pause Slideshow" : @"Play Slideshow";
-    [playBtn setAccessibilityLabel:playBtn.toolTip];
+    playBtn.toolTip = playTip;
+    host.toolbarItems[@"play"].toolTip = playTip;
+    [playBtn setAccessibilityLabel:playTip];
+    NSString *infoTip = LPS(info ? "Hide Info (⌘I)" : "Show Info (⌘I)");
+    host.buttons[@"info"].toolTip = infoTip;
+    host.toolbarItems[@"info"].toolTip = infoTip;
     LPUpdateToolbarForContext(host);
 
     if (appDelegate.active && appDelegate.active != host) return;

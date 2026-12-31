@@ -36,6 +36,7 @@ static void CheckWindow(NSURL *folder) {
     for (NSString *tid in @[@"sidebar", @"grid", @"zoomOut", @"zoom", @"zoomIn", @"compress", @"play", @"share", @"info"]) {
         NSButton *tb = host.buttons[tid];
         CHECK(tb != nil && tb.bordered && tb.frame.size.width >= 34 && tb.frame.size.height >= 28);
+        CHECK(tb.toolTip.length > 0 && host.toolbarItems[tid].toolTip.length > 0);
         CHECK(!host.toolbarItems[tid].hidden);
     }
     CHECK(host.toolbarItems[@"togglePiP"].hidden && host.toolbarItems[@"airplayCast"].hidden);

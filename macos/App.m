@@ -249,6 +249,7 @@ static NSArray *Files(NSPasteboard *board) {
 }
 
 - (void)applicationWillFinishLaunching:(NSNotification *)note {
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{LPS("NSInitialToolTipDelay"): @350}];
     NSApp.servicesProvider = self;
 }
 
