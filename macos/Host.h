@@ -10,6 +10,8 @@
 #define TEXT(arg) const uint8_t *arg, size_t arg##Length
 #define STRING(arg) [[NSString alloc] initWithBytes:arg length:arg##Length encoding:NSUTF8StringEncoding]
 #define UTF8(s) (const uint8_t *)(s).UTF8String, [(s) lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
+#define LP_DIRECT __attribute__((objc_direct))
+#define LP_DIRECT_MEMBERS __attribute__((objc_direct_members))
 
 // Bitmask matching src/platform.blood CTRL_* constants.
 enum {
@@ -72,6 +74,8 @@ NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length);
 bool LPEvent(NSString *command, NSString *value, int64_t number);
 bool LPEventData(NSString *command, NSData *data, int64_t number);
 void LPToast(NSString *text);
+NSString *LPS(const char *s);
+void LPToastC(const char *s);
 void LPZoomLabel(NSString *text);
 void LPHover(BOOL inside);
 NSMenu *LPContextMenu(NSString *path);
@@ -79,13 +83,14 @@ NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths);
 void LPOpen(NSArray<NSURL *> *urls);
 void LPStopWatch(void);
 
+LP_DIRECT_MEMBERS
 @interface LPImage : NSObject
-@property NSImage *image;
-@property NSSize pixels;
-@property NSArray<NSImage *> *frames;
-@property NSArray<NSNumber *> *delays;
-@property BOOL isVideo;
-@property double duration;
+@property (nonatomic) NSImage *image;
+@property (nonatomic) NSSize pixels;
+@property (nonatomic) NSArray<NSImage *> *frames;
+@property (nonatomic) NSArray<NSNumber *> *delays;
+@property (nonatomic) BOOL isVideo;
+@property (nonatomic) double duration;
 @end
 
 BOOL LPIsPhotoURI(NSString *path);
@@ -130,6 +135,7 @@ NSData *LPPackPhotoMetadata(NSString *uri, NSString *name, NSData *rawData, NSSt
 void LPComputeHistogram(NSImage *image, void (^completion)(NSData *bins));
 NSString *LPFormatDuration(double seconds);
 
+LP_DIRECT_MEMBERS
 @interface LPImages : NSObject
 - (id)request:(NSString *)path full:(BOOL)full priority:(NSOperationQueuePriority)priority
    completion:(void (^)(LPImage *))completion;
@@ -143,10 +149,11 @@ LPImage *LPDecodeMKVThumb(NSString *path);
 LPImage *LPDecodeAudioThumb(NSString *path);
 BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, double *outDuration, NSString **outCodec);
 
+LP_DIRECT_MEMBERS
 @interface LPVideoHostView : NSView
-@property (readonly) BOOL playingVideo;
-@property (readonly) BOOL isAudioOnly;
-@property (readonly) NSString *currentPath;
+@property (nonatomic, readonly) BOOL playingVideo;
+@property (nonatomic, readonly) BOOL isAudioOnly;
+@property (nonatomic, readonly) NSString *currentPath;
 - (void)openPath:(NSString *)path;
 - (void)openStreamURL:(NSURL *)url;
 - (void)stop;
@@ -165,11 +172,12 @@ BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, do
 - (CGImageRef)copyCurrentFrameImage CF_RETURNS_RETAINED;
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPCanvas : NSScrollView
-@property NSString *path;
-@property NSImageView *photo;
-@property LPVideoHostView *videoHost;
-@property BOOL zoomLocked;
+@property (nonatomic) NSString *path;
+@property (nonatomic) NSImageView *photo;
+@property (nonatomic) LPVideoHostView *videoHost;
+@property (nonatomic) BOOL zoomLocked;
 - (void)show:(LPImage *)image path:(NSString *)path fade:(BOOL)fade;
 - (void)showVideo:(NSString *)path;
 - (void)playLivePhoto:(BOOL)active;

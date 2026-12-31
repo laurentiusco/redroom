@@ -1,17 +1,19 @@
 #import "Window.h"
 
+LP_DIRECT_MEMBERS
 @interface LPGridCell : NSCollectionViewItem
-@property NSString *path;
-@property id pendingToken;
-@property (weak) LPImages *images;
-@property (weak) LPHost *owner;
-@property NSInteger photoIndex;
-@property NSTextField *badge;
+@property (nonatomic) NSString *path;
+@property (nonatomic) id pendingToken;
+@property (nonatomic, weak) LPImages *images;
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic) NSInteger photoIndex;
+@property (nonatomic) NSTextField *badge;
 - (void)applySelected:(BOOL)sel;
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPGridTileView : NSView
-@property (weak) LPGridCell *item;
+@property (nonatomic, weak) LPGridCell *item;
 @end
 
 @implementation LPGridTileView
@@ -94,8 +96,9 @@
 }
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPGridHeader : NSView
-@property NSTextField *label;
+@property (nonatomic) NSTextField *label;
 @end
 @implementation LPGridHeader
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -116,12 +119,18 @@
 }
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPGridSection : NSObject
-@property NSString *title;
-@property NSUInteger startIndex;
-@property NSMutableArray<NSString *> *paths;
+@property (nonatomic) NSString *title;
+@property (nonatomic) NSUInteger startIndex;
+@property (nonatomic) NSMutableArray<NSString *> *paths;
 @end
 @implementation LPGridSection
+@end
+
+LP_DIRECT_MEMBERS
+@interface LPGridView ()
+- (NSIndexPath *)indexPathForPhoto:(NSUInteger)index;
 @end
 
 @implementation LPGridView {
@@ -149,8 +158,8 @@
 
         _collection = [[NSCollectionView alloc] initWithFrame:self.bounds];
         _collection.collectionViewLayout = _layout;
-        _collection.dataSource = self;
-        _collection.delegate = self;
+        _collection.dataSource = (id)self;
+        _collection.delegate = (id)self;
         _collection.selectable = NO;
         _collection.backgroundColors = @[NSColor.clearColor];
         [_collection registerClass:LPGridCell.class forItemWithIdentifier:@"tile"];

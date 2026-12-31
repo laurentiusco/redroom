@@ -12,9 +12,11 @@
 }
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPDocument : NSImageView
-@property (weak) LPCanvas *owner;
-@property BOOL dragging;
+@property (nonatomic, weak) LPCanvas *owner;
+@property (nonatomic) BOOL dragging;
+- (BOOL)canPan;
 @end
 
 @implementation LPDocument
@@ -45,6 +47,15 @@
     if (self.canPan) [self addCursorRect:self.visibleRect cursor:NSCursor.openHandCursor];
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event { return [_owner menuForEvent:event]; }
+@end
+
+LP_DIRECT_MEMBERS
+@interface LPCanvas ()
+- (void)stopFrameAnimation;
+- (void)stopLivePlayer;
+- (void)stopVideoPlayer;
+- (void)scheduleNextFrame;
+- (void)recenter;
 @end
 
 @implementation LPCanvas {

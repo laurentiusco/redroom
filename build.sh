@@ -28,8 +28,35 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p build
-blood build --release --opt z --lto full -o build/Redroom
+rm -rf build/stage build/libredroom.a
+mkdir -p build/stage
+cp -R src build/stage/src
+cat > build/stage/package.blood <<'EOF'
+Package {
+    name: "redroom"
+    entry: "redroom.main"
+    toolchain: "0.0.27"
+    ffi: Ffi {
+        symbols: ["redroom_*"]
+    }
+}
+EOF
+(cd build/stage && blood build --release --opt z --lto full --emit staticlib -o ../libredroom.a)
+clang -arch arm64 -mmacosx-version-min=15.0 \
+  -fobjc-arc -Oz -flto=full -fvisibility=hidden \
+  -fno-objc-exceptions -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables \
+  -fmerge-all-constants -DNDEBUG -Wno-deprecated-declarations \
+  -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-x -Wl,-S -Wl,-no_exported_symbols -Wl,-no_eh_labels \
+  -Wl,-mllvm,-enable-machine-outliner=always -Wl,-mllvm,-machine-outliner-reruns=3 \
+  macos/Entry.m build/libredroom.a \
+  -framework AppKit -framework Foundation -framework ImageIO -framework CoreGraphics -framework CoreImage \
+  -framework CoreServices -framework QuartzCore -framework UniformTypeIdentifiers -framework Vision \
+  -framework Photos -framework CoreLocation -framework AVFoundation -framework AVKit -framework CoreMedia \
+  -framework VideoToolbox -framework AudioToolbox -framework MediaToolbox -framework MediaPlayer -framework IOKit \
+  -o build/Redroom
+strip -x build/Redroom
 strip build/Redroom
+rm -rf build/stage build/libredroom.a
 APP=build/Redroom.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

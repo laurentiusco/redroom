@@ -313,10 +313,23 @@ static NSArray *Files(NSPasteboard *board) {
     if (menu == self.menus[@"photos"]) LPPhotoPopulateMenu(menu);
 }
 
+static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeList) {
+    if (!cmd || !*cmd) return NO;
+    char key[32];
+    size_t len = strlen(cmd);
+    if (len + 3 > sizeof(key)) return NO;
+    key[0] = '|';
+    memcpy(key + 1, cmd, len);
+    key[len + 1] = '|';
+    key[len + 2] = '\0';
+    return strstr(pipeList, key) != NULL;
+}
+
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     LPHost *target = self.active ?: self.windows.firstObject;
     if (!target) return NO;
-    NSString *command = item.identifier;
+    const char *cmd = item.identifier.UTF8String;
+    if (!cmd || !*cmd) return YES;
     NSUInteger count = target.table.photoCount;
     BOOL hasPhoto = count > 0;
     NSArray<NSString *> *sel = hasPhoto ? [target selectedPaths] : @[];
@@ -325,44 +338,44 @@ static NSArray *Files(NSPasteboard *board) {
     BOOL isPhotos = LPIsPhotoURI(cur);
     BOOL isVideo = hasPhoto && LPIsVideoPath(cur);
     BOOL isAudio = hasPhoto && LPIsAudioPath(cur);
-    BOOL isMedia = isVideo || isAudio || target.pane.canvas.videoHost.playingVideo;
+    LPVideoHostView *vh = target.pane.canvas.videoHost;
+    BOOL playingVid = vh.playingVideo;
+    BOOL isMedia = isVideo || isAudio || playingVid;
     BOOL inGrid = target.pane.gridVisible;
     BOOL inCompare = target.pane.compareVisible;
 
-    if ([command isEqual:@"undo"]) return ![item.title isEqual:@"Undo"];
-    if ([command isEqual:@"clear"]) return self.menus[@"recent"].numberOfItems > 1;
-    if ([command isEqual:@"selectAll"]) return count > 1;
-    if ([command isEqual:@"play"] || [command isEqual:@"previous"] || [command isEqual:@"next"] ||
-        [command isEqual:@"first"] || [command isEqual:@"last"]) return count > 1 && !inCompare;
-    if ([command isEqual:@"compare"]) {
+    if (strcmp(cmd, "undo") == 0) return ![item.title isEqual:@"Undo"];
+    if (strcmp(cmd, "clear") == 0) return self.menus[@"recent"].numberOfItems > 1;
+    if (strcmp(cmd, "selectAll") == 0) return count > 1;
+    if (CmdIn(cmd, "|play|previous|next|first|last|")) return count > 1 && !inCompare;
+    if (strcmp(cmd, "compare") == 0) {
         NSUInteger imgs = 0;
         for (NSString *p in sel) if (!LPIsMediaPlaybackPath(p)) imgs++;
         return imgs >= 2 && imgs <= 4;
     }
-    if ([command isEqual:@"favorite"]) {
+    if (strcmp(cmd, "favorite") == 0) {
         if (!bulk) return isPhotos && LPPhotoCanFavorite(cur);
         for (NSString *p in sel) if (LPIsPhotoURI(p) && LPPhotoCanFavorite(p)) return YES;
         return NO;
     }
-    if ([command isEqual:@"recursive"]) return !isPhotos;
-    if ([command isEqual:@"left"] || [command isEqual:@"right"] ||
-        [command isEqual:@"flipH"] || [command isEqual:@"flipV"]) {
+    if (strcmp(cmd, "recursive") == 0) return !isPhotos;
+    if (CmdIn(cmd, "|left|right|flipH|flipV|")) {
         if (!bulk) return LPCanRotatePath(cur);
         for (NSString *p in sel) if (LPCanRotatePath(p)) return YES;
         return NO;
     }
-    if ([command isEqual:@"crop"]) return !bulk && !inGrid && LPCanCropPath(cur);
-    if ([command isEqual:@"stripMeta"]) {
+    if (strcmp(cmd, "crop") == 0) return !bulk && !inGrid && LPCanCropPath(cur);
+    if (strcmp(cmd, "stripMeta") == 0) {
         if (!bulk) return LPCanStripPath(cur);
         for (NSString *p in sel) if (LPCanStripPath(p)) return YES;
         return NO;
     }
-    if ([command isEqual:@"convert"]) {
+    if (strcmp(cmd, "convert") == 0) {
         if (!hasPhoto) return NO;
         if (bulk) { for (NSString *p in sel) if (!LPIsMediaPlaybackPath(p)) return YES; return NO; }
         return !isAudio && (!isVideo || !LPIsDemuxedPath(cur));
     }
-    if ([command isEqual:@"compress"]) {
+    if (strcmp(cmd, "compress") == 0) {
         if (!hasPhoto) return NO;
         if (bulk) {
             for (NSString *p in sel) if (!LPIsAudioPath(p) && !LPIsStreamURL(p)) return YES;
@@ -370,50 +383,47 @@ static NSArray *Files(NSPasteboard *board) {
         }
         return !isAudio && !LPIsStreamURL(cur);
     }
-    if ([command isEqual:@"remuxMP4"]) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
-    if ([command isEqual:@"airplayCast"] || [command isEqual:@"abLoop"] ||
-        [command isEqual:@"prevChapter"] || [command isEqual:@"nextChapter"] ||
-        [command isEqual:@"subDelayMinus"] || [command isEqual:@"subDelayPlus"] || [command isEqual:@"subSize"])
-        return target.pane.canvas.videoHost.playingVideo && !inGrid;
-    if ([command isEqual:@"togglePiP"] || [command isEqual:@"videoAspect"] ||
-        [command isEqual:@"videoRotate"] || [command isEqual:@"fitVideoWindow"])
-        return target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly && !inGrid;
-    if ([command isEqual:@"ocr"] || [command isEqual:@"copySubject"]) return hasPhoto && !bulk && !isMedia;
-    if ([command isEqual:@"wallpaper"]) return !bulk && LPCanReadDiskFile(cur) && !isMedia && !LPIsSVGPath(cur);
-    if ([command isEqual:@"grabFrame"]) return !bulk && target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly && !inGrid;
-    if ([command isEqual:@"trimVideo"]) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsStreamURL(cur) && !inGrid;
-    if ([command isEqual:@"rename"]) {
+    if (strcmp(cmd, "remuxMP4") == 0) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
+    if (CmdIn(cmd, "|airplayCast|abLoop|prevChapter|nextChapter|subDelayMinus|subDelayPlus|subSize|"))
+        return playingVid && !inGrid;
+    if (CmdIn(cmd, "|togglePiP|videoAspect|videoRotate|fitVideoWindow|"))
+        return playingVid && !vh.isAudioOnly && !inGrid;
+    if (CmdIn(cmd, "|ocr|copySubject|")) return hasPhoto && !bulk && !isMedia;
+    if (strcmp(cmd, "wallpaper") == 0) return !bulk && LPCanReadDiskFile(cur) && !isMedia && !LPIsSVGPath(cur);
+    if (strcmp(cmd, "grabFrame") == 0) return !bulk && playingVid && !vh.isAudioOnly && !inGrid;
+    if (strcmp(cmd, "trimVideo") == 0) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsStreamURL(cur) && !inGrid;
+    if (strcmp(cmd, "rename") == 0) {
         if (!bulk) return LPCanModifyDiskFile(cur);
         NSUInteger mod = 0;
         for (NSString *p in sel) if (LPCanModifyDiskFile(p)) mod++;
         return mod >= 2;
     }
-    if ([command isEqual:@"moveTo"]) {
+    if (strcmp(cmd, "moveTo") == 0) {
         if (!bulk) return LPCanModifyDiskFile(cur);
         for (NSString *p in sel) if (LPCanModifyDiskFile(p)) return YES;
         return NO;
     }
-    if ([command isEqual:@"copyTo"] || [command isEqual:@"copyPath"]) {
+    if (CmdIn(cmd, "|copyTo|copyPath|")) {
         if (!bulk) return LPCanReadDiskFile(cur);
         for (NSString *p in sel) if (LPCanReadDiskFile(p)) return YES;
         return NO;
     }
-    if ([command isEqual:@"reveal"]) return !bulk && LPCanReadDiskFile(cur);
-    if ([command isEqual:@"trash"]) {
+    if (strcmp(cmd, "reveal") == 0) return !bulk && LPCanReadDiskFile(cur);
+    if (strcmp(cmd, "trash") == 0) {
         if (!bulk) return isPhotos ? LPPhotoCanDelete(cur) : LPCanModifyDiskFile(cur);
         for (NSString *p in sel) {
             if (LPIsPhotoURI(p) ? LPPhotoCanDelete(p) : LPCanModifyDiskFile(p)) return YES;
         }
         return NO;
     }
-    if ([command isEqual:@"copy"]) return hasPhoto && (isPhotos || LPCanReadDiskFile(cur));
-    if ([command isEqual:@"print"]) return hasPhoto && !bulk && !isMedia;
-    if ([command isEqual:@"zoomIn"] || [command isEqual:@"zoomOut"] || [command isEqual:@"fit"])
+    if (strcmp(cmd, "copy") == 0) return hasPhoto && (isPhotos || LPCanReadDiskFile(cur));
+    if (strcmp(cmd, "print") == 0) return hasPhoto && !bulk && !isMedia;
+    if (CmdIn(cmd, "|zoomIn|zoomOut|fit|"))
         return hasPhoto && (!isMedia || inGrid || inCompare);
-    if ([command isEqual:@"100"]) return hasPhoto && !isMedia && (!inGrid || inCompare);
-    if ([command isEqual:@"lockZoom"]) return hasPhoto && !isMedia && !inGrid && !inCompare;
-    if ([command isEqual:@"grid"]) return hasPhoto;
-    if ([command isEqual:@"search"]) return hasPhoto || target.pane.searchVisible;
+    if (strcmp(cmd, "100") == 0) return hasPhoto && !isMedia && (!inGrid || inCompare);
+    if (strcmp(cmd, "lockZoom") == 0) return hasPhoto && !isMedia && !inGrid && !inCompare;
+    if (strcmp(cmd, "grid") == 0) return hasPhoto;
+    if (strcmp(cmd, "search") == 0) return hasPhoto || target.pane.searchVisible;
     return YES;
 }
 
@@ -511,7 +521,7 @@ uint8_t redroom_run(uint64_t handle) {
         NSWindow.allowsAutomaticWindowTabbing = NO;
         appDelegate = [LPApp new];
         appDelegate.windows = [NSMutableArray array];
-        NSApp.delegate = appDelegate;
+        NSApp.delegate = (id)appDelegate;
         [appDelegate spawnWindowWithHandle:handle ownsHandle:NO cascade:NO];
         [NSApp run];
         appDelegate = nil;

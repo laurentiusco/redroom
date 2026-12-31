@@ -249,7 +249,7 @@ void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^is
                 dispatch_async(dispatch_get_main_queue(), ^{
                     uint32_t zero = 0;
                     [target dispatchData:@"scanned" data:[NSData dataWithBytes:&zero length:4] number:generation];
-                    LPRunOnHost(target, ^BOOL { LPToast(@"Allow Photos access in System Settings"); return YES; });
+                    LPRunOnHost(target, ^BOOL { LPToastC("Allow Photos access in System Settings"); return YES; });
                 });
             }
         }];
@@ -258,7 +258,7 @@ void LPPhotoScan(NSString *source, uint64_t limit, int64_t generation, bool (^is
     dispatch_async(dispatch_get_main_queue(), ^{
         uint32_t zero = 0;
         [target dispatchData:@"scanned" data:[NSData dataWithBytes:&zero length:4] number:generation];
-        LPRunOnHost(target, ^BOOL { LPToast(@"Allow Photos access in System Settings"); return YES; });
+        LPRunOnHost(target, ^BOOL { LPToastC("Allow Photos access in System Settings"); return YES; });
     });
 }
 
@@ -368,13 +368,13 @@ void LPPhotoCopy(NSString *uri) {
     LPImage *cached = [target.images cached:uri full:YES];
     void (^writeImage)(NSImage *) = ^(NSImage *img) {
         LPRunOnHost(target, ^BOOL {
-            if (!img) { LPToast(@"Couldn’t copy photo"); return YES; }
+            if (!img) { LPToastC("Couldn’t copy photo"); return YES; }
             NSData *tiff = img.TIFFRepresentation;
-            if (!tiff) { LPToast(@"Couldn’t copy photo"); return YES; }
+            if (!tiff) { LPToastC("Couldn’t copy photo"); return YES; }
             NSPasteboard *pb = NSPasteboard.generalPasteboard;
             [pb clearContents];
             [pb setData:tiff forType:NSPasteboardTypeTIFF];
-            LPToast(@"Copied");
+            LPToastC("Copied");
             return YES;
         });
     };
@@ -490,8 +490,9 @@ void LPPhotoToggleFavoriteMany(NSArray<NSString *> *uris) {
     }];
 }
 
+LP_DIRECT_MEMBERS
 @interface LPPhotoObserver : NSObject <PHPhotoLibraryChangeObserver>
-@property (weak) LPHost *target;
+@property (nonatomic, weak) LPHost *target;
 @end
 @implementation LPPhotoObserver
 - (void)photoLibraryDidChange:(PHChange *)changeInstance {

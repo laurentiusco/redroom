@@ -12,17 +12,18 @@
 
 #pragma mark - Blood Unified Demuxer Models & Format Descriptions
 
+LP_DIRECT_MEMBERS
 @interface LPMediaTrackInfo : NSObject
-@property uint64_t number;
-@property uint8_t kind; // 1=video, 2=audio, 17=subtitle
-@property BOOL isDefault;
-@property uint32_t width, height, displayWidth, displayHeight;
-@property uint32_t channels, bitDepth;
-@property double sampleRate;
-@property uint64_t codecDelayNs, defaultDurationNs;
-@property uint32_t colorPrimaries, colorTransfer, colorMatrix, colorRange;
-@property NSData *codecPrivate;
-@property NSString *codecID, *language, *name;
+@property (nonatomic) uint64_t number;
+@property (nonatomic) uint8_t kind; // 1=video, 2=audio, 17=subtitle
+@property (nonatomic) BOOL isDefault;
+@property (nonatomic) uint32_t width, height, displayWidth, displayHeight;
+@property (nonatomic) uint32_t channels, bitDepth;
+@property (nonatomic) double sampleRate;
+@property (nonatomic) uint64_t codecDelayNs, defaultDurationNs;
+@property (nonatomic) uint32_t colorPrimaries, colorTransfer, colorMatrix, colorRange;
+@property (nonatomic) NSData *codecPrivate;
+@property (nonatomic) NSString *codecID, *language, *name;
 - (NSString *)displayLabel;
 @end
 
@@ -42,17 +43,19 @@
 }
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPChapter : NSObject
-@property double startSec;
-@property NSString *title;
+@property (nonatomic) double startSec;
+@property (nonatomic) NSString *title;
 @end
 @implementation LPChapter
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPSubCue : NSObject
-@property int64_t startMs;
-@property int64_t endMs;
-@property NSString *text;
+@property (nonatomic) int64_t startMs;
+@property (nonatomic) int64_t endMs;
+@property (nonatomic) NSString *text;
 @end
 @implementation LPSubCue
 @end
@@ -778,7 +781,7 @@ BOOL LPRemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
             NSMutableArray *vBufs = [NSMutableArray array];
             NSMutableArray *aBufs = [NSMutableArray array];
             NSUInteger vHead = 0, aHead = 0;
-            BOOL eof = NO;
+            BOOL eof = NO, vDone = (vIn == nil), aDone = (aIn == nil);
             LPMkvPacket pkt;
             size_t vIdx = 0;
             int64_t lastVDts90 = -1;
@@ -786,25 +789,27 @@ BOOL LPRemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
 
             while (writer.status == AVAssetWriterStatusWriting) {
                 BOOL progressed = NO;
-                while (vIn && vHead < vBufs.count && vIn.isReadyForMoreMediaData) {
+                while (!vDone && vHead < vBufs.count && vIn.isReadyForMoreMediaData) {
                     CMSampleBufferRef sb = (__bridge CMSampleBufferRef)vBufs[vHead++];
                     [vIn appendSampleBuffer:sb];
                     progressed = YES;
                 }
                 if (vHead > 0 && vHead == vBufs.count) { [vBufs removeAllObjects]; vHead = 0; }
 
-                while (aIn && aHead < aBufs.count && aIn.isReadyForMoreMediaData) {
+                while (!aDone && aHead < aBufs.count && aIn.isReadyForMoreMediaData) {
                     CMSampleBufferRef sb = (__bridge CMSampleBufferRef)aBufs[aHead++];
                     [aIn appendSampleBuffer:sb];
                     progressed = YES;
                 }
                 if (aHead > 0 && aHead == aBufs.count) { [aBufs removeAllObjects]; aHead = 0; }
 
-                if (eof && vHead == vBufs.count && aHead == aBufs.count) break;
+                if (eof && !vDone && vHead == vBufs.count) { [vIn markAsFinished]; vDone = YES; progressed = YES; }
+                if (eof && !aDone && aHead == aBufs.count) { [aIn markAsFinished]; aDone = YES; progressed = YES; }
+                if (vDone && aDone) break;
 
                 BOOL wantMore = (!eof) && (
-                    (vIn && vHead == vBufs.count && vIn.isReadyForMoreMediaData) ||
-                    (aIn && aHead == aBufs.count && aIn.isReadyForMoreMediaData)
+                    (!vDone && vHead == vBufs.count && vIn.isReadyForMoreMediaData) ||
+                    (!aDone && aHead == aBufs.count && aIn.isReadyForMoreMediaData)
                 );
                 if (wantMore) {
                     if (!redroom_media_next(handle, bytes, len, &pkt, scratch, scratchCap)) {
@@ -875,8 +880,8 @@ BOOL LPRemuxFileToMP4Sync(NSString *srcPath, NSURL *dstURL) {
                     usleep(500);
                 }
             }
-            [vIn markAsFinished];
-            [aIn markAsFinished];
+            if (!vDone) [vIn markAsFinished];
+            if (!aDone) [aIn markAsFinished];
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
             dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
@@ -1045,7 +1050,7 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
     for (int n = 2; n < 1000 && [NSFileManager.defaultManager fileExistsAtPath:dst.path]; n++)
         dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.mp4", stem, n]];
 
-    LPRunOnHost(target, ^BOOL { LPToast(@"Remuxing to MP4 losslessly…"); return YES; });
+    LPRunOnHost(target, ^BOOL { LPToastC("Remuxing to MP4 losslessly…"); return YES; });
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = LPRemuxFileToMP4Sync(path, dst);
@@ -1056,7 +1061,7 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
                     LPToast([NSString stringWithFormat:@"Remuxed %@ in %.1fs", dst.lastPathComponent, elapsed]);
                     [target dispatch:@"changed" value:@"" number:0];
                 } else {
-                    LPToast(@"Couldn’t remux codec into MP4 container");
+                    LPToastC("Couldn’t remux codec into MP4 container");
                 }
                 return YES;
             });
@@ -1066,22 +1071,23 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
 
 #pragma mark - Blood-Demuxed Unified Hardware Engine (MKV / WebM / TS / AVI / FLV / Ogg)
 
+LP_DIRECT_MEMBERS
 @interface LPMediaEngine : NSObject <AVPictureInPictureSampleBufferPlaybackDelegate>
-@property (readonly) AVSampleBufferDisplayLayer *displayLayer;
-@property (readonly) double duration;
-@property (readonly) BOOL hasVideo;
-@property (readonly) CGSize videoSize;
-@property (readonly) NSArray<LPMediaTrackInfo *> *audioTracks;
-@property (readonly) NSArray<LPMediaTrackInfo *> *subtitleTracks;
-@property (readonly) NSArray<LPChapter *> *chapters;
-@property (readonly) NSString *audioSummary;
-@property uint64_t activeAudioTrack;
-@property uint64_t activeSubtitleTrack;
-@property BOOL loop;
-@property float rate;
-@property float volume;
-@property BOOL muted;
-@property (copy) void (^onEOF)(void);
+@property (nonatomic, readonly) AVSampleBufferDisplayLayer *displayLayer;
+@property (nonatomic, readonly) double duration;
+@property (nonatomic, readonly) BOOL hasVideo;
+@property (nonatomic, readonly) CGSize videoSize;
+@property (nonatomic, readonly) NSArray<LPMediaTrackInfo *> *audioTracks;
+@property (nonatomic, readonly) NSArray<LPMediaTrackInfo *> *subtitleTracks;
+@property (nonatomic, readonly) NSArray<LPChapter *> *chapters;
+@property (nonatomic, readonly) NSString *audioSummary;
+@property (nonatomic) uint64_t activeAudioTrack;
+@property (nonatomic) uint64_t activeSubtitleTrack;
+@property (nonatomic) BOOL loop;
+@property (nonatomic) float rate;
+@property (nonatomic) float volume;
+@property (nonatomic) BOOL muted;
+@property (nonatomic, copy) void (^onEOF)(void);
 - (BOOL)openPath:(NSString *)path;
 - (void)play;
 - (void)pause;
@@ -1094,6 +1100,9 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
 - (NSString *)embeddedSubtitleAtMs:(int64_t)ms;
 - (CGImageRef)copyFrameAtCurrentTime CF_RETURNS_RETAINED;
 - (void)close;
+- (LPMediaTrackInfo *)trackWithNumber:(uint64_t)num;
+- (void)startPump;
+- (void)pumpPackets;
 @end
 
 @implementation LPMediaEngine {
@@ -1535,7 +1544,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
     for (int n = 2; n < 1000 && [NSFileManager.defaultManager fileExistsAtPath:dst.path]; n++)
         dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.%@", base, n, outExt]];
 
-    LPRunOnHost(target, ^BOOL { LPToast(@"Trimming video losslessly…"); return YES; });
+    LPRunOnHost(target, ^BOOL { LPToastC("Trimming video losslessly…"); return YES; });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSURL *inputURL = src;
         NSURL *tempRemux = nil;
@@ -1545,7 +1554,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
             if (!LPRemuxFileToMP4Sync(path, tempRemux)) {
                 [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t remux codec for lossless trim"); return YES; });
+                    LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t remux codec for lossless trim"); return YES; });
                 });
                 return;
             }
@@ -1556,7 +1565,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
         if (!exp) {
             if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t trim video"); return YES; });
+                LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t trim video"); return YES; });
             });
             return;
         }
@@ -1579,10 +1588,13 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
 }
 
 // Background keyframe hover-preview thumbnail generator for Blood-demuxed containers (MKV/WebM/TS/AVI/FLV).
+LP_DIRECT_MEMBERS
 @interface LPMkvPreviewGen : NSObject
 - (instancetype)initWithPath:(NSString *)path;
 - (void)requestThumbnailAtSeconds:(double)sec completion:(void (^)(NSImage *img))completion;
 - (void)invalidate;
+- (void)cleanupSync;
+- (BOOL)ensureOpenSync;
 @end
 
 @implementation LPMkvPreviewGen {
@@ -1754,19 +1766,24 @@ typedef NS_ENUM(NSInteger, LPScrubDragKind) {
     LPScrubDragTrimEnd,
 };
 
+LP_DIRECT_MEMBERS
 @interface LPScrubberView : NSView
-@property double duration;
-@property double currentTime;
-@property double abStart;
-@property double abEnd;
-@property NSArray<LPChapter *> *chapters;
-@property BOOL trimMode;
-@property double trimStart;
-@property double trimEnd;
-@property (readonly) BOOL dragging;
-@property (copy) void (^onSeek)(double seconds, BOOL dragging);
-@property (copy) void (^onHover)(double seconds, CGFloat xInView, BOOL visible);
-@property (copy) void (^onTrimChange)(double startSec, double endSec, double previewSec);
+@property (nonatomic) double duration;
+@property (nonatomic) double currentTime;
+@property (nonatomic) double abStart;
+@property (nonatomic) double abEnd;
+@property (nonatomic) NSArray<LPChapter *> *chapters;
+@property (nonatomic) BOOL trimMode;
+@property (nonatomic) double trimStart;
+@property (nonatomic) double trimEnd;
+@property (nonatomic, readonly) BOOL dragging;
+@property (nonatomic, copy) void (^onSeek)(double seconds, BOOL dragging);
+@property (nonatomic, copy) void (^onHover)(double seconds, CGFloat xInView, BOOL visible);
+@property (nonatomic, copy) void (^onTrimChange)(double startSec, double endSec, double previewSec);
+- (CGFloat)trackInset;
+- (CGFloat)xForTime:(double)t;
+- (double)timeForX:(CGFloat)x;
+- (void)applyDragAtX:(CGFloat)x dragging:(BOOL)dragging;
 @end
 
 @implementation LPScrubberView {
@@ -1955,9 +1972,11 @@ typedef NS_ENUM(NSInteger, LPScrubDragKind) {
 @end
 
 // Custom 0%-200% volume bar with crimson boost segment above 100% and gentle magnetic snap at 100%.
+LP_DIRECT_MEMBERS
 @interface LPVolumeBar : NSView
-@property float value; // 0.0 .. 2.0
-@property (copy) void (^onChange)(float val);
+@property (nonatomic) float value; // 0.0 .. 2.0
+@property (nonatomic, copy) void (^onChange)(float val);
+- (void)applyX:(CGFloat)x;
 @end
 
 @implementation LPVolumeBar {
@@ -2017,10 +2036,11 @@ typedef NS_ENUM(NSInteger, LPScrubDragKind) {
 @end
 
 // Floating hover-preview thumbnail + timestamp + chapter card above the scrubber.
+LP_DIRECT_MEMBERS
 @interface LPScrubPreviewView : NSView
-@property NSImageView *thumbView;
-@property NSTextField *timeLbl;
-@property NSTextField *chapLbl;
+@property (nonatomic) NSImageView *thumbView;
+@property (nonatomic) NSTextField *timeLbl;
+@property (nonatomic) NSTextField *chapLbl;
 - (void)updateTime:(double)sec chapter:(NSString *)chapter thumbnail:(NSImage *)thumb;
 @end
 
@@ -2087,7 +2107,31 @@ typedef NS_ENUM(NSInteger, LPScrubDragKind) {
 
 __weak static LPVideoHostView *activeMediaHost;
 
+LP_DIRECT_MEMBERS
 @interface LPVideoHostView () <AVPictureInPictureControllerDelegate>
++ (void)setupRemoteCommandsOnce;
+- (void)setSleepPrevented:(BOOL)prevent;
+- (void)applySubtitleFont;
+- (void)flashCenterBadge:(NSString *)text persistent:(BOOL)persistent;
+- (void)applyLayerTransform;
+- (NSString *)chapterTitleAtSeconds:(double)sec;
+- (void)handleScrubHoverAtSeconds:(double)sec xInScrubber:(CGFloat)xInScrubber visible:(BOOL)visible;
+- (void)syncNowPlayingInfo;
+- (void)setupAudioCardForPath:(NSString *)path asset:(AVAsset *)asset;
+- (void)attachBoostMixToItem:(AVPlayerItem *)item;
+- (void)loadAVChaptersFromAsset:(AVAsset *)asset;
+- (void)autoDiscoverSubtitlesForPath:(NSString *)path;
+- (void)handlePlaybackEnded;
+- (double)durationSeconds;
+- (double)currentSeconds;
+- (BOOL)isCurrentlyPlaying;
+- (void)updateUI;
+- (void)seekTo:(double)seconds;
+- (void)seekBy:(double)delta announce:(BOOL)announce;
+- (void)applyVolume:(float)vol announce:(BOOL)announce;
+- (void)applySpeed:(float)next announce:(BOOL)announce;
+- (void)updateTrimLabel;
+- (void)showHudTemporarily;
 @end
 
 @implementation LPVideoHostView {
@@ -2836,7 +2880,7 @@ __weak static LPVideoHostView *activeMediaHost;
             [self setSleepPrevented:YES];
         } else {
             _engine = nil;
-            LPToast(@"Unsupported container or codec");
+            LPToastC("Unsupported container or codec");
         }
     } else {
         _avPlayer = [AVPlayer new];
@@ -3133,7 +3177,7 @@ __weak static LPVideoHostView *activeMediaHost;
 - (void)toggleTrimMode {
     if (_audioOnly || LPIsPhotoURI(_path) || LPIsStreamURL(_path)) return;
     double dur = [self durationSeconds];
-    if (!_trimMode && dur < 0.4) { LPToast(@"Video is too short to trim"); return; }
+    if (!_trimMode && dur < 0.4) { LPToastC("Video is too short to trim"); return; }
     _trimMode = !_trimMode;
     _scrubber.trimMode = _trimMode;
     if (_trimMode) {
@@ -3208,7 +3252,7 @@ __weak static LPVideoHostView *activeMediaHost;
 }
 
 - (void)togglePictureInPicture {
-    if (!_pip) { LPToast(@"Picture in Picture unavailable"); return; }
+    if (!_pip) { LPToastC("Picture in Picture unavailable"); return; }
     if (_pip.isPictureInPictureActive) [_pip stopPictureInPicture];
     else [_pip startPictureInPicture];
 }
@@ -3220,7 +3264,7 @@ __weak static LPVideoHostView *activeMediaHost;
         for (NSView *sub in _routePicker.subviews) {
             if ([sub isKindOfClass:NSButton.class]) { [(NSButton *)sub performClick:nil]; return; }
         }
-        LPToast(@"Click the AirPlay icon in the player bar to cast");
+        LPToastC("Click the AirPlay icon in the player bar to cast");
         return;
     }
     if (_engine && !_audioOnly && _path.length) {
@@ -3229,7 +3273,7 @@ __weak static LPVideoHostView *activeMediaHost;
         NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
                              [NSString stringWithFormat:@"redroom-airplay-%@.mp4", NSUUID.UUID.UUIDString]];
         NSURL *dstURL = [NSURL fileURLWithPath:tmpPath];
-        LPToast(@"Preparing AirPlay stream (lossless remux)…");
+        LPToastC("Preparing AirPlay stream (lossless remux)…");
         __weak LPVideoHostView *weakSelf = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             BOOL ok = LPRemuxFileToMP4Sync(srcPath, dstURL);
@@ -3239,7 +3283,7 @@ __weak static LPVideoHostView *activeMediaHost;
                     [NSFileManager.defaultManager removeItemAtURL:dstURL error:nil];
                     return;
                 }
-                if (!ok) { LPToast(@"Use Screen Mirroring for this codec"); return; }
+                if (!ok) { LPToastC("Use Screen Mirroring for this codec"); return; }
                 [s->_engine close];
                 [s->_engine.displayLayer removeFromSuperlayer];
                 s->_engine = nil;
@@ -3256,7 +3300,7 @@ __weak static LPVideoHostView *activeMediaHost;
                 [s->_videoSurface.layer addSublayer:s->_avLayer];
                 [s->_avPlayer seekToTime:CMTimeMakeWithSeconds(cur, 600)];
                 s->_avPlayer.rate = s->_speed;
-                LPToast(@"Ready for AirPlay");
+                LPToastC("Ready for AirPlay");
                 [s triggerAirPlayOrRemux];
             });
         });
@@ -3273,7 +3317,7 @@ __weak static LPVideoHostView *activeMediaHost;
         LPToast([NSString stringWithFormat:@"A–B Loop · %@ – %@", LPFormatDuration(_abStart), LPFormatDuration(_abEnd)]);
     } else {
         _abStart = -1.0; _abEnd = -1.0;
-        LPToast(@"A–B Loop cleared");
+        LPToastC("A–B Loop cleared");
     }
     _scrubber.abStart = _abStart;
     _scrubber.abEnd = _abEnd;
@@ -3296,7 +3340,7 @@ __weak static LPVideoHostView *activeMediaHost;
 }
 
 - (void)jumpChapter:(NSInteger)delta {
-    if (!_chapters.count) { LPToast(@"No chapters"); return; }
+    if (!_chapters.count) { LPToastC("No chapters"); return; }
     double cur = [self currentSeconds];
     NSInteger idx = 0;
     for (NSInteger i = 0; i < (NSInteger)_chapters.count; i++) {
@@ -3420,7 +3464,7 @@ __weak static LPVideoHostView *activeMediaHost;
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse resp) {
         if (resp == NSModalResponseOK && panel.URL) {
             if ([self loadSubtitleURL:panel.URL]) LPToast([@"Loaded " stringByAppendingString:panel.URL.lastPathComponent]);
-            else LPToast(@"Couldn’t parse subtitle file");
+            else LPToastC("Couldn’t parse subtitle file");
         }
     }];
 }
@@ -3631,7 +3675,7 @@ void LPPresentOpenURLSheet(LPHost *target) {
         NSString *raw = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSURL *url = [NSURL URLWithString:raw];
         if (!url || (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"])) {
-            LPRunOnHost(target, ^BOOL { LPToast(@"Enter a valid http:// or https:// URL"); return YES; });
+            LPRunOnHost(target, ^BOOL { LPToastC("Enter a valid http:// or https:// URL"); return YES; });
             return;
         }
         [target.pane endCrop];
@@ -3689,90 +3733,4 @@ void LPGrabVideoFrame(LPHost *target, NSString *path) {
         }
         CGImageRelease(cg);
     }];
-}
-
-@interface LPTrimController : NSObject
-@property (weak) LPHost *host;
-@property NSString *path;
-@property double duration;
-@property NSWindow *sheet;
-@property NSSlider *startSlider, *endSlider;
-@property NSTextField *startLbl, *endLbl, *durLbl;
-@end
-
-@implementation LPTrimController
-- (void)slidersChanged:(id)sender {
-    double s = _startSlider.doubleValue, e = _endSlider.doubleValue;
-    if (sender == _startSlider && s >= e - 0.2) { e = MIN(_duration, s + 0.2); _endSlider.doubleValue = e; }
-    if (sender == _endSlider && e <= s + 0.2) { s = MAX(0, e - 0.2); _startSlider.doubleValue = s; }
-    _startLbl.stringValue = LPFormatDuration(s);
-    _endLbl.stringValue = LPFormatDuration(e);
-    _durLbl.stringValue = [NSString stringWithFormat:@"Clip length: %@", LPFormatDuration(MAX(0, e - s))];
-}
-- (void)cancel:(id)s { [_host.window endSheet:_sheet returnCode:NSModalResponseCancel]; }
-- (void)apply:(id)s {
-    double start = _startSlider.doubleValue, end = _endSlider.doubleValue;
-    NSString *path = _path;
-    LPHost *target = _host;
-    [_host.window endSheet:_sheet returnCode:NSModalResponseOK];
-    ExecuteLosslessTrim(target, path, start, end);
-}
-@end
-
-static LPTrimController *activeTrimCtrl;
-
-void LPPresentTrimVideoSheet(LPHost *target, NSString *path) {
-    if (!LPCanReadDiskFile(path) || !LPIsVideoPath(path) || LPIsDemuxedPath(path)) return;
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
-    double dur = CMTimeGetSeconds(asset.duration);
-    if (!isfinite(dur) || dur <= 0.4) {
-        LPRunOnHost(target, ^BOOL { LPToast(@"Video is too short to trim"); return YES; });
-        return;
-    }
-    LPTrimController *ctrl = [LPTrimController new];
-    ctrl.host = target; ctrl.path = path; ctrl.duration = dur;
-    activeTrimCtrl = ctrl;
-
-    NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 196)
-                                                  styleMask:NSWindowStyleMaskTitled
-                                                    backing:NSBackingStoreBuffered defer:NO];
-    ctrl.sheet = sheet;
-    NSView *cv = sheet.contentView;
-
-    NSTextField *hdr = [NSTextField labelWithString:@"Lossless Trim Video"];
-    hdr.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
-    hdr.frame = NSMakeRect(20, 158, 380, 22);
-    [cv addSubview:hdr];
-
-    NSTextField *ls = [NSTextField labelWithString:@"Start:"];
-    ls.frame = NSMakeRect(20, 122, 44, 18); [cv addSubview:ls];
-    NSSlider *ss = [NSSlider sliderWithValue:0 minValue:0 maxValue:dur target:ctrl action:@selector(slidersChanged:)];
-    ss.frame = NSMakeRect(68, 120, 272, 22); ctrl.startSlider = ss; [cv addSubview:ss];
-    NSTextField *sl = [NSTextField labelWithString:@"0:00"];
-    sl.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    sl.alignment = NSTextAlignmentRight; sl.frame = NSMakeRect(346, 122, 54, 18);
-    ctrl.startLbl = sl; [cv addSubview:sl];
-
-    NSTextField *le = [NSTextField labelWithString:@"End:"];
-    le.frame = NSMakeRect(20, 88, 44, 18); [cv addSubview:le];
-    NSSlider *es = [NSSlider sliderWithValue:dur minValue:0 maxValue:dur target:ctrl action:@selector(slidersChanged:)];
-    es.frame = NSMakeRect(68, 86, 272, 22); ctrl.endSlider = es; [cv addSubview:es];
-    NSTextField *el = [NSTextField labelWithString:LPFormatDuration(dur)];
-    el.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    el.alignment = NSTextAlignmentRight; el.frame = NSMakeRect(346, 88, 54, 18);
-    ctrl.endLbl = el; [cv addSubview:el];
-
-    NSTextField *dl = [NSTextField labelWithString:@""];
-    dl.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
-    dl.textColor = NSColor.secondaryLabelColor;
-    dl.frame = NSMakeRect(20, 56, 380, 18); ctrl.durLbl = dl; [cv addSubview:dl];
-
-    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:ctrl action:@selector(cancel:)];
-    cancel.frame = NSMakeRect(228, 14, 80, 28); cancel.keyEquivalent = @"\033"; [cv addSubview:cancel];
-    NSButton *go = [NSButton buttonWithTitle:@"Trim" target:ctrl action:@selector(apply:)];
-    go.frame = NSMakeRect(316, 14, 84, 28); go.keyEquivalent = @"\r";
-    go.bezelColor = NSColor.controlAccentColor; [cv addSubview:go];
-
-    [ctrl slidersChanged:nil];
-    [target.window beginSheet:sheet completionHandler:^(NSModalResponse resp) { activeTrimCtrl = nil; }];
 }

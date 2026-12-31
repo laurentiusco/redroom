@@ -167,9 +167,10 @@ static LPImage *Decode(NSString *path, BOOL full) {
     return result;
 }
 
+LP_DIRECT_MEMBERS
 @interface LPRequest : NSObject
-@property NSBlockOperation *op;
-@property NSMutableArray *callbacks;
+@property (nonatomic) NSBlockOperation *op;
+@property (nonatomic) NSMutableArray *callbacks;
 @end
 @implementation LPRequest
 @end
@@ -188,8 +189,8 @@ static LPImage *Decode(NSString *path, BOOL full) {
 - (instancetype)init {
     if ((self = [super init])) {
         _thumbs = [NSCache new];
-        _thumbs.countLimit = 3000;
-        _thumbs.totalCostLimit = 256 * 1024 * 1024;
+        _thumbs.countLimit = 1500;
+        _thumbs.totalCostLimit = 128 * 1024 * 1024;
         _full = [NSMutableDictionary dictionaryWithCapacity:4];
         _pending = [NSMutableDictionary dictionary];
         _fullQueue = [NSOperationQueue new];

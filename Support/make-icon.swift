@@ -289,7 +289,7 @@ if outPath.hasSuffix(".icns") {
     ]
     var body = Data()
     for (tag, px) in specs {
-        let png = optimizePNG(encodeIndexedPNG(cg: renderIcon(px: px)))
+        let png = optimizePNG(encodeIndexedPNG(cg: renderIcon(px: px), maxColors: px <= 128 ? 80 : 64))
         body.append(contentsOf: tag.utf8)
         var size = UInt32(png.count + 8).bigEndian
         withUnsafeBytes(of: &size) { body.append(contentsOf: $0) }
@@ -302,6 +302,6 @@ if outPath.hasSuffix(".icns") {
     try! icns.write(to: URL(fileURLWithPath: outPath))
 } else {
     let px = CommandLine.arguments.count > 2 ? (Int(CommandLine.arguments[2]) ?? 1024) : 1024
-    let png = optimizePNG(encodeIndexedPNG(cg: renderIcon(px: px)))
+    let png = optimizePNG(encodeIndexedPNG(cg: renderIcon(px: px), maxColors: 128))
     try! png.write(to: URL(fileURLWithPath: outPath))
 }

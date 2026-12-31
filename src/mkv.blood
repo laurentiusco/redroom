@@ -135,6 +135,7 @@ priv fn is_segment_child(id: u64) -> bool {
     id == ID_CLUSTER || id == ID_CHAPTERS || id == ID_ATTACHMENTS || id == ID_TAGS
 }
 
+@overflow(wrap)
 priv fn vint_width(first: u8) -> u64 {
     if first == 0 { return 0 }
     let w: u64 = 1
@@ -147,6 +148,7 @@ priv fn vint_width(first: u8) -> u64 {
 }
 
 // Element ID VINT keeps the leading marker bit (1..4 bytes).
+@overflow(wrap)
 priv fn read_id(data: [u8], mut pos: u64, end: u64) -> Option<u64> {
     if pos >= end { return .None }
     let w = vint_width(data[pos])
@@ -159,6 +161,7 @@ priv fn read_id(data: [u8], mut pos: u64, end: u64) -> Option<u64> {
 
 // Data Size VINT strips the leading marker bit (1..8 bytes).
 // Returns (size, is_unknown_sentinel).
+@overflow(wrap)
 priv fn read_size(data: [u8], mut pos: u64, end: u64) -> Option<(u64, bool)> {
     if pos >= end { return .None }
     let first = data[pos]
@@ -177,6 +180,7 @@ priv fn read_vint_unsigned(data: [u8], mut pos: u64, end: u64) -> Option<u64> {
     .Some(v)
 }
 
+@overflow(wrap)
 priv fn read_vint_signed(data: [u8], mut pos: u64, end: u64) -> Option<i64> {
     if pos >= end { return .None }
     let first = data[pos]
@@ -190,6 +194,7 @@ priv fn read_vint_signed(data: [u8], mut pos: u64, end: u64) -> Option<i64> {
     .Some(val.to_i64() - bias)
 }
 
+@overflow(wrap)
 priv fn read_be_u64(data: [u8], off: u64, len: u64) -> u64 {
     if len == 0 || len > 8 || off + len > data.len() { return 0 }
     let v: u64 = 0
@@ -215,6 +220,7 @@ priv fn read_utf8_trim(data: [u8], off: u64, len: u64) -> str {
     std.bytes.to_str(data[off..(off + actual)]) ?? ""
 }
 
+@overflow(wrap)
 priv fn parse_info(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     let pos = start
     let raw_dur = 0.0
@@ -235,6 +241,7 @@ priv fn parse_info(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_colour(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
     let pos = start
     while pos < end {
@@ -250,6 +257,7 @@ priv fn parse_colour(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_video_elem(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
     let pos = start
     while pos < end {
@@ -265,6 +273,7 @@ priv fn parse_video_elem(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_audio_elem(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
     t.sample_rate = 8000.0
     t.channels = 1
@@ -281,6 +290,7 @@ priv fn parse_audio_elem(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_track_entry(data: [u8], start: u64, end: u64) -> MkvTrack {
     let t = MkvTrack {}
     let pos = start
@@ -307,6 +317,7 @@ priv fn parse_track_entry(data: [u8], start: u64, end: u64) -> MkvTrack {
     t
 }
 
+@overflow(wrap)
 priv fn parse_tracks(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     let pos = start
     while pos < end {
@@ -321,6 +332,7 @@ priv fn parse_tracks(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_cues(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     let pos = start
     while pos < end {
@@ -369,6 +381,7 @@ priv fn parse_cues(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_chapters(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     let pos = start
     while pos < end {
@@ -418,6 +431,7 @@ priv fn parse_chapters(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn parse_seek_head(data: [u8], start: u64, end: u64, mut targets: Vec<(u64, u64)>) {
     let pos = start
     while pos < end {
@@ -443,6 +457,7 @@ priv fn parse_seek_head(data: [u8], start: u64, end: u64, mut targets: Vec<(u64,
     }
 }
 
+@overflow(wrap)
 priv fn mkv_open(data: [u8]) -> Option<MkvDemuxer> {
     let pos: u64 = 0
     let len = data.len()
@@ -528,6 +543,7 @@ priv fn track_default_dur(d: MkvDemuxer, track_num: u64) -> i64 {
     0
 }
 
+@overflow(wrap)
 priv fn decode_block(mut d: MkvDemuxer, data: [u8], start: u64, end: u64, block_dur_ns: i64, is_simple: bool, group_key: bool) {
     let pos = start
     let .Some(track_num) = read_vint_unsigned(data, mut pos, end) else { return }
@@ -615,6 +631,7 @@ priv fn decode_block(mut d: MkvDemuxer, data: [u8], start: u64, end: u64, block_
     }
 }
 
+@overflow(wrap)
 priv fn mkv_next(mut d: MkvDemuxer, data: [u8], mut out: MkvPacket) -> bool {
     loop {
         if d.pending_idx < d.pending.len() {
@@ -696,6 +713,7 @@ priv fn mkv_next(mut d: MkvDemuxer, data: [u8], mut out: MkvPacket) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn mkv_seek(mut d: MkvDemuxer, data: [u8], target_ns: i64) -> i64 {
     d.pending.clear()
     d.pending_idx = 0
@@ -756,76 +774,4 @@ priv fn push_lp_str(mut out: std.bytes.Bytes, s: str) {
     let b: [u8] = s
     out.push_u32_le(b.len().to_u32())
     out.push_bytes(b)
-}
-
-priv fn encode_mkv_info(d: MkvDemuxer) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_u64_le(d.duration_ns.to_u64())
-    out.push_u64_le(d.timestamp_scale)
-    out.push_u32_le(d.tracks.len().to_u32())
-    out.push_u32_le(d.cues.len().to_u32())
-    for t in d.tracks {
-        out.push_u64_le(t.number)
-        out.push_byte(t.kind)
-        out.push_byte(if t.is_default { 1 } else { 0 })
-        out.push_u16_le(0)
-        out.push_u32_le(t.width)
-        out.push_u32_le(t.height)
-        out.push_u32_le(t.display_width)
-        out.push_u32_le(t.display_height)
-        out.push_u32_le(t.channels)
-        out.push_u32_le(t.bit_depth)
-        out.push_u64_le(t.sample_rate.to_bits())
-        out.push_u64_le(t.codec_delay_ns)
-        out.push_u64_le(t.default_duration_ns)
-        out.push_u64_le(t.codec_private_off)
-        out.push_u64_le(t.codec_private_len)
-        out.push_u32_le(t.color_primaries)
-        out.push_u32_le(t.color_transfer)
-        out.push_u32_le(t.color_matrix)
-        out.push_u32_le(t.color_range)
-        push_lp_str(mut out, t.codec_id)
-        push_lp_str(mut out, t.language)
-        push_lp_str(mut out, t.name)
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
-@export("redroom_mkv_open")
-pub fn mkv_open_ffi(data: [u8]) -> u64 {
-    let .Some(demux) = mkv_open(data) else { return 0 }
-    let .Ok(handle) = std.hot.try_box_new(move demux) else { return 0 }
-    handle
-}
-
-@export("redroom_mkv_info")
-pub fn mkv_info_ffi(handle: u64, mut out: [u8]) -> u64 {
-    let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return 0 }
-    let packed = encode_mkv_info(d)
-    let _ = std.hot.try_box_put(handle, move d)
-    if packed.len() <= out.len() {
-        for i in 0..packed.len() { out[i] = packed[i] }
-    }
-    packed.len()
-}
-
-@export("redroom_mkv_next")
-pub fn mkv_next_ffi(handle: u64, data: [u8], mut pkt: MkvPacket) -> bool {
-    let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return false }
-    let ok = mkv_next(mut d, data, mut pkt)
-    let _ = std.hot.try_box_put(handle, move d)
-    ok
-}
-
-@export("redroom_mkv_seek")
-pub fn mkv_seek_ffi(handle: u64, data: [u8], target_ns: i64) -> i64 {
-    let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return 0 }
-    let actual = mkv_seek(mut d, data, target_ns)
-    let _ = std.hot.try_box_put(handle, move d)
-    actual
-}
-
-@export("redroom_mkv_drop")
-pub fn mkv_drop_ffi(handle: u64) {
-    let _ = std.hot.try_box_drop<MkvDemuxer>(handle)
 }

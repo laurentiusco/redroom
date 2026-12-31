@@ -7,7 +7,7 @@ trap 'rm -rf "$temp"' EXIT
 cp -R macos src "$temp/"
 cp Tests/Smoke.m "$temp/macos/"
 sed -i '' 's/"redroom_run"/"redroom_smoke"/; s/"redroom_trash"/"redroom_test_trash"/' "$temp/src/platform.blood"
-sed 's/"macos\/App.m"/"macos\/Smoke.m", "macos\/App.m"/' package.blood > "$temp/package.blood"
+sed 's/"macos\/Unity.m"/"macos\/Smoke.m", "macos\/Unity.m"/' package.blood > "$temp/package.blood"
 mkdir -p "$temp/photos/Trip" "$temp/photos/.hidden" "$temp/photos/Test.app/Contents"
 sips -s format png Support/AppIcon.icns --out "$temp/photos/photo10.png" >/dev/null
 cd "$temp"

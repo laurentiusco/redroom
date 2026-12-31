@@ -1,10 +1,11 @@
 #import "Window.h"
 
+LP_DIRECT_MEMBERS
 @interface LPThumb : NSImageView
-@property NSString *path;
-@property id pendingToken;
-@property (weak) LPHost *owner;
-@property NSTextField *badge;
+@property (nonatomic) NSString *path;
+@property (nonatomic) id pendingToken;
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic) NSTextField *badge;
 @end
 @implementation LPThumb
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -62,8 +63,8 @@
         column.width = frame.size.width;
         [self addTableColumn:column];
         self.headerView = nil;
-        self.delegate = self;
-        self.dataSource = self;
+        self.delegate = (id)self;
+        self.dataSource = (id)self;
         self.style = NSTableViewStylePlain;
         self.intercellSpacing = NSMakeSize(0, 5);
         self.floatsGroupRows = YES;

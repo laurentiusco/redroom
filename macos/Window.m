@@ -100,6 +100,11 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
     return button;
 }
 
+LP_DIRECT_MEMBERS
+@interface LPPane ()
+- (instancetype)initWithFrame:(NSRect)frame owner:(LPHost *)owner;
+@end
+
 @implementation LPPane {
     NSButton *_clearSearch;
     NSImageView *_searchIcon;
@@ -238,7 +243,7 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
         field.font = [NSFont systemFontOfSize:13];
         field.textColor = NSColor.whiteColor;
         field.placeholderString = @"Filter photos…";
-        field.delegate = self;
+        field.delegate = (id)self;
         [bar addSubview:field];
         NSTextField *cnt = [NSTextField labelWithString:@""];
         cnt.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
@@ -631,7 +636,7 @@ static NSViewController *Controller(NSView *view) {
     self.window.contentMinSize = NSMakeSize(640, 420);
     self.window.styleMask |= NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
     [self.window setContentSize:NSMakeSize(1280, 840)];
-    self.window.delegate = self;
+    self.window.delegate = (id)self;
     self.window.releasedWhenClosed = NO;
     self.window.acceptsMouseMovedEvents = YES;
     [self.window registerForDraggedTypes:@[NSPasteboardTypeFileURL]];

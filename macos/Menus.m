@@ -41,7 +41,7 @@ void redroom_menu(TEXT(parent), TEXT(name), TEXT(label), TEXT(key)) {
         item.submenu = sub;
         if ([identifier isEqual:@"services"]) NSApp.servicesMenu = sub;
         if ([identifier isEqual:@"window"]) NSApp.windowsMenu = sub;
-        if ([identifier isEqual:@"photos"]) sub.delegate = appDelegate;
+        if ([identifier isEqual:@"photos"]) sub.delegate = (id)appDelegate;
         return;
     }
     NSMenuItem *item = Command(title, command, STRING(key), appDelegate);
@@ -76,7 +76,7 @@ void redroom_tool(TEXT(name), TEXT(label), TEXT(symbol)) {
 @implementation LPHost (Menus)
 - (void)attachToolbar {
     NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"RedroomToolbar"];
-    toolbar.delegate = self;
+    toolbar.delegate = (id)self;
     toolbar.displayMode = NSToolbarDisplayModeIconOnly;
     self.window.toolbar = toolbar;
     LPUpdateToolbarForContext(self);
@@ -117,20 +117,14 @@ void LPUpdateToolbarForContext(LPHost *target) {
     BOOL showShare    = hasPhoto && !isStream;
     BOOL showInfo     = hasPhoto && !isStream;
 
-    NSDictionary<NSString *, NSNumber *> *vis = @{
-        @"grid": @(showGrid),
-        @"zoomOut": @(showZoom),
-        @"zoom": @(showZoom),
-        @"zoomIn": @(showZoom),
-        @"togglePiP": @(showPiP),
-        @"airplayCast": @(showAirPlay),
-        @"compress": @(showCompress),
-        @"play": @(showPlay),
-        @"share": @(showShare),
-        @"info": @(showInfo),
+    const struct { const char *k; BOOL show; } vis[] = {
+        {"grid", showGrid}, {"zoomOut", showZoom}, {"zoom", showZoom}, {"zoomIn", showZoom},
+        {"togglePiP", showPiP}, {"airplayCast", showAirPlay}, {"compress", showCompress},
+        {"play", showPlay}, {"share", showShare}, {"info", showInfo},
     };
-    for (NSString *key in vis) {
-        BOOL show = vis[key].boolValue;
+    for (size_t i = 0; i < sizeof(vis) / sizeof(vis[0]); i++) {
+        NSString *key = LPS(vis[i].k);
+        BOOL show = vis[i].show;
         NSToolbarItem *item = target.toolbarItems[key];
         if (@available(macOS 15.0, *)) {
             if (item && item.hidden != !show) item.hidden = !show;
@@ -140,7 +134,7 @@ void LPUpdateToolbarForContext(LPHost *target) {
     }
     NSButton *airBtn = target.buttons[@"airplayCast"];
     if (airBtn) {
-        airBtn.image = LPSymbol(isAudio ? @"airplayaudio" : @"airplayvideo");
+        airBtn.image = LPSymbol(LPS(isAudio ? "airplayaudio" : "airplayvideo"));
     }
 }
 
@@ -206,15 +200,15 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
     for (NSMenuItem *item in appDelegate.menus[@"duration"].itemArray) item.state = [item.identifier isEqual:duration];
 }
 
-static void AddItemObj(NSMenu *menu, LPHost *target, id obj, NSString *title, NSString *name, NSString *symbol) {
-    NSMenuItem *item = Command(title, name, @"", target);
-    item.image = LPSymbol(symbol);
+static __attribute__((noinline)) void AddItemObj(NSMenu *menu, LPHost *target, id obj, NSString *title, const char *name, const char *symbol) {
+    NSMenuItem *item = Command(title, LPS(name), @"", target);
+    item.image = LPSymbol(LPS(symbol));
     item.representedObject = obj;
     [menu addItem:item];
 }
 
-static void AddItem(NSMenu *menu, LPHost *target, NSString *path, NSString *title, NSString *name, NSString *symbol) {
-    AddItemObj(menu, target, path, title, name, symbol);
+static __attribute__((noinline)) void AddItemC(NSMenu *menu, LPHost *target, id obj, const char *title, const char *name, const char *symbol) {
+    AddItemObj(menu, target, obj, LPS(title), name, symbol);
 }
 
 static void AddSeparator(NSMenu *menu) {
@@ -245,39 +239,39 @@ NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths) {
     AddSeparator(menu);
 
     if (imgs >= 2 && imgs <= 4)
-        AddItemObj(menu, target, paths, @"Compare Side by Side", @"compare", @"rectangle.split.2x1");
+        AddItemC(menu, target, paths, "Compare Side by Side", "compare", "rectangle.split.2x1");
     if (imgs > 0)
         AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Convert / Resize %lu Images…", (unsigned long)imgs],
-                   @"convert", @"arrow.triangle.2.circlepath");
+                   "convert", "arrow.triangle.2.circlepath");
     if (imgs + vids > 0)
         AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Compress %lu Items to Size…", (unsigned long)(imgs + vids)],
-                   @"compress", @"arrow.down.right.and.arrow.up.left");
+                   "compress", "arrow.down.right.and.arrow.up.left");
     if (rot > 0) {
         AddSeparator(menu);
-        AddItemObj(menu, target, paths, @"Rotate Left", @"left", @"rotate.left");
-        AddItemObj(menu, target, paths, @"Rotate Right", @"right", @"rotate.right");
-        AddItemObj(menu, target, paths, @"Flip Horizontal", @"flipH", @"arrow.left.and.right.righttriangle.left.righttriangle.right");
-        AddItemObj(menu, target, paths, @"Flip Vertical", @"flipV", @"arrow.up.and.down.righttriangle.up.righttriangle.down");
+        AddItemC(menu, target, paths, "Rotate Left", "left", "rotate.left");
+        AddItemC(menu, target, paths, "Rotate Right", "right", "rotate.right");
+        AddItemC(menu, target, paths, "Flip Horizontal", "flipH", "arrow.left.and.right.righttriangle.left.righttriangle.right");
+        AddItemC(menu, target, paths, "Flip Vertical", "flipV", "arrow.up.and.down.righttriangle.up.righttriangle.down");
     }
-    if (strip > 0) AddItemObj(menu, target, paths, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
-    if (phFav > 0) AddItemObj(menu, target, paths, @"Toggle Favorite", @"favorite", @"heart");
+    if (strip > 0) AddItemC(menu, target, paths, "Strip EXIF & GPS", "stripMeta", "location.slash");
+    if (phFav > 0) AddItemC(menu, target, paths, "Toggle Favorite", "favorite", "heart");
 
     AddSeparator(menu);
     if (modDisk >= 2)
-        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Batch Rename %lu Files…", (unsigned long)modDisk], @"rename", @"pencil");
+        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Batch Rename %lu Files…", (unsigned long)modDisk], "rename", "pencil");
     if (readDisk > 0) {
-        AddItemObj(menu, target, paths, @"Copy Paths", @"copyPath", @"doc.on.clipboard");
-        AddItemObj(menu, target, paths, @"Copy to Folder…", @"copyTo", @"folder.badge.plus");
+        AddItemC(menu, target, paths, "Copy Paths", "copyPath", "doc.on.clipboard");
+        AddItemC(menu, target, paths, "Copy to Folder…", "copyTo", "folder.badge.plus");
     }
-    if (modDisk > 0) AddItemObj(menu, target, paths, @"Move to Folder…", @"moveTo", @"folder.badge.gearshape");
-    AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Share %lu Items", (unsigned long)n], @"share", @"square.and.arrow.up");
+    if (modDisk > 0) AddItemC(menu, target, paths, "Move to Folder…", "moveTo", "folder.badge.gearshape");
+    AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Share %lu Items", (unsigned long)n], "share", "square.and.arrow.up");
 
     if (modDisk > 0 || phDel > 0) {
         AddSeparator(menu);
         NSString *delTitle = (phDel > 0 && modDisk == 0)
             ? [NSString stringWithFormat:@"Delete %lu Items from Photos", (unsigned long)phDel]
             : [NSString stringWithFormat:@"Move %lu Items to Trash", (unsigned long)(modDisk + phDel)];
-        AddItemObj(menu, target, paths, delTitle, @"trash", @"trash");
+        AddItemObj(menu, target, paths, delTitle, "trash", "trash");
     }
     return menu;
 }
@@ -296,49 +290,49 @@ NSMenu *LPContextMenu(NSString *path) {
     BOOL isSVG = LPIsSVGPath(path);
     if (!isPhotos && !LPCanReadDiskFile(path)) return nil;
     NSMenu *menu = [NSMenu new];
-    AddItem(menu, target, path, @"Copy", @"copy", @"doc.on.doc");
-    if (!isPhotos) AddItem(menu, target, path, @"Copy Path", @"copyPath", @"link");
+    AddItemC(menu, target, path, "Copy", "copy", "doc.on.doc");
+    if (!isPhotos) AddItemC(menu, target, path, "Copy Path", "copyPath", "link");
     if (!isMedia) {
-        AddItem(menu, target, path, @"Copy Text (OCR)", @"ocr", @"text.viewfinder");
-        AddItem(menu, target, path, @"Copy Subject (No Background)", @"copySubject", @"person.crop.rectangle");
+        AddItemC(menu, target, path, "Copy Text (OCR)", "ocr", "text.viewfinder");
+        AddItemC(menu, target, path, "Copy Subject (No Background)", "copySubject", "person.crop.rectangle");
     }
 
     if (isPhotos) {
         if (LPPhotoCanFavorite(path)) {
             BOOL fav = LPPhotoIsFavorite(path);
-            AddItem(menu, target, path, fav ? @"Unfavorite" : @"Favorite", @"favorite", fav ? @"heart.slash" : @"heart");
+            AddItemC(menu, target, path, fav ? "Unfavorite" : "Favorite", "favorite", fav ? "heart.slash" : "heart");
         }
         if (!isMedia) {
             AddSeparator(menu);
-            if (LPCanCropPath(path)) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
-            AddItem(menu, target, path, @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
-            AddItem(menu, target, path, @"Compress to Size…", @"compress", @"arrow.down.right.and.arrow.up.left");
+            if (LPCanCropPath(path)) AddItemC(menu, target, path, "Crop…", "crop", "crop");
+            AddItemC(menu, target, path, "Convert / Resize…", "convert", "arrow.triangle.2.circlepath");
+            AddItemC(menu, target, path, "Compress to Size…", "compress", "arrow.down.right.and.arrow.up.left");
         } else if (isVideo) {
             AddSeparator(menu);
-            AddItem(menu, target, path, @"Compress to Size…", @"compress", @"arrow.down.right.and.arrow.up.left");
+            AddItemC(menu, target, path, "Compress to Size…", "compress", "arrow.down.right.and.arrow.up.left");
         }
         if (LPPhotoCanDelete(path)) {
             AddSeparator(menu);
-            AddItem(menu, target, path, @"Delete from Photos", @"trash", @"trash");
+            AddItemC(menu, target, path, "Delete from Photos", "trash", "trash");
         }
         return menu;
     }
 
     AddSeparator(menu);
-    AddItem(menu, target, path, @"Show in Finder", @"reveal", @"folder");
+    AddItemC(menu, target, path, "Show in Finder", "reveal", "folder");
     NSURL *url = [NSURL fileURLWithPath:path];
     NSMenu *apps = [NSMenu new];
     for (NSURL *app in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
         if ([app isEqual:NSBundle.mainBundle.bundleURL]) continue;
-        NSMenuItem *item = Command(app.lastPathComponent.stringByDeletingPathExtension, @"openWith", @"", target);
+        NSMenuItem *item = Command(app.lastPathComponent.stringByDeletingPathExtension, LPS("openWith"), @"", target);
         item.representedObject = @[url, app];
         item.image = [NSWorkspace.sharedWorkspace iconForFile:app.path];
         item.image.size = NSMakeSize(16, 16);
         [apps addItem:item];
     }
     if (apps.numberOfItems > 0) {
-        NSMenuItem *open = [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""];
-        open.image = LPSymbol(@"arrow.up.forward.app");
+        NSMenuItem *open = [menu addItemWithTitle:LPS("Open With") action:NULL keyEquivalent:@""];
+        open.image = LPSymbol(LPS("arrow.up.forward.app"));
         open.submenu = apps;
     }
 
@@ -349,36 +343,36 @@ NSMenu *LPContextMenu(NSString *path) {
 
     AddSeparator(menu);
     if (canRotate) {
-        AddItem(menu, target, path, @"Rotate Left", @"left", @"rotate.left");
-        AddItem(menu, target, path, @"Rotate Right", @"right", @"rotate.right");
-        AddItem(menu, target, path, @"Flip Horizontal", @"flipH", @"arrow.left.and.right.righttriangle.left.righttriangle.right");
-        AddItem(menu, target, path, @"Flip Vertical", @"flipV", @"arrow.up.and.down.righttriangle.up.righttriangle.down");
+        AddItemC(menu, target, path, "Rotate Left", "left", "rotate.left");
+        AddItemC(menu, target, path, "Rotate Right", "right", "rotate.right");
+        AddItemC(menu, target, path, "Flip Horizontal", "flipH", "arrow.left.and.right.righttriangle.left.righttriangle.right");
+        AddItemC(menu, target, path, "Flip Vertical", "flipV", "arrow.up.and.down.righttriangle.up.righttriangle.down");
     }
-    if (canCrop) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
+    if (canCrop) AddItemC(menu, target, path, "Crop…", "crop", "crop");
     if (!isAudio && (!isVideo || !LPIsDemuxedPath(path)))
-        AddItem(menu, target, path, isVideo ? @"Export Video…" : @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
+        AddItemC(menu, target, path, isVideo ? "Export Video…" : "Convert / Resize…", "convert", "arrow.triangle.2.circlepath");
     if (!isAudio)
-        AddItem(menu, target, path, @"Compress to Size…", @"compress", @"arrow.down.right.and.arrow.up.left");
+        AddItemC(menu, target, path, "Compress to Size…", "compress", "arrow.down.right.and.arrow.up.left");
     if (isVideo && LPIsDemuxedPath(path))
-        AddItem(menu, target, path, @"Remux to MP4 (Lossless)", @"remuxMP4", @"film.stack");
-    if (canStrip) AddItem(menu, target, path, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
+        AddItemC(menu, target, path, "Remux to MP4 (Lossless)", "remuxMP4", "film.stack");
+    if (canStrip) AddItemC(menu, target, path, "Strip EXIF & GPS", "stripMeta", "location.slash");
     if (isVideo) {
-        AddItem(menu, target, path, @"Save Video Frame…", @"grabFrame", @"camera.aperture");
-        AddItem(menu, target, path, @"Trim Video…", @"trimVideo", @"scissors");
+        AddItemC(menu, target, path, "Save Video Frame…", "grabFrame", "camera.aperture");
+        AddItemC(menu, target, path, "Trim Video…", "trimVideo", "scissors");
     }
     if (isMedia) {
-        AddItem(menu, target, path, @"AirPlay / Cast…", @"airplayCast", @"airplayvideo");
+        AddItemC(menu, target, path, "AirPlay / Cast…", "airplayCast", "airplayvideo");
     }
 
     AddSeparator(menu);
-    if (canModify) AddItem(menu, target, path, @"Rename…", @"rename", @"pencil");
-    AddItem(menu, target, path, @"Copy to Folder…", @"copyTo", @"folder.badge.plus");
-    if (canModify) AddItem(menu, target, path, @"Move to Folder…", @"moveTo", @"folder.badge.gearshape");
-    if (!isMedia && !isSVG) AddItem(menu, target, path, @"Set as Wallpaper", @"wallpaper", @"desktopcomputer");
+    if (canModify) AddItemC(menu, target, path, "Rename…", "rename", "pencil");
+    AddItemC(menu, target, path, "Copy to Folder…", "copyTo", "folder.badge.plus");
+    if (canModify) AddItemC(menu, target, path, "Move to Folder…", "moveTo", "folder.badge.gearshape");
+    if (!isMedia && !isSVG) AddItemC(menu, target, path, "Set as Wallpaper", "wallpaper", "desktopcomputer");
 
     if (canModify) {
         AddSeparator(menu);
-        AddItem(menu, target, path, @"Move to Trash", @"trash", @"trash");
+        AddItemC(menu, target, path, "Move to Trash", "trash", "trash");
     }
     return menu;
 }
@@ -399,14 +393,14 @@ static void PromptRename(LPHost *target, NSString *path) {
         if (!nextName.length || [nextName isEqual:oldName] || [nextName containsString:@"/"]) return;
         NSString *newPath = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:nextName];
         if ([NSFileManager.defaultManager fileExistsAtPath:newPath]) {
-            LPRunOnHost(target, ^BOOL { LPToast(@"A file with that name already exists"); return YES; });
+            LPRunOnHost(target, ^BOOL { LPToastC("A file with that name already exists"); return YES; });
             return;
         }
         if ([NSFileManager.defaultManager moveItemAtPath:path toPath:newPath error:nil]) {
             [target dispatchData:@"renamed" data:LPEncodePaths(@[path, newPath]) number:0];
             LPRunOnHost(target, ^BOOL { LPToast([@"Renamed to " stringByAppendingString:nextName]); return YES; });
         } else {
-            LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t rename file"); return YES; });
+            LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t rename file"); return YES; });
         }
     }];
     // Pre-select filename stem (leaving extension intact) for fast typing.
@@ -433,36 +427,42 @@ static void PrintPhoto(LPHost *target, NSString *path) {
     [op runOperationModalForWindow:target.window delegate:nil didRunSelector:NULL contextInfo:NULL];
 }
 
+static __attribute__((noinline)) BOOL SliceEq(const uint8_t *b, size_t n, const char *s) {
+    return strlen(s) == n && memcmp(b, s, n) == 0;
+}
+
 void redroom_action(TEXT(action), TEXT(file)) {
     LPHost *target = host;
-    NSString *command = STRING(action);
     NSArray<NSString *> *paths = LPDecodePaths(file, fileLength);
     NSString *path = paths.firstObject ?: @"";
     BOOL isPhotos = LPIsPhotoURI(path);
     NSURL *url = (path.length && !isPhotos) ? [NSURL fileURLWithPath:path] : nil;
+    LPVideoHostView *vh = target.pane.canvas.videoHost;
+#define CMD(s) SliceEq(action, actionLength, s)
 
-    if ([command isEqual:@"clearRecentMenu"]) [appDelegate.menus[@"recent"] removeAllItems];
-    else if ([command isEqual:@"selectAll"]) [target selectAllPhotos];
-    else if ([command isEqual:@"newWindow"]) {
+    if (CMD("clearRecentMenu")) [appDelegate.menus[@"recent"] removeAllItems];
+    else if (CMD("selectAll")) [target selectAllPhotos];
+    else if (CMD("newWindow")) {
         uint64_t h = redroom_new_viewer();
         if (h) [appDelegate spawnWindowWithHandle:h ownsHandle:YES cascade:YES];
-    } else if ([command isEqual:@"openPanel"]) {
+    } else if (CMD("openPanel")) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.canChooseFiles = panel.canChooseDirectories = panel.allowsMultipleSelection = YES;
         NSMutableArray<UTType *> *types = [@[UTTypeImage, UTTypeMovie, UTTypeAudio] mutableCopy];
-        for (NSString *ext in @[@"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv", @"ogg", @"opus", @"oga", @"flac"]) {
-            UTType *t = [UTType typeWithFilenameExtension:ext];
+        static const char *const exts[] = {"mkv", "webm", "ts", "m2ts", "avi", "flv", "ogg", "opus", "oga", "flac"};
+        for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+            UTType *t = [UTType typeWithFilenameExtension:LPS(exts[i])];
             if (t) [types addObject:t];
         }
         panel.allowedContentTypes = types;
         [panel beginSheetModalForWindow:target.window completionHandler:^(NSModalResponse response) {
             if (response == NSModalResponseOK) [target openURLs:panel.URLs];
         }];
-    } else if ([command isEqual:@"openURL"]) {
+    } else if (CMD("openURL")) {
         LPPresentOpenURLSheet(target);
-    } else if ([command isEqual:@"setDefaultViewer"]) {
+    } else if (CMD("setDefaultViewer")) {
         LPPresentDefaultViewerPrompt(target, NO);
-    } else if ([command isEqual:@"autoSidebar"]) {
+    } else if (CMD("autoSidebar")) {
         BOOL show = [path isEqual:@"1"];
         target.openedSingleFile = !show;
         if (!target.pane.gridVisible) {
@@ -470,46 +470,34 @@ void redroom_action(TEXT(action), TEXT(file)) {
                 ? [NSUserDefaults.standardUserDefaults boolForKey:@"sidebarCollapsed"]
                 : YES;
         }
-    } else if ([command isEqual:@"floatTop"]) {
+    } else if (CMD("floatTop")) {
         BOOL next = (target.window.level != NSFloatingWindowLevel);
         target.window.level = next ? NSFloatingWindowLevel : NSNormalWindowLevel;
         appDelegate.commands[@"floatTop"].state = next;
-        LPToast(next ? @"Window floating on top" : @"Float on top off");
-    } else if ([command isEqual:@"autoPlayNext"]) {
+        LPToastC(next ? "Window floating on top" : "Float on top off");
+    } else if (CMD("autoPlayNext")) {
         BOOL next = ![NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"];
         [NSUserDefaults.standardUserDefaults setBool:next forKey:@"autoPlayNext"];
         appDelegate.commands[@"autoPlayNext"].state = next;
-        LPToast(next ? @"Auto-play next on" : @"Auto-play next off");
-    } else if ([command isEqual:@"airplayCast"]) {
-        [target.pane.canvas.videoHost triggerAirPlayOrRemux];
-    } else if ([command isEqual:@"togglePiP"]) {
-        [target.pane.canvas.videoHost togglePictureInPicture];
-    } else if ([command isEqual:@"abLoop"]) {
-        [target.pane.canvas.videoHost cycleABLoop];
-    } else if ([command isEqual:@"videoAspect"]) {
-        [target.pane.canvas.videoHost cycleAspectRatio];
-    } else if ([command isEqual:@"videoRotate"]) {
-        [target.pane.canvas.videoHost rotatePreview90];
-    } else if ([command isEqual:@"fitVideoWindow"]) {
-        [target.pane.canvas.videoHost fitWindowToVideo];
-    } else if ([command isEqual:@"prevChapter"]) {
-        [target.pane.canvas.videoHost jumpChapter:-1];
-    } else if ([command isEqual:@"nextChapter"]) {
-        [target.pane.canvas.videoHost jumpChapter:1];
-    } else if ([command isEqual:@"subDelayMinus"]) {
-        [target.pane.canvas.videoHost adjustSubtitleDelay:-0.25];
-    } else if ([command isEqual:@"subDelayPlus"]) {
-        [target.pane.canvas.videoHost adjustSubtitleDelay:0.25];
-    } else if ([command isEqual:@"subSize"]) {
-        [target.pane.canvas.videoHost cycleSubtitleSize];
-    } else if ([command isEqual:@"remuxMP4"]) {
-        LPRemuxToMP4(target, path);
-    } else if ([command isEqual:@"sidebar"]) {
+        LPToastC(next ? "Auto-play next on" : "Auto-play next off");
+    } else if (CMD("airplayCast")) [vh triggerAirPlayOrRemux];
+    else if (CMD("togglePiP")) [vh togglePictureInPicture];
+    else if (CMD("abLoop")) [vh cycleABLoop];
+    else if (CMD("videoAspect")) [vh cycleAspectRatio];
+    else if (CMD("videoRotate")) [vh rotatePreview90];
+    else if (CMD("fitVideoWindow")) [vh fitWindowToVideo];
+    else if (CMD("prevChapter")) [vh jumpChapter:-1];
+    else if (CMD("nextChapter")) [vh jumpChapter:1];
+    else if (CMD("subDelayMinus")) [vh adjustSubtitleDelay:-0.25];
+    else if (CMD("subDelayPlus")) [vh adjustSubtitleDelay:0.25];
+    else if (CMD("subSize")) [vh cycleSubtitleSize];
+    else if (CMD("remuxMP4")) LPRemuxToMP4(target, path);
+    else if (CMD("sidebar")) {
         [target.split toggleSidebar:nil];
         if (!target.openedSingleFile) {
             [NSUserDefaults.standardUserDefaults setBool:target.sidebar.collapsed forKey:@"sidebarCollapsed"];
         }
-    } else if ([command isEqual:@"grid"]) {
+    } else if (CMD("grid")) {
         BOOL on = [path isEqual:@"1"];
         [target.pane endCrop];
         [target.pane endCompare];
@@ -520,59 +508,52 @@ void redroom_action(TEXT(action), TEXT(file)) {
             target.sidebar.collapsed = target.sidebarWasCollapsedBeforeGrid;
         }
         [target.pane setGridMode:on];
-    } else if ([command isEqual:@"search"]) {
+    } else if (CMD("search")) {
         [target.pane setSearchMode:!target.pane.searchVisible];
-    } else if ([command isEqual:@"clearFilter"]) {
+    } else if (CMD("clearFilter")) {
         target.pane.searchField.stringValue = @"";
         target.pane.searchCount.stringValue = @"";
         if (target.pane.searchVisible) [target.pane setSearchMode:NO];
-    } else if ([command isEqual:@"filterCount"]) {
+    } else if (CMD("filterCount")) {
         target.pane.searchCount.stringValue = path;
         target.pane.needsLayout = YES;
-    } else if ([command isEqual:@"bg"]) {
+    } else if (CMD("bg")) {
         [target.pane applyBackground:path];
-    } else if ([command isEqual:@"hud"]) {
+    } else if (CMD("hud")) {
         target.pane.hudVisible = [path isEqual:@"1"];
         [target.pane setHudText:target.pane.hud.stringValue];
-    } else if ([command isEqual:@"lockZoom"]) {
+    } else if (CMD("lockZoom")) {
         target.pane.canvas.zoomLocked = [path isEqual:@"1"];
-    } else if ([command isEqual:@"fullscreen"] ||
-             ([command isEqual:@"exitFullscreen"] && (target.window.styleMask & NSWindowStyleMaskFullScreen)))
+    } else if (CMD("fullscreen") ||
+             (CMD("exitFullscreen") && (target.window.styleMask & NSWindowStyleMaskFullScreen)))
         [target.window toggleFullScreen:nil];
-    else if ([command isEqual:@"reveal"] && url) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
-    else if ([command isEqual:@"copyPath"]) {
+    else if (CMD("reveal") && url) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+    else if (CMD("copyPath")) {
         NSMutableArray<NSString *> *diskPaths = [NSMutableArray array];
         for (NSString *p in paths) if (!LPIsPhotoURI(p)) [diskPaths addObject:p];
         if (!diskPaths.count) return;
         NSPasteboard *pb = NSPasteboard.generalPasteboard;
         [pb clearContents];
         [pb setString:[diskPaths componentsJoinedByString:@"\n"] forType:NSPasteboardTypeString];
-        LPToast(diskPaths.count == 1 ? @"Copied path" : [NSString stringWithFormat:@"Copied %lu paths", (unsigned long)diskPaths.count]);
-    } else if ([command isEqual:@"ocr"]) {
-        LPOcrImage(target, path);
-    } else if ([command isEqual:@"copySubject"]) {
-        LPCopySubject(target, path);
-    } else if ([command isEqual:@"stripMeta"]) {
-        LPStripMetadataPaths(target, paths);
-    } else if ([command isEqual:@"crop"]) {
+        LPToast(diskPaths.count == 1 ? LPS("Copied path") : [NSString stringWithFormat:@"Copied %lu paths", (unsigned long)diskPaths.count]);
+    } else if (CMD("ocr")) LPOcrImage(target, path);
+    else if (CMD("copySubject")) LPCopySubject(target, path);
+    else if (CMD("stripMeta")) LPStripMetadataPaths(target, paths);
+    else if (CMD("crop")) {
         if (!target.pane.gridVisible && LPCanCropPath(path)) [target.pane beginCrop:path];
-    } else if ([command isEqual:@"compare"]) {
+    } else if (CMD("compare")) {
         [target.pane beginCompare:paths.count > 1 ? paths : [target selectedPaths]];
-    } else if ([command isEqual:@"convert"]) {
-        LPPresentConvertSheet(target, paths);
-    } else if ([command isEqual:@"compress"]) {
-        LPPresentCompressSheet(target, paths);
-    } else if ([command isEqual:@"wallpaper"]) {
-        LPSetWallpaper(target, path);
-    } else if ([command isEqual:@"grabFrame"]) {
-        LPGrabVideoFrame(target, path);
-    } else if ([command isEqual:@"trimVideo"]) {
-        if (target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly) {
-            [target.pane.canvas.videoHost toggleTrimMode];
-        } else {
-            LPPresentTrimVideoSheet(target, path);
+    } else if (CMD("convert")) LPPresentConvertSheet(target, paths);
+    else if (CMD("compress")) LPPresentCompressSheet(target, paths);
+    else if (CMD("wallpaper")) LPSetWallpaper(target, path);
+    else if (CMD("grabFrame")) LPGrabVideoFrame(target, path);
+    else if (CMD("trimVideo")) {
+        if (!vh.playingVideo && path.length && LPIsVideoPath(path)) {
+            [target.pane setGridMode:NO];
+            [target.pane.canvas showVideo:path];
         }
-    } else if ([command isEqual:@"copy"]) {
+        if (vh.playingVideo && !vh.isAudioOnly) [vh toggleTrimMode];
+    } else if (CMD("copy")) {
         if (isPhotos) { LPPhotoCopy(path); return; }
         NSMutableArray<NSURL *> *urls = [NSMutableArray array];
         for (NSString *p in paths) if (!LPIsPhotoURI(p)) [urls addObject:[NSURL fileURLWithPath:p]];
@@ -584,8 +565,8 @@ void redroom_action(TEXT(action), TEXT(file)) {
             NSData *tiff = [target.images cached:path full:YES].image.TIFFRepresentation;
             if (tiff) [pb setData:tiff forType:NSPasteboardTypeTIFF];
         }
-        LPToast(@"Copied");
-    } else if ([command isEqual:@"share"]) {
+        LPToastC("Copied");
+    } else if (CMD("share")) {
         NSButton *button = target.buttons[@"share"];
         if (isPhotos) {
             if (paths.count > 1) LPPhotoShareMany(paths, button);
@@ -597,34 +578,33 @@ void redroom_action(TEXT(action), TEXT(file)) {
         if (!urls.count) return;
         NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:urls];
         [picker showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
-    } else if ([command isEqual:@"deletePhoto"] && isPhotos) {
-        LPPhotoDelete(path);
-    } else if ([command isEqual:@"deletePhotos"] && paths.count) {
-        LPPhotoDeleteMany(paths);
-    } else if ([command isEqual:@"favorite"] && isPhotos) {
+    } else if (CMD("deletePhoto") && isPhotos) LPPhotoDelete(path);
+    else if (CMD("deletePhotos") && paths.count) LPPhotoDeleteMany(paths);
+    else if (CMD("favorite") && isPhotos) {
         if (paths.count > 1) LPPhotoToggleFavoriteMany(paths);
         else LPPhotoToggleFavorite(path);
-    } else if ([command isEqual:@"rename"] && !isPhotos) {
+    } else if (CMD("rename") && !isPhotos) {
         if (paths.count > 1) LPPresentBatchRenameSheet(target, paths);
         else PromptRename(target, path);
-    } else if ([command isEqual:@"copyTo"]) {
-        LPTransferPathsToFolder(target, paths, NO);
-    } else if ([command isEqual:@"moveTo"]) {
-        LPTransferPathsToFolder(target, paths, YES);
-    } else if ([command isEqual:@"print"]) {
-        PrintPhoto(target, path);
-    } else if ([command hasPrefix:@"zoom"] || [command isEqual:@"fit"] || command.integerValue > 0) {
-        if (target.pane.compareVisible) {
-            [target.pane.compareView adjustZoom:command];
-            return;
+    } else if (CMD("copyTo")) LPTransferPathsToFolder(target, paths, NO);
+    else if (CMD("moveTo")) LPTransferPathsToFolder(target, paths, YES);
+    else if (CMD("print")) PrintPhoto(target, path);
+    else {
+        NSString *command = STRING(action);
+        if ([command hasPrefix:@"zoom"] || CMD("fit") || command.integerValue > 0) {
+            if (target.pane.compareVisible) {
+                [target.pane.compareView adjustZoom:command];
+                return;
+            }
+            if (target.pane.gridVisible) {
+                if (CMD("zoomIn")) [target.pane.grid scaleTiles:1.18];
+                else if (CMD("zoomOut")) [target.pane.grid scaleTiles:1.0 / 1.18];
+                else if (CMD("fit")) { target.pane.grid.itemSize = 168; [target.pane.grid scaleTiles:1.0]; }
+                return;
+            }
+            [target.pane.canvas adjust:command.integerValue ? @"percent" : command amount:command.integerValue event:nil];
+            if (CMD("fit")) LPToastC("Fit");
         }
-        if (target.pane.gridVisible) {
-            if ([command isEqual:@"zoomIn"]) [target.pane.grid scaleTiles:1.18];
-            else if ([command isEqual:@"zoomOut"]) [target.pane.grid scaleTiles:1.0 / 1.18];
-            else if ([command isEqual:@"fit"]) { target.pane.grid.itemSize = 168; [target.pane.grid scaleTiles:1.0]; }
-            return;
-        }
-        [target.pane.canvas adjust:command.integerValue ? @"percent" : command amount:command.integerValue event:nil];
-        if ([command isEqual:@"fit"]) LPToast(@"Fit");
     }
+#undef CMD
 }

@@ -25,6 +25,7 @@ priv struct Metadata {
     west: bool = false
 }
 
+@overflow(wrap)
 priv fn read_lp_str(data: [u8], mut pos: u64) -> Option<str> {
     if pos + 4 > data.len() { return .None }
     let len = std.bytes.load_u32_le(data, pos).to_u64()
@@ -115,10 +116,12 @@ priv fn exposure(meta: Metadata) -> str {
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 
+@overflow(wrap)
 priv fn ascii_lower(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 
+@overflow(wrap)
 priv fn starts_with_ci(text: [u8], prefix: [u8]) -> bool {
     if prefix.len() > text.len() { return false }
     for i in 0..prefix.len() {

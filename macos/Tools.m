@@ -183,13 +183,13 @@ static BOOL WriteCGImageToURL(CGImageRef cg, NSURL *dstURL, NSString *uti, doubl
 
 void LPOcrImage(LPHost *target, NSString *path) {
     if (!path.length || LPIsVideoPath(path)) return;
-    LPRunOnHost(target, ^BOOL { LPToast(@"Recognizing text…"); return YES; });
+    LPRunOnHost(target, ^BOOL { LPToastC("Recognizing text…"); return YES; });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             CGImageRef cg = LoadUprightCGImage(path, 2.0, nil, nil);
             if (!cg) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t read image"); return YES; });
+                    LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t read image"); return YES; });
                 });
                 return;
             }
@@ -209,7 +209,7 @@ void LPOcrImage(LPHost *target, NSString *path) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 LPRunOnHost(target, ^BOOL {
                     if (!lines.count) {
-                        LPToast(@"No text found");
+                        LPToastC("No text found");
                         return YES;
                     }
                     NSString *joined = [lines componentsJoinedByString:@"\n"];
@@ -227,7 +227,7 @@ void LPOcrImage(LPHost *target, NSString *path) {
 
 void LPCopySubject(LPHost *target, NSString *path) {
     if (!path.length || LPIsVideoPath(path)) return;
-    LPRunOnHost(target, ^BOOL { LPToast(@"Lifting subject…"); return YES; });
+    LPRunOnHost(target, ^BOOL { LPToastC("Lifting subject…"); return YES; });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             CGImageRef cg = LoadUprightCGImage(path, 2.0, nil, nil);
@@ -248,7 +248,7 @@ void LPCopySubject(LPHost *target, NSString *path) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 LPRunOnHost(target, ^BOOL {
                     if (!pngData.length) {
-                        LPToast(@"No foreground subject found");
+                        LPToastC("No foreground subject found");
                         return YES;
                     }
                     NSPasteboard *pb = NSPasteboard.generalPasteboard;
@@ -256,7 +256,7 @@ void LPCopySubject(LPHost *target, NSString *path) {
                     [pb setData:pngData forType:NSPasteboardTypePNG];
                     NSImage *img = [[NSImage alloc] initWithData:pngData];
                     if (img.TIFFRepresentation) [pb setData:img.TIFFRepresentation forType:NSPasteboardTypeTIFF];
-                    LPToast(@"Copied subject (transparent PNG)");
+                    LPToastC("Copied subject (transparent PNG)");
                     return YES;
                 });
             });
@@ -326,7 +326,7 @@ void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths) {
     NSMutableArray<NSString *> *eligible = [NSMutableArray array];
     for (NSString *p in paths) if (LPCanStripPath(p)) [eligible addObject:p];
     if (!eligible.count) {
-        LPRunOnHost(target, ^BOOL { LPToast(@"No writable image files to strip"); return YES; });
+        LPRunOnHost(target, ^BOOL { LPToastC("No writable image files to strip"); return YES; });
         return;
     }
     if (eligible.count == 1) {
@@ -336,7 +336,7 @@ void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths) {
         BOOL ok = StripMetadataSingleFile(url);
         if (ok && backup) {
             [target dispatchData:@"backup" data:LPEncodePaths(@[p, backup, @"Undo Strip Metadata"]) number:0];
-            LPRunOnHost(target, ^BOOL { LPToast(@"Stripped EXIF & GPS  ·  ⌘Z to undo"); return YES; });
+            LPRunOnHost(target, ^BOOL { LPToastC("Stripped EXIF & GPS  ·  ⌘Z to undo"); return YES; });
         } else {
             if (backup) [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
             LPRunOnHost(target, ^BOOL { LPToast(ok ? @"Stripped EXIF & GPS" : @"Couldn’t strip metadata"); return YES; });
@@ -420,6 +420,15 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
     LPCropDragTL, LPCropDragTR, LPCropDragBL, LPCropDragBR,
     LPCropDragL, LPCropDragR, LPCropDragT, LPCropDragB,
 };
+
+LP_DIRECT_MEMBERS
+@interface LPCropView ()
+- (NSRect)computeImageRect;
+- (NSRect)cropViewRect;
+- (void)updateDimLabel;
+- (LPCropDrag)hitTestHandle:(NSPoint)pt;
+- (CGImageRef)createCroppedCGImage CF_RETURNS_RETAINED;
+@end
 
 @implementation LPCropView {
     NSImage *_displayImage;
@@ -726,10 +735,10 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
     LPHost *target = _owner;
     if (ok && backup) {
         [target dispatchData:@"backup" data:LPEncodePaths(@[_path, backup, @"Undo Crop"]) number:0];
-        LPRunOnHost(target, ^BOOL { LPToast(@"Cropped  ·  ⌘Z to undo"); return YES; });
+        LPRunOnHost(target, ^BOOL { LPToastC("Cropped  ·  ⌘Z to undo"); return YES; });
     } else {
         if (backup) [fm removeItemAtPath:backup error:nil];
-        LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t save crop"); return YES; });
+        LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t save crop"); return YES; });
     }
     if (_onFinish) _onFinish(ok);
 }
@@ -769,11 +778,17 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
 
 #pragma mark - Synchronized Side-by-Side Compare View
 
+LP_DIRECT_MEMBERS
 @interface LPCompareTile : NSScrollView
-@property NSImageView *imgView;
-@property NSTextField *badge;
-@property NSString *path;
-@property (copy) void (^onSync)(LPCompareTile *sender, CGFloat mag, NSPoint normCenter);
+@property (nonatomic) NSImageView *imgView;
+@property (nonatomic) NSTextField *badge;
+@property (nonatomic) NSString *path;
+@property (nonatomic, copy) void (^onSync)(LPCompareTile *sender, CGFloat mag, NSPoint normCenter);
+- (void)fitImage;
+- (NSPoint)currentNormCenter;
+- (void)scrollToNormCenter:(NSPoint)nc;
+- (void)applySyncMag:(CGFloat)mag normCenter:(NSPoint)nc;
+- (void)notifySync;
 @end
 
 @implementation LPCompareTile {
@@ -1027,19 +1042,21 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
 
 #pragma mark - Multi-Core Convert / Resize / Export Sheet
 
+LP_DIRECT_MEMBERS
 @interface LPConvertController : NSObject
-@property (weak) LPHost *host;
-@property NSArray<NSString *> *paths;
-@property NSWindow *sheet;
-@property NSPopUpButton *formatPop;
-@property NSSlider *qualitySlider;
-@property NSTextField *qualityLabel;
-@property NSPopUpButton *resizePop;
-@property NSButton *stripCheck;
-@property NSButton *removeBgCheck;
-@property NSPopUpButton *destPop;
-@property NSURL *chosenFolder;
-@property BOOL hasVideoOnly;
+@property (nonatomic, weak) LPHost *host;
+@property (nonatomic) NSArray<NSString *> *paths;
+@property (nonatomic) NSWindow *sheet;
+@property (nonatomic) NSPopUpButton *formatPop;
+@property (nonatomic) NSSlider *qualitySlider;
+@property (nonatomic) NSTextField *qualityLabel;
+@property (nonatomic) NSPopUpButton *resizePop;
+@property (nonatomic) NSButton *stripCheck;
+@property (nonatomic) NSButton *removeBgCheck;
+@property (nonatomic) NSPopUpButton *destPop;
+@property (nonatomic) NSURL *chosenFolder;
+@property (nonatomic) BOOL hasVideoOnly;
+- (void)convertSingleVideo:(NSString *)path fmtIdx:(NSInteger)fmtIdx outFolder:(NSURL *)outFolder target:(LPHost *)target;
 @end
 
 @implementation LPConvertController
@@ -1180,7 +1197,7 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
                     LPToast([NSString stringWithFormat:@"Converted %d %@ in %.1fs", n, n == 1 ? @"image" : @"images", elapsed]);
                     [target dispatch:@"changed" value:@"" number:0];
                 } else {
-                    LPToast(@"Couldn’t convert selected items");
+                    LPToastC("Couldn’t convert selected items");
                 }
                 return YES;
             });
@@ -1190,7 +1207,7 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
 
 - (void)convertSingleVideo:(NSString *)path fmtIdx:(NSInteger)fmtIdx outFolder:(NSURL *)outFolder target:(LPHost *)target {
     if (LPIsPhotoURI(path) || LPIsMKVPath(path)) {
-        LPRunOnHost(target, ^BOOL { LPToast(@"Video export supports MP4/MOV/M4V files on disk"); return YES; });
+        LPRunOnHost(target, ^BOOL { LPToastC("Video export supports MP4/MOV/M4V files on disk"); return YES; });
         return;
     }
     NSURL *src = [NSURL fileURLWithPath:path];
@@ -1198,7 +1215,7 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
     NSString *stem = path.lastPathComponent.stringByDeletingPathExtension;
     if (fmtIdx == 2) {
         // Animated GIF export (up to 10s at 12fps, max 480px)
-        LPRunOnHost(target, ^BOOL { LPToast(@"Exporting animated GIF…"); return YES; });
+        LPRunOnHost(target, ^BOOL { LPToastC("Exporting animated GIF…"); return YES; });
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 AVURLAsset *asset = [AVURLAsset URLAssetWithURL:src options:nil];
@@ -1244,10 +1261,10 @@ typedef NS_ENUM(NSInteger, LPCropDrag) {
     NSURL *dst = UniqueOutURL(dir, [NSString stringWithFormat:@"%@.%@", stem, ext]);
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:src options:nil];
     AVAssetExportSession *exp = [AVAssetExportSession exportSessionWithAsset:asset presetName:preset];
-    if (!exp) { LPRunOnHost(target, ^BOOL { LPToast(@"Couldn’t export video"); return YES; }); return; }
+    if (!exp) { LPRunOnHost(target, ^BOOL { LPToastC("Couldn’t export video"); return YES; }); return; }
     exp.outputURL = dst;
     exp.outputFileType = ftype;
-    LPRunOnHost(target, ^BOOL { LPToast(@"Exporting video…"); return YES; });
+    LPRunOnHost(target, ^BOOL { LPToastC("Exporting video…"); return YES; });
     [exp exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
@@ -1368,14 +1385,17 @@ void LPPresentConvertSheet(LPHost *target, NSArray<NSString *> *paths) {
 
 #pragma mark - Batch Rename Sheet
 
-@interface LPBatchRenameController : NSObject <NSTextFieldDelegate>
-@property (weak) LPHost *host;
-@property NSArray<NSString *> *paths;
-@property NSWindow *sheet;
-@property NSSegmentedControl *modeSeg;
-@property NSTextField *fieldA, *fieldB, *labelA, *labelB;
-@property NSTextField *previewLabel;
-@property NSButton *applyBtn;
+LP_DIRECT_MEMBERS
+@interface LPBatchRenameController : NSObject
+@property (nonatomic, weak) LPHost *host;
+@property (nonatomic) NSArray<NSString *> *paths;
+@property (nonatomic) NSWindow *sheet;
+@property (nonatomic) NSSegmentedControl *modeSeg;
+@property (nonatomic) NSTextField *fieldA, *fieldB, *labelA, *labelB;
+@property (nonatomic) NSTextField *previewLabel;
+@property (nonatomic) NSButton *applyBtn;
+- (NSArray<NSString *> *)computeNewNames;
+- (void)updatePreview;
 @end
 
 @implementation LPBatchRenameController
@@ -1525,13 +1545,13 @@ void LPPresentBatchRenameSheet(LPHost *target, NSArray<NSString *> *paths) {
     la.alignment = NSTextAlignmentRight; la.frame = NSMakeRect(20, 218, 92, 18);
     ctrl.labelA = la; [cv addSubview:la];
     NSTextField *fa = [[NSTextField alloc] initWithFrame:NSMakeRect(120, 215, 320, 24)];
-    fa.delegate = ctrl; ctrl.fieldA = fa; [cv addSubview:fa];
+    fa.delegate = (id)ctrl; ctrl.fieldA = fa; [cv addSubview:fa];
 
     NSTextField *lb = [NSTextField labelWithString:@"Start At:"];
     lb.alignment = NSTextAlignmentRight; lb.frame = NSMakeRect(20, 184, 92, 18);
     ctrl.labelB = lb; [cv addSubview:lb];
     NSTextField *fb = [[NSTextField alloc] initWithFrame:NSMakeRect(120, 181, 320, 24)];
-    fb.delegate = ctrl; ctrl.fieldB = fb; [cv addSubview:fb];
+    fb.delegate = (id)ctrl; ctrl.fieldB = fb; [cv addSubview:fb];
 
     NSBox *box = [[NSBox alloc] initWithFrame:NSMakeRect(20, 52, 420, 118)];
     box.title = @"Preview";
@@ -1635,17 +1655,27 @@ BOOL LPCompressImageToTarget(NSString *srcPath, NSURL *dstURL, NSString *uti, ui
         double loQ = (scaleRound == 0) ? 0.45 : (scaleRound < 4 ? 0.35 : 0.12);
         NSData *loData = EncodeCGImageData(current, uti, loQ, props, stripMeta);
         if (loData.length > 0 && loData.length <= targetBytes) {
-            // Binary search for highest quality fitting strictly under targetBytes.
+            // Secant-guided binary search for highest quality fitting strictly under targetBytes,
+            // stopping early once within 95% of budget (~2x fewer encodes).
             double lo = loQ, hiQ = 0.94;
+            double loSz = (double)loData.length, hiSz = (double)(hi.length ?: targetBytes * 2);
             bestData = loData;
-            for (int it = 0; it < 7; it++) {
+            uint64_t sweetSpot = (uint64_t)((double)targetBytes * 0.95);
+            for (int it = 0; it < 6 && bestData.length < sweetSpot; it++) {
                 double mid = 0.5 * (lo + hiQ);
+                if (it < 2 && hiSz > loSz + 512.0) {
+                    double frac = ((double)targetBytes - loSz) / (hiSz - loSz);
+                    double est = lo + (hiQ - lo) * MAX(0.15, MIN(0.85, frac));
+                    mid = 0.5 * (mid + est);
+                }
                 NSData *d = EncodeCGImageData(current, uti, mid, props, stripMeta);
                 if (d.length > 0 && d.length <= targetBytes) {
                     bestData = d;
                     lo = mid;
+                    loSz = (double)d.length;
                 } else {
                     hiQ = mid;
+                    if (d.length > 0) hiSz = (double)d.length;
                 }
             }
             break;
@@ -1889,26 +1919,29 @@ BOOL LPCompressVideoToTarget(NSString *srcPath, NSURL *dstURL, uint64_t targetBy
     return ok;
 }
 
-@interface LPCompressController : NSObject <NSTextFieldDelegate>
-@property (weak) LPHost *host;
-@property NSArray<NSString *> *paths;
-@property NSWindow *sheet;
-@property NSSegmentedControl *presetSeg;
-@property NSTextField *sizeField;
-@property NSPopUpButton *unitPop;
-@property NSPopUpButton *formatPop;
-@property NSButton *optCheck;
-@property NSPopUpButton *destPop;
-@property NSTextField *planLabel;
-@property NSURL *chosenFolder;
-@property BOOL anyVideo;
-@property BOOL anyImage;
+LP_DIRECT_MEMBERS
+@interface LPCompressController : NSObject
+@property (nonatomic, weak) LPHost *host;
+@property (nonatomic) NSArray<NSString *> *paths;
+@property (nonatomic) NSWindow *sheet;
+@property (nonatomic) NSSegmentedControl *presetSeg;
+@property (nonatomic) NSTextField *sizeField;
+@property (nonatomic) NSPopUpButton *unitPop;
+@property (nonatomic) NSPopUpButton *formatPop;
+@property (nonatomic) NSButton *optCheck;
+@property (nonatomic) NSPopUpButton *destPop;
+@property (nonatomic) NSTextField *planLabel;
+@property (nonatomic) NSURL *chosenFolder;
+@property (nonatomic) BOOL anyVideo;
+@property (nonatomic) BOOL anyImage;
 // Probed metadata for single-file live plan preview
-@property uint64_t singleSrcBytes;
-@property double singleDur;
-@property uint32_t singleW, singleH;
-@property BOOL singleRotated;
-@property BOOL singleHasAudio;
+@property (nonatomic) uint64_t singleSrcBytes;
+@property (nonatomic) double singleDur;
+@property (nonatomic) uint32_t singleW, singleH;
+@property (nonatomic) BOOL singleRotated;
+@property (nonatomic) BOOL singleHasAudio;
+- (uint64_t)currentTargetBytes;
+- (void)updatePlanPreview;
 @end
 
 @implementation LPCompressController
@@ -2161,7 +2194,7 @@ BOOL LPCompressVideoToTarget(NSString *srcPath, NSURL *dstURL, uint64_t targetBy
                     }
                     [target dispatch:@"changed" value:@"" number:0];
                 } else {
-                    LPToast(@"Couldn’t compress selected items");
+                    LPToastC("Couldn’t compress selected items");
                 }
                 return YES;
             });
@@ -2273,7 +2306,7 @@ void LPPresentCompressSheet(LPHost *target, NSArray<NSString *> *paths) {
     NSTextField *sizeField = [[NSTextField alloc] initWithFrame:NSMakeRect(114, 166, 108, 24)];
     sizeField.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
     sizeField.alignment = NSTextAlignmentRight;
-    sizeField.delegate = ctrl;
+    sizeField.delegate = (id)ctrl;
     ctrl.sizeField = sizeField;
     [cv addSubview:sizeField];
 
@@ -2339,9 +2372,10 @@ static NSArray<UTType *> *LPPhotoDefaultTypes(void) {
     NSMutableSet<NSString *> *ids = [NSMutableSet setWithArray:@[
         UTTypeJPEG.identifier, UTTypePNG.identifier, UTTypeHEIC.identifier, UTTypeHEIF.identifier,
         UTTypeGIF.identifier, UTTypeTIFF.identifier, UTTypeBMP.identifier, UTTypeWebP.identifier,
-        UTTypeSVG.identifier, @"public.avif", @"public.jpeg-xl", @"public.jpeg-2000",
-        @"com.adobe.raw-image", @"public.camera-raw-image",
+        UTTypeSVG.identifier,
     ]];
+    static const char *const extra[] = {"public.avif", "public.jpeg-xl", "public.jpeg-2000", "com.adobe.raw-image", "public.camera-raw-image"};
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) [ids addObject:LPS(extra[i])];
     NSArray<NSString *> *supported = CFBridgingRelease(CGImageSourceCopyTypeIdentifiers());
     for (NSString *tid in supported) {
         UTType *t = [UTType typeWithIdentifier:tid];
@@ -2356,17 +2390,18 @@ static NSArray<UTType *> *LPPhotoDefaultTypes(void) {
 }
 
 static NSArray<UTType *> *LPVideoDefaultTypes(void) {
-    NSMutableSet<UTType *> *types = [NSMutableSet set];
-    for (NSString *tid in @[
-        UTTypeMPEG4Movie.identifier, UTTypeQuickTimeMovie.identifier, @"com.apple.m4v-video",
-        @"public.mpeg", @"public.mpeg-2-transport-stream", @"public.avi",
-        @"org.matroska.mkv", @"org.webmproject.webm", @"com.adobe.flash-video",
-    ]) {
-        UTType *t = [UTType typeWithIdentifier:tid];
+    NSMutableSet<UTType *> *types = [NSMutableSet setWithObjects:UTTypeMPEG4Movie, UTTypeQuickTimeMovie, nil];
+    static const char *const tids[] = {
+        "com.apple.m4v-video", "public.mpeg", "public.mpeg-2-transport-stream", "public.avi",
+        "org.matroska.mkv", "org.webmproject.webm", "com.adobe.flash-video",
+    };
+    for (size_t i = 0; i < sizeof(tids) / sizeof(tids[0]); i++) {
+        UTType *t = [UTType typeWithIdentifier:LPS(tids[i])];
         if (t) [types addObject:t];
     }
-    for (NSString *ext in @[@"mp4", @"mov", @"m4v", @"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv"]) {
-        UTType *t = [UTType typeWithFilenameExtension:ext];
+    static const char *const exts[] = {"mp4", "mov", "m4v", "mkv", "webm", "ts", "m2ts", "avi", "flv"};
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        UTType *t = [UTType typeWithFilenameExtension:LPS(exts[i])];
         if (t) [types addObject:t];
     }
     return types.allObjects;
@@ -2404,7 +2439,7 @@ static void LPApplyDefaultViewer(LPHost *target, BOOL photos, BOOL videos) {
                 NSString *what = (photos && videos) ? @"photo & video" : (photos ? @"photo" : @"video");
                 LPToast([NSString stringWithFormat:@"Redroom is now your default %@ viewer", what]);
             } else {
-                LPToast(@"Couldn’t update default file associations");
+                LPToastC("Couldn’t update default file associations");
             }
             return YES;
         });

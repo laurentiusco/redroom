@@ -3,12 +3,13 @@
 
 @class LPHost;
 
-@interface LPSidebar : NSTableView <NSTableViewDelegate, NSTableViewDataSource>
-@property (weak) LPHost *owner;
-@property NSTextField *footer;
-@property LPImages *images;
-@property NSMutableArray *rows;
-@property (readonly) NSUInteger photoCount;
+LP_DIRECT_MEMBERS
+@interface LPSidebar : NSTableView
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic) NSTextField *footer;
+@property (nonatomic) LPImages *images;
+@property (nonatomic) NSMutableArray *rows;
+@property (nonatomic, readonly) NSUInteger photoCount;
 - (void)resetRows;
 - (void)addGroup:(NSString *)title count:(uint64_t)count;
 - (void)addPhoto:(NSString *)path;
@@ -18,11 +19,12 @@
 - (void)syncSelection:(NSIndexSet *)indices;
 @end
 
-@interface LPGridView : NSScrollView <NSCollectionViewDataSource, NSCollectionViewDelegateFlowLayout>
-@property (weak) LPHost *owner;
-@property LPImages *images;
-@property CGFloat itemSize;
-@property NSInteger selectedIndex;
+LP_DIRECT_MEMBERS
+@interface LPGridView : NSScrollView
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic) LPImages *images;
+@property (nonatomic) CGFloat itemSize;
+@property (nonatomic) NSInteger selectedIndex;
 - (void)reloadFromRows:(NSArray *)rows photoCount:(NSUInteger)count;
 - (void)reloadPhoto:(NSString *)path;
 - (void)selectPhoto:(NSUInteger)index;
@@ -31,53 +33,57 @@
 - (void)scaleTiles:(CGFloat)factor;
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPCropView : NSView
-@property (weak) LPHost *owner;
-@property NSString *path;
-@property CGImageRef sourceCG;
-@property (copy) void (^onFinish)(BOOL changed);
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic) NSString *path;
+@property (nonatomic) CGImageRef sourceCG;
+@property (nonatomic, copy) void (^onFinish)(BOOL changed);
 - (void)beginForPath:(NSString *)path image:(NSImage *)image;
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPCompareView : NSView
-@property (weak) LPHost *owner;
-@property (readonly) BOOL active;
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic, readonly) BOOL active;
 - (void)showPaths:(NSArray<NSString *> *)paths images:(LPImages *)images;
 - (void)closeCompare;
 - (void)adjustZoom:(NSString *)command;
 @end
 
+LP_DIRECT_MEMBERS
 @interface LPHistogramView : NSView
 - (void)updateWithBins:(NSData *)bins;
 @end
 
-@interface LPPane : NSView <NSTextFieldDelegate>
-@property (weak) LPHost *owner;
-@property LPCanvas *canvas;
-@property LPGridView *grid;
-@property LPCropView *cropOverlay;
-@property LPCompareView *compareView;
-@property NSView *bulkBar;
-@property NSTextField *bulkLabel;
-@property NSView *empty;
-@property NSProgressIndicator *progress;
-@property NSTextField *toast;
-@property NSTextField *hud;
-@property NSView *hudPill;
-@property NSView *searchBar;
-@property NSTextField *searchField;
-@property NSTextField *searchCount;
-@property NSButton *liveBadge;
-@property NSButton *previous, *next;
-@property NSTimer *hideToast, *hideArrows;
-@property BOOL playing;
-@property BOOL arrowsVisible;
-@property BOOL gridVisible;
-@property BOOL hudVisible;
-@property BOOL searchVisible;
-@property BOOL cropVisible;
-@property BOOL compareVisible;
-@property NSString *backgroundMode;
+LP_DIRECT_MEMBERS
+@interface LPPane : NSView
+@property (nonatomic, weak) LPHost *owner;
+@property (nonatomic) LPCanvas *canvas;
+@property (nonatomic) LPGridView *grid;
+@property (nonatomic) LPCropView *cropOverlay;
+@property (nonatomic) LPCompareView *compareView;
+@property (nonatomic) NSView *bulkBar;
+@property (nonatomic) NSTextField *bulkLabel;
+@property (nonatomic) NSView *empty;
+@property (nonatomic) NSProgressIndicator *progress;
+@property (nonatomic) NSTextField *toast;
+@property (nonatomic) NSTextField *hud;
+@property (nonatomic) NSView *hudPill;
+@property (nonatomic) NSView *searchBar;
+@property (nonatomic) NSTextField *searchField;
+@property (nonatomic) NSTextField *searchCount;
+@property (nonatomic) NSButton *liveBadge;
+@property (nonatomic) NSButton *previous, *next;
+@property (nonatomic) NSTimer *hideToast, *hideArrows;
+@property (nonatomic) BOOL playing;
+@property (nonatomic) BOOL arrowsVisible;
+@property (nonatomic) BOOL gridVisible;
+@property (nonatomic) BOOL hudVisible;
+@property (nonatomic) BOOL searchVisible;
+@property (nonatomic) BOOL cropVisible;
+@property (nonatomic) BOOL compareVisible;
+@property (nonatomic) NSString *backgroundMode;
 - (void)updateArrows:(NSInteger)index count:(NSInteger)count;
 - (void)setGridMode:(BOOL)enabled;
 - (void)setSearchMode:(BOOL)visible;
@@ -91,35 +97,38 @@
 - (void)endCompare;
 @end
 
-@interface LPHost : NSObject <NSWindowDelegate, NSToolbarDelegate>
-@property uint64_t handle;
-@property NSWindow *window;
-@property NSSplitViewController *split;
-@property NSSplitViewItem *sidebar, *inspector;
-@property NSTextView *info;
-@property LPHistogramView *histogram;
-@property LPSidebar *table;
-@property LPPane *pane;
-@property LPImages *images;
-@property NSString *subtitle;
-@property NSString *current;
-@property NSMutableIndexSet *selectedIndices;
-@property NSInteger selectionAnchor;
-@property NSMutableArray<NSString *> *order;
-@property NSMutableDictionary<NSString *, NSButton *> *buttons;
-@property NSMutableDictionary<NSString *, NSToolbarItem *> *toolbarItems;
-@property NSTimer *timer;
-@property FSEventStreamRef watchStream;
-@property id photoObserver;
-@property BOOL sidebarWasCollapsedBeforeGrid;
-@property BOOL openedSingleFile;
-@property BOOL ownsHandle;
+LP_DIRECT_MEMBERS
+@interface LPHost : NSObject {
+@public
+    _Atomic int64_t _scanGen;
+}
+@property (nonatomic) uint64_t handle;
+@property (nonatomic) NSWindow *window;
+@property (nonatomic) NSSplitViewController *split;
+@property (nonatomic) NSSplitViewItem *sidebar, *inspector;
+@property (nonatomic) NSTextView *info;
+@property (nonatomic) LPHistogramView *histogram;
+@property (nonatomic) LPSidebar *table;
+@property (nonatomic) LPPane *pane;
+@property (nonatomic) LPImages *images;
+@property (nonatomic) NSString *subtitle;
+@property (nonatomic) NSString *current;
+@property (nonatomic) NSMutableIndexSet *selectedIndices;
+@property (nonatomic) NSInteger selectionAnchor;
+@property (nonatomic) NSMutableArray<NSString *> *order;
+@property (nonatomic) NSMutableDictionary<NSString *, NSButton *> *buttons;
+@property (nonatomic) NSMutableDictionary<NSString *, NSToolbarItem *> *toolbarItems;
+@property (nonatomic) NSTimer *timer;
+@property (nonatomic) FSEventStreamRef watchStream;
+@property (nonatomic) id photoObserver;
+@property (nonatomic) BOOL sidebarWasCollapsedBeforeGrid;
+@property (nonatomic) BOOL openedSingleFile;
+@property (nonatomic) BOOL ownsHandle;
 - (void)prepareWindow:(BOOL)buildMenus;
 - (BOOL)dispatch:(NSString *)command value:(NSString *)value number:(int64_t)number;
 - (BOOL)dispatchData:(NSString *)command data:(NSData *)data number:(int64_t)number;
 - (void)openURLs:(NSArray<NSURL *> *)urls;
 - (void)stopWatch;
-- (void)send:(id)sender;
 - (NSArray<NSString *> *)selectedPaths;
 - (void)setSingleSelection:(NSUInteger)index;
 - (void)modifySelectionAt:(NSUInteger)index modifiers:(NSEventModifierFlags)flags;
@@ -128,19 +137,29 @@
 - (void)syncSelectionUI;
 @end
 
+@interface LPHost (Actions)
+- (void)send:(id)sender;
+@end
+
+LP_DIRECT_MEMBERS
 @interface LPHost (Window)
 - (void)buildWindow;
 @end
+LP_DIRECT_MEMBERS
 @interface LPHost (Menus)
 - (void)attachToolbar;
 @end
 
-@interface LPApp : NSObject <NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate>
-@property NSMutableArray<LPHost *> *windows;
-@property (weak) LPHost *active;
-@property NSMutableDictionary<NSString *, NSMenu *> *menus;
-@property NSMutableDictionary<NSString *, NSMenuItem *> *commands;
+LP_DIRECT_MEMBERS
+@interface LPApp : NSObject
+@property (nonatomic) NSMutableArray<LPHost *> *windows;
+@property (nonatomic, weak) LPHost *active;
+@property (nonatomic) NSMutableDictionary<NSString *, NSMenu *> *menus;
+@property (nonatomic) NSMutableDictionary<NSString *, NSMenuItem *> *commands;
 - (LPHost *)spawnWindowWithHandle:(uint64_t)handle ownsHandle:(BOOL)owns cascade:(BOOL)cascade;
+@end
+
+@interface LPApp (Actions)
 - (void)send:(id)sender;
 @end
 
@@ -166,6 +185,5 @@ void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL mo
 void LPPresentDefaultViewerPrompt(LPHost *target, BOOL automatic);
 void LPUpdateToolbarForContext(LPHost *target);
 void LPGrabVideoFrame(LPHost *target, NSString *path);
-void LPPresentTrimVideoSheet(LPHost *target, NSString *path);
 void LPRemuxToMP4(LPHost *target, NSString *path);
 void LPPresentOpenURLSheet(LPHost *target);

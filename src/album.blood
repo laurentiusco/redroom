@@ -44,6 +44,7 @@ pub struct Album {
     index: u64 = 0
 }
 
+@overflow(wrap)
 priv fn last_slash(bytes: [u8], end: u64) -> Option<u64> {
     let i = end
     while i > 0 {
@@ -53,6 +54,7 @@ priv fn last_slash(bytes: [u8], end: u64) -> Option<u64> {
     .None
 }
 
+@overflow(wrap)
 priv fn file_name_start(bytes: [u8]) -> u64 {
     let end = bytes.len()
     while end > 1 && bytes[end - 1] == '/' { end -= 1 }
@@ -137,6 +139,7 @@ priv fn folder_title(path: str, root: str) -> str {
     file_name(path)
 }
 
+@overflow(wrap)
 priv fn ascii_rank(c: u8) -> u8 {
     if c == ' ' { return 1 }
     if c == '_' { return 2 }
@@ -151,6 +154,7 @@ priv fn ascii_rank(c: u8) -> u8 {
 // Fast ASCII natural sort matching Finder's localizedStandardCompare order.
 // Falls back to Mac.compare for non-ASCII names, rare punctuation, or exact
 // case/leading-zero ties so results match Finder without FFI overhead.
+@overflow(wrap)
 priv fn compare_natural(a: [u8], b: [u8]) -> Ordering needs { Mac } {
     if std.bytes.eq(a, b) { return .Equal }
     if !std.bytes.is_ascii(a) || !std.bytes.is_ascii(b) {
@@ -203,6 +207,7 @@ priv fn compare_natural(a: [u8], b: [u8]) -> Ordering needs { Mac } {
     .Equal
 }
 
+@overflow(wrap)
 priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
     let n = std.num.min(a.len(), b.len())
     for i in 0..n {
@@ -273,6 +278,7 @@ priv fn compare_photos(a: Photo, b: Photo, order: Sort, photos_lib: bool, descen
 }
 
 // Binary scan stream: u32 count, then (f64 created, f64 modified, u32 len, utf8 path)*.
+@overflow(wrap)
 priv fn decode_photos(data: [u8]) -> Option<Vec<Photo>> {
     if data.len() < 4 { return .None }
     let count = std.bytes.load_u32_le(data, 0).to_u64()
@@ -300,6 +306,7 @@ priv fn folder_less(a: Folder, b: Folder, reverse: bool) -> bool needs { Mac } {
     if reverse { ord == .Greater } else { ord == .Less }
 }
 
+@overflow(wrap)
 priv fn sift_folder(mut groups: Vec<Folder>, start_root: u64, end: u64, reverse: bool) needs { Mac } {
     let root = start_root
     while true {
@@ -328,6 +335,7 @@ priv fn sort_folders(mut groups: Vec<Folder>, reverse: bool) needs { Mac } {
     }
 }
 
+@overflow(wrap)
 priv fn contains_ci(haystack: [u8], needle: [u8]) -> bool {
     if needle.is_empty() { return true }
     if needle.len() > haystack.len() { return false }

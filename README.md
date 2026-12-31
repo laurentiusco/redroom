@@ -4,12 +4,12 @@
 
 # Redroom
 
-**A 816 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
+**A 676 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
 
 Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, compress a 400 MB screen recording under 10 MB on-device, cast over AirPlay, or browse your Apple Photos library.<br />
 Signed, Apple notarized, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.8.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.8.1 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
@@ -21,7 +21,7 @@ Redroom opens photos, videos, and audio straight from disk and stays out of your
 
 For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, AirPlay casting (with instant lossless MP4 remux for MKV/TS/AVI/FLV), Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, HLS network streams, and on-device Compress to Target Size (`⇧⌥⌘E`) so a 400 MB screen recording or iPhone clip fits under 8 MB, 10 MB, 25 MB, or 100 MB for Discord, Slack, or email without uploading private footage or wrestling with HandBrake.
 
-The signed, Apple-notarized `Redroom.app` bundle is 816 KB (392 KB zipped).
+The signed, Apple-notarized `Redroom.app` bundle is 676 KB (344 KB zipped).
 
 ## Why Redroom
 
@@ -42,7 +42,7 @@ The signed, Apple-notarized `Redroom.app` bundle is 816 KB (392 KB zipped).
 | AirPlay casting (including 1-click lossless remux for MKV/TS/AVI/FLV) | Yes | No | MP4/MOV only | No |
 | Picture-in-Picture (`⌃⌘P`), Float-on-Top (`⌃⌘T`), 200% boost | Yes | No | PiP & Float | Partial |
 | Chapters, SRT/VTT/ASS subtitles with sync & size, A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
-| Signed & notarized bundle size | **816 KB** | System app | System app | ~120 MB+ |
+| Signed & notarized bundle size | **676 KB** | System app | System app | ~120 MB+ |
 
 Redroom talks directly to AppKit, ImageIO, VideoToolbox, AudioToolbox, AVKit, and PhotoKit. Trackpad gestures (pinch-to-zoom, two-finger double-tap, horizontal swipe, inertial pan), AirPlay, Picture-in-Picture, and HDR output work natively instead of through a cross-platform wrapper.
 
@@ -58,7 +58,7 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.8.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
+Download `Redroom-1.8.1-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
 
 ### Build from source
 
@@ -71,7 +71,7 @@ cd redroom
 open build/Redroom.app
 ```
 
-`./build.sh` compiles with `--opt z --lto full`, strips symbols, converts `Info.plist` to binary format, and signs `build/Redroom.app`. Pass `--install` to copy into `~/Applications` and register with Launch Services. Release builds also support Developer ID signing and Apple notarization:
+`./build.sh` compiles the Blood core as a `--opt z --lto full` static library, links the Objective-C host as a single LTO unity build with `objc_direct` dispatch and machine outlining, strips symbols, converts `Info.plist` to binary format, and signs `build/Redroom.app`. Pass `--install` to copy into `~/Applications` and register with Launch Services. Release builds also support Developer ID signing and Apple notarization:
 
 ```bash
 SIGN_IDENTITY="Developer ID Application: ..." ./build.sh --notarize [keychain-profile] --install
@@ -91,7 +91,7 @@ Pass `--photos-only` or `--videos-only` to limit the CLI script. To revert any f
 
 Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the notarized `Redroom.app` bundle at 816 KB (755 KB stripped Mach-O binary), including five container demuxers, subtitle parsers, target-size compression planner, and Vision tools.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling the Blood core with `--opt z --lto full` alongside a full-LTO Objective-C unity build keeps the notarized `Redroom.app` bundle at 676 KB (639 KB signed Mach-O binary), including five container demuxers, subtitle parsers, target-size compression planner, and Vision tools.
 - **Explicit OS boundary (`needs { Mac }`).** Every platform call (AppKit views, ImageIO, PhotoKit, AVKit, FSEvents, Finder operations, preferences) crosses one `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
 - **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`, `MkvPacket`) and borrowed `[u8]` slices pass directly between Blood and Objective-C. Folder scans, Photos fetches, track metadata, and EXIF data move as packed little-endian byte buffers instead of JSON.
 - **Five pure-Blood container demuxers.** `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` parse Matroska/WebM (tracks, `SeekHead`, `Cues`, clusters, chapters, Xiph/Fixed/EBML lacing), MPEG-TS/BDAV (`PAT`/`PMT`/`PES`, Annex-B to `avcC`/`hvcC`, ADTS to AAC), RIFF AVI (`hdrl`/`strl`/`movi`/`idx1`), FLV (AVC/AAC/MP3), Ogg (OpusHead, 3-header Vorbis Xiph, OggFLAC), and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file. Compressed packets go directly into macOS `VideoToolbox` (H.264, HEVC, VP9, AV1, ProRes, MPEG-2, MJPEG) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No FFmpeg, no `libmpv`, no external codecs.
@@ -102,8 +102,11 @@ Measured on an Apple silicon Mac against a 10,000-photo folder tree (20 subfolde
 
 | Metric | Result |
 | --- | --- |
-| Signed & notarized `Redroom.app` bundle | **816 KB** (392 KB zip download) |
-| Stripped arm64 executable | **755 KB** (773536 bytes) |
+| Signed & notarized `Redroom.app` bundle | **676 KB** (344 KB zip download) |
+| Signed arm64 executable | **639 KB** (654,416 bytes; 624 KB unsigned) |
+| MKV 1080p60 demux (38.3 MB) | **0.006 ms** open, **0.86 ms** full scan (**41.6 GB/s**) |
+| MPEG-TS 1080p60 demux (39.4 MB) | **0.060 ms** open, **7.12 ms** full scan (**5.15 GB/s**) |
+| Lossless MKV to MP4 remux (38.3 MB) | **37.3 ms** (**1.03 GB/s**) |
 | Open 1 photo in a 10,000-photo folder | **29 ms** to pixels on screen |
 | Scan and sort 10,000 photos | **~52 ms** end to end (~2 ms to re-sort by name) |
 | Full-resolution 12 MP decode | **~20 ms** JPEG, **~25 ms** PNG |
@@ -116,7 +119,7 @@ How it stays fast:
 - **Isolated, cancellable decode queues.** Full-resolution decodes run on a `UserInteractive` queue so fast sidebar or grid scrolling never stalls the active photo. Recycled cells cancel off-screen thumbnail decodes, and stepping past a photo cancels stale prefetch work.
 - **Direct HDR ImageIO decoding.** Upright full-resolution images decode through `CGImageSourceCreateImageAtIndex` with `kCGImageSourceDecodeToHDR`, bypassing ImageIO's thumbnail resampler while keeping Apple Gain Map and PQ/HLG HDR intact on XDR displays.
 - **Adaptive key-repeat loading.** Deliberate clicks and steps start full-resolution decoding with zero delay. Rapid stepping (< 70 ms between steps, such as holding an arrow key) flips through cached thumbnails and waits 45 ms before queuing a full decode.
-- **Compressed multi-resolution icon.** `Support/AppIcon.icns` packs 6 resolutions (32, 64, 128, 256, 512, and 1024 px) as 8-bit indexed RGBA PNGs (`PLTE` + full 8-bit `tRNS` alpha) compressed with Zopfli, at 44 KB total.
+- **Compressed multi-resolution icon.** `Support/AppIcon.icns` packs 6 resolutions (32, 64, 128, 256, 512, and 1024 px) as 8-bit indexed RGBA PNGs (`PLTE` + full 8-bit `tRNS` alpha) compressed with Zopfli, at 24 KB total (>= 46.5 dB PSNR across all 6 sizes).
 
 ## Opening media
 

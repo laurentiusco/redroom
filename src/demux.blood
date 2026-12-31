@@ -34,19 +34,47 @@ priv struct TrackDesc {
 
 // ---------- Shared Annex-B (H.264 / HEVC) -> AVCC / HVCC helpers ----------
 
+@inline(never)
+priv fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    if end <= start || end > data.len() { return [] }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    b.push_bytes(data[start..end])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// 64-bit SWAR Annex-B start code scanner (00 00 01 / 00 00 00 01).
+// Tests 8 bytes at a time for any 0x01 byte; 97% of video bitstream words skip in 3 ALU ops.
+@overflow(wrap)
 priv fn find_start_code(data: [u8], from: u64) -> Option<(u64, u64)> {
-    let i = from
     let n = data.len()
-    while i + 3 <= n {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 { return .Some((i, 3)) }
-            if i + 4 <= n && data[i + 2] == 0 && data[i + 3] == 1 { return .Some((i, 4)) }
+    if from + 3 > n { return .None }
+    let p = from + 2
+    while p + 8 <= n {
+        let w = std.bytes.load_u64_le(data, p)
+        let x = w ^ 0x0101010101010101u64
+        let m = (x - 0x0101010101010101u64) & (x ^ 0xFFFFFFFFFFFFFFFFu64) & 0x8080808080808080u64
+        if m == 0 {
+            p += 8
+            continue
         }
-        i += 1
+        let q = p + (m.trailing_zeros() >> 3)
+        if data[q - 2] == 0 && data[q - 1] == 0 {
+            if q >= from + 3 && data[q - 3] == 0 { return .Some((q - 3, 4)) }
+            return .Some((q - 2, 3))
+        }
+        p = q + 1
+    }
+    while p < n {
+        if data[p] == 1 && data[p - 2] == 0 && data[p - 1] == 0 {
+            if p >= from + 3 && data[p - 3] == 0 { return .Some((p - 3, 4)) }
+            return .Some((p - 2, 3))
+        }
+        p += 1
     }
     .None
 }
 
+@overflow(wrap)
 priv fn split_annexb_nals(data: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let .Some((s0, l0)) = find_start_code(data, 0) else { return out }
@@ -66,6 +94,7 @@ priv fn split_annexb_nals(data: [u8]) -> Vec<(u64, u64)> {
     out
 }
 
+@overflow(wrap)
 priv fn build_avcc(sps: [u8], pps: [u8]) -> Vec<u8> {
     if sps.len() < 4 || pps.is_empty() { return [] }
     let b = std.bytes.Bytes.with_capacity(sps.len() + pps.len() + 16)
@@ -92,6 +121,7 @@ priv fn build_avcc(sps: [u8], pps: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+@overflow(wrap)
 priv fn build_hvcc(vps: [u8], sps: [u8], pps: [u8]) -> Vec<u8> {
     if vps.is_empty() || sps.len() < 4 || pps.is_empty() { return [] }
     let b = std.bytes.Bytes.with_capacity(vps.len() + sps.len() + pps.len() + 40)
@@ -125,6 +155,7 @@ priv fn build_hvcc(vps: [u8], sps: [u8], pps: [u8]) -> Vec<u8> {
 }
 
 // Converts Annex-B bitstream into 4-byte length-prefixed AVCC/HVCC (filtering AUD/param NALs).
+@overflow(wrap)
 priv fn annexb_to_avcc(data: [u8], is_hevc: bool) -> (Vec<u8>, bool) {
     let nals = split_annexb_nals(data)
     if nals.is_empty() { return ([], false) }
@@ -161,6 +192,7 @@ priv fn adts_sample_rate(idx: u8) -> f64 {
     }
 }
 
+@overflow(wrap)
 priv fn parse_adts_header(data: [u8], pos: u64) -> Option<(u64, u64, Vec<u8>, f64, u32)> {
     if pos + 7 > data.len() { return .None }
     if data[pos] != 0xFF || (data[pos + 1] & 0xF0) != 0xF0 { return .None }
@@ -187,7 +219,7 @@ priv struct TsStream {
     is_video: bool = false
     is_hevc: bool = false
     is_aac: bool = false
-    pes_buf: Vec<u8> = []
+    pes_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     pes_pts_ns: i64 = -1
 }
 
@@ -204,6 +236,7 @@ priv struct TsDemuxer {
     queued_idx: u64 = 0
 }
 
+@overflow(wrap)
 priv fn detect_ts_stride(data: [u8]) -> Option<(u64, u64)> {
     if data.len() < 188 * 3 { return .None }
     if data[0] == 0x47 && data[188] == 0x47 && data[376] == 0x47 { return .Some((188, 0)) }
@@ -213,6 +246,7 @@ priv fn detect_ts_stride(data: [u8]) -> Option<(u64, u64)> {
     .None
 }
 
+@overflow(wrap)
 priv fn parse_pes_pts_ns(data: [u8], pos: u64) -> Option<i64> {
     if pos + 5 > data.len() { return .None }
     let p0 = ((data[pos] >> 1) & 0x07).to_u64()
@@ -224,6 +258,7 @@ priv fn parse_pes_pts_ns(data: [u8], pos: u64) -> Option<i64> {
     .Some((pts90 * 100000 / 9).to_i64())
 }
 
+@overflow(wrap)
 priv fn ts_payload(data: [u8], pkt_off: u64) -> Option<(u16, bool, u64, u64)> {
     if pkt_off + 188 > data.len() || data[pkt_off] != 0x47 { return .None }
     let pusi = (data[pkt_off + 1] & 0x40) != 0
@@ -253,57 +288,62 @@ priv fn ts_codec_for_type(st: u8) -> (u8, str) {
     }
 }
 
+@overflow(wrap)
 priv fn ts_emit_pes(mut d: TsDemuxer, sidx: u64) {
-    let raw = std.mem.take(mut d.streams[sidx].pes_buf)
+    let raw_buf = std.mem.take(mut d.streams[sidx].pes_buf)
     let pts = d.streams[sidx].pes_pts_ns
     d.streams[sidx].pes_pts_ns = -1
-    if raw.len() < 9 || raw[0] != 0 || raw[1] != 0 || raw[2] != 1 { return }
-    let hdr_len = raw[8].to_u64()
-    let body_start = 9 + hdr_len
-    if body_start >= raw.len() { return }
-    let payload = raw.view_of()[body_start..raw.len()]
-    let rel_pts = if pts >= 0 {
-        if d.first_pts_ns < 0 { d.first_pts_ns = pts }
-        let diff = pts - d.first_pts_ns
-        if diff < 0 { 0 } else { diff }
-    } else { 0 }
+    let raw = raw_buf.view_of()
+    if raw.len() >= 9 && raw[0] == 0 && raw[1] == 0 && raw[2] == 1 {
+        let hdr_len = raw[8].to_u64()
+        let body_start = 9 + hdr_len
+        if body_start < raw.len() {
+            let payload = raw[body_start..raw.len()]
+            let rel_pts = if pts >= 0 {
+                if d.first_pts_ns < 0 { d.first_pts_ns = pts }
+                let diff = pts - d.first_pts_ns
+                if diff < 0 { 0 } else { diff }
+            } else { 0 }
 
-    let track_num = d.streams[sidx].track_num
-    let is_video = d.streams[sidx].is_video
-    let is_hevc = d.streams[sidx].is_hevc
-    let is_aac = d.streams[sidx].is_aac
-    let stype = d.streams[sidx].stream_type
+            let track_num = d.streams[sidx].track_num
+            let is_video = d.streams[sidx].is_video
+            let is_hevc = d.streams[sidx].is_hevc
+            let is_aac = d.streams[sidx].is_aac
+            let stype = d.streams[sidx].stream_type
 
-    if is_video && (stype == 0x1B || stype == 0x24) {
-        let (avcc, key) = annexb_to_avcc(payload, is_hevc)
-        if avcc.is_empty() { return }
-        let pkt = MkvPacket { track_num, pts_ns: rel_pts, duration_ns: 0, offset: 0, length: avcc.len(), flags: if key { 1 } else { 0 } }
-        d.queued.push((pkt, move avcc))
-    } else if is_aac {
-        // Split concatenated ADTS frames inside one PES packet
-        let pos: u64 = 0
-        let frame_i: i64 = 0
-        while pos + 7 <= payload.len() {
-            let .Some((hl, fl, _, sr, _)) = parse_adts_header(payload, pos) else { break }
-            let raw_aac = Vec.with_capacity<u8>(fl - hl)
-            for k in (pos + hl)..(pos + fl) { raw_aac.push(payload[k]) }
-            let fdur = if sr > 0.0 { std.f64.round(1024.0 * 1e9 / sr).to_i64() } else { 21333333 }
-            let pkt = MkvPacket {
-                track_num, pts_ns: rel_pts + frame_i * fdur, duration_ns: fdur,
-                offset: 0, length: raw_aac.len(), flags: 1,
+            if is_video && (stype == 0x1B || stype == 0x24) {
+                let (avcc, key) = annexb_to_avcc(payload, is_hevc)
+                if !avcc.is_empty() {
+                    let pkt = MkvPacket { track_num, pts_ns: rel_pts, duration_ns: 0, offset: 0, length: avcc.len(), flags: if key { 1 } else { 0 } }
+                    d.queued.push((pkt, move avcc))
+                }
+            } else if is_aac {
+                let pos: u64 = 0
+                let frame_i: i64 = 0
+                while pos + 7 <= payload.len() {
+                    let .Some((hl, fl, _, sr, _)) = parse_adts_header(payload, pos) else { break }
+                    let raw_aac = copy_slice(payload, pos + hl, pos + fl)
+                    let fdur = if sr > 0.0 { std.f64.round(1024.0 * 1e9 / sr).to_i64() } else { 21333333 }
+                    let pkt = MkvPacket {
+                        track_num, pts_ns: rel_pts + frame_i * fdur, duration_ns: fdur,
+                        offset: 0, length: raw_aac.len(), flags: 1,
+                    }
+                    d.queued.push((pkt, move raw_aac))
+                    pos += fl
+                    frame_i += 1
+                }
+            } else {
+                let copy = copy_slice(payload, 0, payload.len())
+                let pkt = MkvPacket { track_num, pts_ns: rel_pts, duration_ns: 0, offset: 0, length: copy.len(), flags: 1 }
+                d.queued.push((pkt, move copy))
             }
-            d.queued.push((pkt, move raw_aac))
-            pos += fl
-            frame_i += 1
         }
-    } else {
-        let copy = Vec.with_capacity<u8>(payload.len())
-        for k in 0..payload.len() { copy.push(payload[k]) }
-        let pkt = MkvPacket { track_num, pts_ns: rel_pts, duration_ns: 0, offset: 0, length: copy.len(), flags: 1 }
-        d.queued.push((pkt, move copy))
     }
+    raw_buf.clear()
+    d.streams[sidx].pes_buf = move raw_buf
 }
 
+@overflow(wrap)
 priv fn ts_open(data: [u8]) -> Option<TsDemuxer> {
     let .Some((stride, sync_off)) = detect_ts_stride(data) else { return .None }
     let d = TsDemuxer { stride, sync_off }
@@ -377,7 +417,7 @@ priv fn ts_open(data: [u8]) -> Option<TsDemuxer> {
                         s = pstart + 9 + data[pstart + 8].to_u64()
                     }
                     if s < pend {
-                        for b in s..pend { d.streams[si].pes_buf.push(data[b]) }
+                        d.streams[si].pes_buf.push_bytes(data[s..pend])
                     }
                 }
             }
@@ -390,40 +430,37 @@ priv fn ts_open(data: [u8]) -> Option<TsDemuxer> {
     // Extract avcC / hvcC / AAC AudioSpecificConfig from collected probe buffers.
     for si in 0..d.streams.len() {
         let buf = std.mem.take(mut d.streams[si].pes_buf)
+        let view = buf.view_of()
         let stype = d.streams[si].stream_type
         if stype == 0x1B {
-            let nals = split_annexb_nals(buf.view_of())
+            let nals = split_annexb_nals(view)
             let sps: Vec<u8> = []
             let pps: Vec<u8> = []
             for pair in nals {
                 if pair.1 == 0 { continue }
-                let nt = buf[pair.0] & 0x1F
-                if nt == 7 && sps.is_empty() {
-                    for k in pair.0..(pair.0 + pair.1) { sps.push(buf[k]) }
-                } else if nt == 8 && pps.is_empty() {
-                    for k in pair.0..(pair.0 + pair.1) { pps.push(buf[k]) }
-                }
+                let nt = view[pair.0] & 0x1F
+                if nt == 7 && sps.is_empty() { sps = copy_slice(view, pair.0, pair.0 + pair.1) }
+                else if nt == 8 && pps.is_empty() { pps = copy_slice(view, pair.0, pair.0 + pair.1) }
             }
             if !sps.is_empty() && !pps.is_empty() {
                 d.tracks[si].codec_private = build_avcc(sps.view_of(), pps.view_of())
             }
         } else if stype == 0x24 {
-            let nals = split_annexb_nals(buf.view_of())
+            let nals = split_annexb_nals(view)
             let vps: Vec<u8> = []
             let sps: Vec<u8> = []
             let pps: Vec<u8> = []
             for pair in nals {
                 if pair.1 == 0 { continue }
-                let nt = (buf[pair.0] >> 1) & 0x3F
-                if nt == 32 && vps.is_empty() { for k in pair.0..(pair.0 + pair.1) { vps.push(buf[k]) } }
-                else if nt == 33 && sps.is_empty() { for k in pair.0..(pair.0 + pair.1) { sps.push(buf[k]) } }
-                else if nt == 34 && pps.is_empty() { for k in pair.0..(pair.0 + pair.1) { pps.push(buf[k]) } }
+                let nt = (view[pair.0] >> 1) & 0x3F
+                if nt == 32 && vps.is_empty() { vps = copy_slice(view, pair.0, pair.0 + pair.1) }
+                else if nt == 33 && sps.is_empty() { sps = copy_slice(view, pair.0, pair.0 + pair.1) }
+                else if nt == 34 && pps.is_empty() { pps = copy_slice(view, pair.0, pair.0 + pair.1) }
             }
             if !vps.is_empty() && !sps.is_empty() && !pps.is_empty() {
                 d.tracks[si].codec_private = build_hvcc(vps.view_of(), sps.view_of(), pps.view_of())
             }
         } else if stype == 0x0F {
-            let view = buf.view_of()
             let k: u64 = 0
             while k + 7 <= view.len() {
                 if parse_adts_header(view, k) is .Some((_, _, asc, sr, ch)) {
@@ -457,6 +494,7 @@ priv fn ts_open(data: [u8]) -> Option<TsDemuxer> {
     .Some(move d)
 }
 
+@overflow(wrap)
 priv fn ts_next(mut d: TsDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u8>) -> bool {
     loop {
         if d.queued_idx < d.queued.len() {
@@ -497,13 +535,14 @@ priv fn ts_next(mut d: TsDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u
                 }
             }
             if !d.streams[si].pes_buf.is_empty() || pusi {
-                for b in pstart..pend { d.streams[si].pes_buf.push(data[b]) }
+                d.streams[si].pes_buf.push_bytes(data[pstart..pend])
             }
             break
         }
     }
 }
 
+@overflow(wrap)
 priv fn ts_seek(mut d: TsDemuxer, data: [u8], target_ns: i64) -> i64 {
     d.queued.clear(); d.queued_idx = 0
     for si in 0..d.streams.len() { d.streams[si].pes_buf.clear(); d.streams[si].pes_pts_ns = -1 }
@@ -532,11 +571,13 @@ priv struct AviDemuxer {
     cursor: u64 = 0
 }
 
+@overflow(wrap)
 priv fn eq4(data: [u8], off: u64, tag: [u8]) -> bool {
     off + 4 <= data.len() && data[off] == tag[0] && data[off + 1] == tag[1] &&
     data[off + 2] == tag[2] && data[off + 3] == tag[3]
 }
 
+@overflow(wrap)
 priv fn avi_open(data: [u8]) -> Option<AviDemuxer> {
     if data.len() < 64 || !eq4(data, 0, b"RIFF") || !eq4(data, 8, b"AVI ") { return .None }
     let d = AviDemuxer {}
@@ -610,7 +651,7 @@ priv fn avi_open(data: [u8]) -> Option<AviDemuxer> {
                                     if tag == 0x00FF && ssz_c > 18 {
                                         let ex = std.bytes.load_u16_le(data, sbody + 16).to_u64()
                                         if 18 + ex <= ssz_c {
-                                            for k in (sbody + 18)..(sbody + 18 + ex) { tr.codec_private.push(data[k]) }
+                                            tr.codec_private = copy_slice(data, sbody + 18, sbody + 18 + ex)
                                         }
                                     }
                                 }
@@ -710,8 +751,8 @@ priv fn avi_open(data: [u8]) -> Option<AviDemuxer> {
                 for pair in nals {
                     if pair.1 == 0 { continue }
                     let nt = slice[pair.0] & 0x1F
-                    if nt == 7 && sps.is_empty() { for k in pair.0..(pair.0 + pair.1) { sps.push(slice[k]) } }
-                    else if nt == 8 && pps.is_empty() { for k in pair.0..(pair.0 + pair.1) { pps.push(slice[k]) } }
+                    if nt == 7 && sps.is_empty() { sps = copy_slice(slice, pair.0, pair.0 + pair.1) }
+                    else if nt == 8 && pps.is_empty() { pps = copy_slice(slice, pair.0, pair.0 + pair.1) }
                 }
                 if !sps.is_empty() && !pps.is_empty() {
                     d.tracks[si].codec_private = build_avcc(sps.view_of(), pps.view_of())
@@ -724,6 +765,7 @@ priv fn avi_open(data: [u8]) -> Option<AviDemuxer> {
     .Some(move d)
 }
 
+@overflow(wrap)
 priv fn avi_next(mut d: AviDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u8>) -> bool {
     if d.cursor >= d.chunks.len() { return false }
     let ch = d.chunks[d.cursor]
@@ -749,6 +791,7 @@ priv fn avi_next(mut d: AviDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec
     true
 }
 
+@overflow(wrap)
 priv fn avi_seek(mut d: AviDemuxer, target_ns: i64) -> i64 {
     if target_ns <= 0 || d.chunks.is_empty() { d.cursor = 0; return 0 }
     let best: u64 = 0
@@ -779,6 +822,7 @@ priv struct FlvDemuxer {
     cursor: u64 = 0
 }
 
+@overflow(wrap)
 priv fn flv_open(data: [u8]) -> Option<FlvDemuxer> {
     if data.len() < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V' || data[3] != 1 { return .None }
     let data_off = read_be_u64(data, 5, 4)
@@ -811,7 +855,7 @@ priv fn flv_open(data: [u8]) -> Option<FlvDemuxer> {
                 let cts_u = read_be_u64(data, body + 2, 3)
                 let cts = if cts_u >= 0x800000 { cts_u.to_i64() - 0x1000000 } else { cts_u.to_i64() }
                 if ptype == 0 && v_track.codec_private.is_empty() {
-                    for k in (body + 5)..(body + dsz) { v_track.codec_private.push(data[k]) }
+                    v_track.codec_private = copy_slice(data, body + 5, body + dsz)
                 } else if ptype == 1 && dsz > 5 {
                     let pts = (ts_ms + cts) * 1000000
                     if pts > d.duration_ns { d.duration_ns = pts }
@@ -832,7 +876,7 @@ priv fn flv_open(data: [u8]) -> Option<FlvDemuxer> {
                 a_track.channels = ch
                 let ptype = data[body + 1]
                 if ptype == 0 && a_track.codec_private.is_empty() {
-                    for k in (body + 2)..(body + dsz) { a_track.codec_private.push(data[k]) }
+                    a_track.codec_private = copy_slice(data, body + 2, body + dsz)
                     if a_track.codec_private.len() >= 2 {
                         let fidx = ((a_track.codec_private[0] & 7) << 1) | ((a_track.codec_private[1] >> 7) & 1)
                         let ach = (a_track.codec_private[1] >> 3) & 0x0F
@@ -866,6 +910,7 @@ priv fn flv_open(data: [u8]) -> Option<FlvDemuxer> {
     .Some(move d)
 }
 
+@overflow(wrap)
 priv fn flv_next(mut d: FlvDemuxer, mut pkt: MkvPacket) -> bool {
     if d.cursor >= d.packets.len() { return false }
     let r = d.packets[d.cursor]
@@ -909,11 +954,11 @@ priv struct OggDemuxer {
     page_idx: u64 = 0
     seg_idx: u64 = 0
     seg_off: u64 = 0
-    cur_pkt: Vec<u8> = []
+    cur_pkt: std.bytes.Bytes = std.bytes.Bytes.new()
     cur_granule: i64 = 0
 }
 
-priv fn ogg_read_page_packets(data: [u8], page_off: u64, mut accum: Vec<u8>, mut out: Vec<Vec<u8>>) -> Option<(u64, i64)> {
+priv fn ogg_read_page_packets(data: [u8], page_off: u64, mut accum: std.bytes.Bytes, mut out: Vec<Vec<u8>>) -> Option<(u64, i64)> {
     if page_off + 27 > data.len() || !eq4(data, page_off, b"OggS") { return .None }
     let gran = std.bytes.load_u64_le(data, page_off + 6).to_i64()
     let nseg = data[page_off + 26].to_u64()
@@ -923,15 +968,16 @@ priv fn ogg_read_page_packets(data: [u8], page_off: u64, mut accum: Vec<u8>, mut
     for s in 0..nseg {
         let l = data[page_off + 27 + s].to_u64()
         if off + l > data.len() { return .None }
-        for k in off..(off + l) { accum.push(data[k]) }
+        accum.push_bytes(data[off..(off + l)])
         off += l
         if l < 255 {
-            out.push(std.mem.take(mut accum))
+            out.push(std.bytes.Bytes.into_vec(std.mem.take(mut accum)))
         }
     }
     .Some((off, gran))
 }
 
+@overflow(wrap)
 priv fn ogg_open(data: [u8]) -> Option<OggDemuxer> {
     if data.len() < 32 || !eq4(data, 0, b"OggS") { return .None }
     let d = OggDemuxer {}
@@ -953,7 +999,7 @@ priv fn ogg_open(data: [u8]) -> Option<OggDemuxer> {
 
     // Parse BOS header packets from first pages.
     let hdr_pkts: Vec<Vec<u8>> = []
-    let acc: Vec<u8> = []
+    let acc = std.bytes.Bytes.new()
     let audio_page_start: u64 = 0
     for pi in 0..std.num.min(d.pages.len(), 6) {
         let _ = ogg_read_page_packets(data, d.pages[pi].offset, mut acc, mut hdr_pkts)
@@ -981,7 +1027,7 @@ priv fn ogg_open(data: [u8]) -> Option<OggDemuxer> {
         d.sample_rate = 48000.0
         d.pre_skip = std.bytes.load_u16_le(bos, 10).to_u64()
         tr.codec_delay_ns = d.pre_skip * 1000000000 / 48000
-        for k in 0..bos.len() { tr.codec_private.push(bos[k]) }
+        tr.codec_private = copy_slice(bos, 0, bos.len())
     } else if bos.len() >= 28 && bos[0] == 1 && eq4(bos, 1, b"vorb") && hdr_pkts.len() >= 3 {
         tr.codec_id = "A_VORBIS"
         tr.channels = if bos[11] > 0 { bos[11].to_u32() } else { 2 }
@@ -1001,7 +1047,7 @@ priv fn ogg_open(data: [u8]) -> Option<OggDemuxer> {
     } else if bos.len() >= 51 && bos[0] == 0x7F && eq4(bos, 1, b"FLAC") {
         tr.codec_id = "A_FLAC"
         // Metadata block starts after 9-byte OggFLAC mapping header + 4-byte "fLaC"
-        for k in 13..bos.len() { tr.codec_private.push(bos[k]) }
+        tr.codec_private = copy_slice(bos, 13, bos.len())
         if bos.len() >= 31 {
             let sr = (bos[27].to_u32() << 12) | (bos[28].to_u32() << 4) | ((bos[29] >> 4).to_u32())
             let ch = ((bos[29] >> 1) & 7).to_u32() + 1
@@ -1025,6 +1071,7 @@ priv fn ogg_open(data: [u8]) -> Option<OggDemuxer> {
     .Some(move d)
 }
 
+@overflow(wrap)
 priv fn ogg_next(mut d: OggDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u8>) -> bool {
     while d.page_idx < d.pages.len() {
         let pg = d.pages[d.page_idx]
@@ -1032,10 +1079,13 @@ priv fn ogg_next(mut d: OggDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec
         while d.seg_idx < nseg {
             let l = data[pg.offset + 27 + d.seg_idx].to_u64()
             d.seg_idx += 1
-            for k in d.seg_off..(d.seg_off + l) { d.cur_pkt.push(data[k]) }
+            d.cur_pkt.push_bytes(data[d.seg_off..(d.seg_off + l)])
             d.seg_off += l
             if l < 255 {
-                let out = std.mem.take(mut d.cur_pkt)
+                let raw = std.mem.take(mut d.cur_pkt)
+                let out = copy_slice(raw.view_of(), 0, raw.len())
+                raw.clear()
+                d.cur_pkt = move raw
                 let pts_ns = if d.sample_rate > 0.0 {
                     let g = if d.cur_granule > d.pre_skip.to_i64() { d.cur_granule - d.pre_skip.to_i64() } else { 0 }
                     std.f64.round(g.to_f64() * 1e9 / d.sample_rate).to_i64()
@@ -1064,6 +1114,7 @@ priv fn ogg_next(mut d: OggDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec
     false
 }
 
+@overflow(wrap)
 priv fn ogg_seek(mut d: OggDemuxer, data: [u8], target_ns: i64) -> i64 {
     d.cur_pkt.clear()
     d.seg_idx = 0
@@ -1153,10 +1204,9 @@ priv fn encode_media_info(m: MediaDemuxer, data: [u8]) -> Vec<u8> {
             out.push_u32_le(d.tracks.len().to_u32())
             out.push_u32_le(d.chapters.len().to_u32())
             for t in d.tracks {
-                let cp: Vec<u8> = []
-                if t.codec_private_len > 0 && t.codec_private_off + t.codec_private_len <= data.len() {
-                    for k in t.codec_private_off..(t.codec_private_off + t.codec_private_len) { cp.push(data[k]) }
-                }
+                let cp = if t.codec_private_len > 0 && t.codec_private_off + t.codec_private_len <= data.len() {
+                    copy_slice(data, t.codec_private_off, t.codec_private_off + t.codec_private_len)
+                } else { [] }
                 encode_track_desc(mut out, TrackDesc {
                     number: t.number, kind: t.kind, is_default: t.is_default,
                     codec_id: t.codec_id.clone(), language: t.language.clone(), name: t.name.clone(),
@@ -1219,6 +1269,23 @@ pub fn media_info_ffi(handle: u64, data: [u8], mut out: [u8]) -> u64 {
     packed.len()
 }
 
+@overflow(wrap)
+priv fn fast_copy_to_slice(src: [u8], mut dst: [u8], n: u64) {
+    let i: u64 = 0
+    while i + 32 <= n {
+        std.bytes.store_u64_le_slice(mut dst, i,      std.bytes.load_u64_le(src, i))
+        std.bytes.store_u64_le_slice(mut dst, i + 8,  std.bytes.load_u64_le(src, i + 8))
+        std.bytes.store_u64_le_slice(mut dst, i + 16, std.bytes.load_u64_le(src, i + 16))
+        std.bytes.store_u64_le_slice(mut dst, i + 24, std.bytes.load_u64_le(src, i + 24))
+        i += 32
+    }
+    while i + 8 <= n {
+        std.bytes.store_u64_le_slice(mut dst, i, std.bytes.load_u64_le(src, i))
+        i += 8
+    }
+    while i < n { dst[i] = src[i]; i += 1 }
+}
+
 // Reads next packet. If pkt.offset == 0 and pkt.length > 0, payload bytes were copied into `scratch`
 // (up to scratch.len(), or re-read if needed). Otherwise payload is zero-copy at data[pkt.offset..+length].
 @export("redroom_media_next")
@@ -1236,7 +1303,7 @@ pub fn media_next_ffi(handle: u64, data: [u8], mut pkt: MkvPacket, mut scratch: 
     let _ = std.hot.try_box_put(handle, move next_m)
     if ok && !buf.is_empty() {
         let n = std.num.min(buf.len(), scratch.len())
-        for i in 0..n { scratch[i] = buf[i] }
+        fast_copy_to_slice(buf.view_of(), mut scratch, n)
         pkt.offset = 0
         pkt.length = n
     }

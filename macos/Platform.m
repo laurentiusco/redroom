@@ -1,55 +1,55 @@
 #import "Window.h"
 #import <CoreServices/CoreServices.h>
-#import <os/lock.h>
 
 extern BOOL LPPhotoIsVideo(NSString *uri);
 
-static os_unfair_lock scanLock = OS_UNFAIR_LOCK_INIT;
-static NSMapTable<LPHost *, NSNumber *> *scanGenerations;
+__attribute__((noinline)) NSString *LPS(const char *s) { return s ? [NSString stringWithUTF8String:s] : @""; }
+__attribute__((noinline)) void LPToastC(const char *s) { LPToast(LPS(s)); }
 
 int64_t LPNextScanGen(LPHost *target, int64_t gen) {
-    os_unfair_lock_lock(&scanLock);
-    if (!scanGenerations) scanGenerations = [NSMapTable weakToStrongObjectsMapTable];
-    [scanGenerations setObject:@(gen) forKey:target];
-    os_unfair_lock_unlock(&scanLock);
+    if (target) atomic_store_explicit(&target->_scanGen, gen, memory_order_release);
     return gen;
 }
 
 int64_t LPCurrentScanGen(LPHost *target) {
-    os_unfair_lock_lock(&scanLock);
-    NSNumber *n = [scanGenerations objectForKey:target];
-    os_unfair_lock_unlock(&scanLock);
-    return n ? n.longLongValue : 0;
+    return target ? atomic_load_explicit(&target->_scanGen, memory_order_acquire) : 0;
+}
+
+static __attribute__((noinline)) BOOL LPExtInList(const char *pathUtf8, const char *pipeList) {
+    if (!pathUtf8) return NO;
+    const char *dot = strrchr(pathUtf8, '.');
+    if (!dot || dot[1] == '\0') return NO;
+    const char *slash = strrchr(pathUtf8, '/');
+    if (slash && dot < slash) return NO;
+    char key[16];
+    key[0] = '|';
+    size_t n = 1;
+    for (const char *p = dot + 1; *p; p++) {
+        if (n >= sizeof(key) - 2) return NO;
+        unsigned char c = (unsigned char)*p;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        key[n++] = (char)c;
+    }
+    key[n++] = '|';
+    key[n] = '\0';
+    return strstr(pipeList, key) != NULL;
 }
 
 BOOL LPIsStreamURL(NSString *path) {
-    return [path hasPrefix:@"http://"] || [path hasPrefix:@"https://"];
+    const char *s = path.UTF8String;
+    return s && (strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0);
 }
 
 BOOL LPIsVideoPath(NSString *path) {
     if (!path.length) return NO;
     if (LPIsStreamURL(path)) return YES;
     if (LPIsPhotoURI(path)) return LPPhotoIsVideo(path);
-    NSString *ext = path.pathExtension.lowercaseString;
-    if (!ext.length) return NO;
-    static NSSet<NSString *> *videoExts;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        videoExts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv"]];
-    });
-    return [videoExts containsObject:ext];
+    return LPExtInList(path.UTF8String, "|mov|mp4|m4v|mkv|webm|ts|m2ts|avi|flv|");
 }
 
 BOOL LPIsAudioPath(NSString *path) {
     if (!path.length || LPIsPhotoURI(path) || LPIsStreamURL(path)) return NO;
-    NSString *ext = path.pathExtension.lowercaseString;
-    if (!ext.length) return NO;
-    static NSSet<NSString *> *audioExts;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        audioExts = [NSSet setWithArray:@[@"mp3", @"m4a", @"flac", @"wav", @"aiff", @"aif", @"aac", @"ogg", @"opus", @"oga", @"caf", @"alac"]];
-    });
-    return [audioExts containsObject:ext];
+    return LPExtInList(path.UTF8String, "|mp3|m4a|flac|wav|aiff|aif|aac|ogg|opus|oga|caf|alac|");
 }
 
 BOOL LPIsMediaPlaybackPath(NSString *path) {
@@ -58,13 +58,7 @@ BOOL LPIsMediaPlaybackPath(NSString *path) {
 
 BOOL LPIsDemuxedPath(NSString *path) {
     if (!path.length || LPIsPhotoURI(path) || LPIsStreamURL(path)) return NO;
-    NSString *ext = path.pathExtension.lowercaseString;
-    static NSSet<NSString *> *demuxExts;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        demuxExts = [NSSet setWithArray:@[@"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv", @"ogg", @"opus", @"oga"]];
-    });
-    return [demuxExts containsObject:ext];
+    return LPExtInList(path.UTF8String, "|mkv|webm|ts|m2ts|avi|flv|ogg|opus|oga|");
 }
 
 BOOL LPIsMKVPath(NSString *path) {
@@ -73,7 +67,7 @@ BOOL LPIsMKVPath(NSString *path) {
 
 BOOL LPIsSVGPath(NSString *path) {
     if (!path.length || LPIsPhotoURI(path)) return NO;
-    if ([path.pathExtension.lowercaseString isEqualToString:@"svg"]) return YES;
+    if (LPExtInList(path.UTF8String, "|svg|")) return YES;
     UTType *type = nil;
     [[NSURL fileURLWithPath:path] getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
     return type && [type conformsToType:UTTypeSVG];
@@ -165,23 +159,20 @@ void redroom_save(TEXT(key), TEXT(data)) {
     else [prefs setObject:value forKey:name];
 }
 
-// Cache known extension -> image/video conformance to avoid calling Launch
-// Services on every file in large folders. Unknown/extensionless files still probe.
-static BOOL IsMedia(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *extCache) {
+// Fast stack-based check for common media extensions avoids UTType/LaunchServices
+// and NSString allocations during large folder scans; unknown/extensionless files still probe.
+static BOOL IsMedia(NSURL *url, const char *utf8Path, NSMutableDictionary<NSString *, NSNumber *> *extCache) {
+    static const char *const kFastMedia =
+        "|jpg|jpeg|png|heic|heif|webp|gif|tiff|tif|bmp|jxl|svg|avif|ico|psd|"
+        "dng|cr2|cr3|nef|arw|raf|orf|rw2|pef|srw|raw|"
+        "mov|mp4|m4v|mkv|webm|ts|m2ts|avi|flv|"
+        "mp3|m4a|flac|wav|aiff|aif|aac|ogg|opus|oga|caf|alac|";
+    if (LPExtInList(utf8Path, kFastMedia)) return YES;
     NSString *ext = url.pathExtension;
     if (ext.length) {
         NSString *lower = ext.lowercaseString;
         NSNumber *cached = extCache[lower];
         if (cached) return cached.boolValue;
-        static NSSet<NSString *> *extraExts;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            extraExts = [NSSet setWithArray:@[@"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv", @"ogg", @"opus", @"oga", @"flac"]];
-        });
-        if ([extraExts containsObject:lower]) {
-            extCache[lower] = @YES;
-            return YES;
-        }
         UTType *extType = [UTType typeWithFilenameExtension:lower];
         if (extType && !extType.isDynamic) {
             BOOL ok = [extType conformsToType:UTTypeImage] || [extType conformsToType:UTTypeMovie] ||
@@ -239,21 +230,21 @@ void redroom_scan(TEXT(packed), bool recursive, uint64_t limit, int64_t generati
                     @autoreleasepool {
                         NSNumber *isReg = nil;
                         [entry getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
-                        if (!isReg.boolValue || !IsMedia(entry, extCache)) continue;
+                        if (!isReg.boolValue) continue;
+                        const char *utf8 = entry.fileSystemRepresentation;
+                        if (!utf8 || !IsMedia(entry, utf8, extCache)) continue;
                         NSDate *created = nil, *modified = nil;
                         [entry getResourceValue:&created forKey:NSURLCreationDateKey error:nil];
                         [entry getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
-                        const char *utf8 = entry.path.UTF8String;
-                        if (!utf8) continue;
                         if (rootLen && strncmp(utf8, "/private", 8) == 0 && strncmp(utf8 + 8, rootUtf8, rootLen) == 0)
                             utf8 += 8;
-                        double cTime = created ? created.timeIntervalSince1970 : 0.0;
-                        double mTime = modified ? modified.timeIntervalSince1970 : 0.0;
-                        uint32_t len = (uint32_t)strlen(utf8);
-                        [buf appendBytes:&cTime length:8];
-                        [buf appendBytes:&mTime length:8];
-                        [buf appendBytes:&len length:4];
-                        [buf appendBytes:utf8 length:len];
+                        struct __attribute__((packed)) { double c, m; uint32_t len; } hdr = {
+                            created ? created.timeIntervalSince1970 : 0.0,
+                            modified ? modified.timeIntervalSince1970 : 0.0,
+                            (uint32_t)strlen(utf8),
+                        };
+                        [buf appendBytes:&hdr length:sizeof(hdr)];
+                        [buf appendBytes:utf8 length:hdr.len];
                         count++;
                     }
                 }

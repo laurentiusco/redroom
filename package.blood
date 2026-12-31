@@ -5,12 +5,8 @@ Package {
     ffi: Ffi {
         symbols: ["redroom_*"]
         macos: Link {
-            c_sources: [
-                "macos/App.m", "macos/Canvas.m", "macos/Grid.m", "macos/Images.m",
-                "macos/Menus.m", "macos/Photos.m", "macos/Platform.m", "macos/Sidebar.m",
-                "macos/Tools.m", "macos/Video.m", "macos/Window.m",
-            ]
-            c_flags: ["-fobjc-arc", "-Oz"]
+            c_sources: ["macos/Unity.m"]
+            c_flags: ["-fobjc-arc", "-Oz", "-fno-exceptions", "-fno-unwind-tables", "-ffunction-sections", "-fdata-sections", "-DNDEBUG"]
             frameworks: [
                 "AppKit", "Foundation", "ImageIO", "CoreGraphics", "CoreImage",
                 "CoreServices", "QuartzCore", "UniformTypeIdentifiers", "Vision",
