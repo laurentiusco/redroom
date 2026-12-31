@@ -54,8 +54,6 @@
     NSArray<NSImage *> *_animFrames;
     NSArray<NSNumber *> *_animDelays;
     NSUInteger _animIndex;
-    AVPlayerView *_videoView;
-    AVPlayer *_videoPlayer;
     AVPlayerLayer *_liveLayer;
     AVPlayer *_livePlayer;
     id _liveEndObs;
@@ -113,9 +111,8 @@
 }
 
 - (void)stopVideoPlayer {
-    [_videoPlayer pause];
-    [_videoPlayer replaceCurrentItemWithPlayerItem:nil];
-    _videoView.hidden = YES;
+    [_videoHost stop];
+    _videoHost.hidden = YES;
 }
 
 - (void)stopMedia {
@@ -143,30 +140,15 @@
     [self stopLivePlayer];
     _path = path;
     _photo.image = nil;
-    if (!_videoView) {
-        _videoPlayer = [AVPlayer new];
-        _videoView = [[AVPlayerView alloc] initWithFrame:self.bounds];
-        _videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        _videoView.controlsStyle = AVPlayerViewControlsStyleFloating;
-        _videoView.player = _videoPlayer;
-        [self addSubview:_videoView];
+    if (!_videoHost) {
+        _videoHost = [[LPVideoHostView alloc] initWithFrame:self.bounds];
+        _videoHost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self addSubview:_videoHost];
     }
-    _videoView.frame = self.bounds;
-    _videoView.hidden = NO;
+    _videoHost.frame = self.bounds;
+    _videoHost.hidden = NO;
     LPZoomLabel(@"Video");
-    if (LPIsPhotoURI(path)) {
-        __weak LPCanvas *weakSelf = self;
-        LPPhotoRequestPlayerItem(path, ^(AVPlayerItem *item) {
-            LPCanvas *s = weakSelf;
-            if (!s || ![s->_path isEqual:path] || !item) return;
-            [s->_videoPlayer replaceCurrentItemWithPlayerItem:item];
-            [s->_videoPlayer play];
-        });
-    } else {
-        AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:path]];
-        [_videoPlayer replaceCurrentItemWithPlayerItem:item];
-        [_videoPlayer play];
-    }
+    [_videoHost openPath:path];
 }
 
 - (void)playLivePhoto:(BOOL)active {
@@ -292,7 +274,7 @@
 - (void)setFrameSize:(NSSize)size {
     BOOL changed = !NSEqualSizes(size, self.frame.size);
     [super setFrameSize:size];
-    if (_videoView) _videoView.frame = self.bounds;
+    if (_videoHost) _videoHost.frame = self.bounds;
     if (changed) [self adjust:@"reset" amount:0 event:nil];
 }
 - (void)viewDidChangeBackingProperties {
@@ -306,7 +288,7 @@
 - (void)endZoom:(NSNotification *)note { [self adjust:@"end" amount:0 event:nil]; }
 - (void)smartMagnifyWithEvent:(NSEvent *)event { [self adjust:@"toggle" amount:0 event:event]; }
 - (void)scrollWheel:(NSEvent *)event {
-    if (_videoView && !_videoView.hidden) {
+    if (_videoHost && !_videoHost.hidden) {
         if (event.phase == NSEventPhaseBegan) { _swiped = NO; _dx = _dy = 0; }
         if (_swiped || event.phase != NSEventPhaseChanged || event.momentumPhase) return;
         _dx += event.scrollingDeltaX;

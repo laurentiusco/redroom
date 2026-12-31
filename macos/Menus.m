@@ -110,7 +110,11 @@ void loupe_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, TEX
 
     NSUInteger count = host.table.photoCount;
     BOOL hasPhoto = count > 0;
-    for (NSString *command in @[@"zoomIn", @"zoomOut", @"zoom", @"share", @"grid"])
+    BOOL isVideo = hasPhoto && LPIsVideoPath(host.current);
+    BOOL canZoom = hasPhoto && (!isVideo || grid);
+    for (NSString *command in @[@"zoomIn", @"zoomOut", @"zoom"])
+        host.buttons[command].enabled = canZoom;
+    for (NSString *command in @[@"share", @"grid"])
         host.buttons[command].enabled = hasPhoto;
     host.buttons[@"grid"].image = LPSymbol(grid ? @"rectangle" : @"square.grid.2x2");
     host.buttons[@"grid"].toolTip = grid ? @"Single Photo View (G)" : @"Grid View (G)";
@@ -154,49 +158,163 @@ void loupe_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, TEX
     for (NSMenuItem *item in appDelegate.menus[@"duration"].itemArray) item.state = [item.identifier isEqual:duration];
 }
 
-static void AddItem(NSMenu *menu, LPHost *target, NSString *path, NSString *title, NSString *name, NSString *symbol) {
+static void AddItemObj(NSMenu *menu, LPHost *target, id obj, NSString *title, NSString *name, NSString *symbol) {
     NSMenuItem *item = Command(title, name, @"", target);
     item.image = LPSymbol(symbol);
-    item.representedObject = path;
+    item.representedObject = obj;
     [menu addItem:item];
+}
+
+static void AddItem(NSMenu *menu, LPHost *target, NSString *path, NSString *title, NSString *name, NSString *symbol) {
+    AddItemObj(menu, target, path, title, name, symbol);
+}
+
+static void AddSeparator(NSMenu *menu) {
+    if (menu.numberOfItems > 0 && !menu.itemArray.lastObject.isSeparatorItem)
+        [menu addItem:NSMenuItem.separatorItem];
+}
+
+NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths) {
+    if (!paths.count) return nil;
+    if (paths.count == 1) return LPContextMenu(paths[0]);
+    LPHost *target = host;
+    NSUInteger n = paths.count, imgs = 0, rot = 0, strip = 0, readDisk = 0, modDisk = 0, phFav = 0, phDel = 0;
+    for (NSString *p in paths) {
+        if (!LPIsVideoPath(p)) imgs++;
+        if (LPCanRotatePath(p)) rot++;
+        if (LPCanStripPath(p)) strip++;
+        if (LPCanReadDiskFile(p)) readDisk++;
+        if (LPCanModifyDiskFile(p)) modDisk++;
+        if (LPIsPhotoURI(p) && LPPhotoCanFavorite(p)) phFav++;
+        if (LPIsPhotoURI(p) && LPPhotoCanDelete(p)) phDel++;
+    }
+    NSMenu *menu = [NSMenu new];
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%lu Items Selected", (unsigned long)n]
+                                                 action:NULL keyEquivalent:@""];
+    hdr.enabled = NO;
+    [menu addItem:hdr];
+    AddSeparator(menu);
+
+    if (imgs >= 2 && imgs <= 4)
+        AddItemObj(menu, target, paths, @"Compare Side by Side", @"compare", @"rectangle.split.2x1");
+    if (imgs > 0)
+        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Convert / Resize %lu Images…", (unsigned long)imgs],
+                   @"convert", @"arrow.triangle.2.circlepath");
+    if (rot > 0) {
+        AddSeparator(menu);
+        AddItemObj(menu, target, paths, @"Rotate Left", @"left", @"rotate.left");
+        AddItemObj(menu, target, paths, @"Rotate Right", @"right", @"rotate.right");
+        AddItemObj(menu, target, paths, @"Flip Horizontal", @"flipH", @"arrow.left.and.right.righttriangle.left.righttriangle.right");
+        AddItemObj(menu, target, paths, @"Flip Vertical", @"flipV", @"arrow.up.and.down.righttriangle.up.righttriangle.down");
+    }
+    if (strip > 0) AddItemObj(menu, target, paths, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
+    if (phFav > 0) AddItemObj(menu, target, paths, @"Toggle Favorite", @"favorite", @"heart");
+
+    AddSeparator(menu);
+    if (modDisk >= 2)
+        AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Batch Rename %lu Files…", (unsigned long)modDisk], @"rename", @"pencil");
+    if (readDisk > 0) {
+        AddItemObj(menu, target, paths, @"Copy Paths", @"copyPath", @"doc.on.clipboard");
+        AddItemObj(menu, target, paths, @"Copy to Folder…", @"copyTo", @"folder.badge.plus");
+    }
+    if (modDisk > 0) AddItemObj(menu, target, paths, @"Move to Folder…", @"moveTo", @"folder.badge.gearshape");
+    AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Share %lu Items", (unsigned long)n], @"share", @"square.and.arrow.up");
+
+    if (modDisk > 0 || phDel > 0) {
+        AddSeparator(menu);
+        NSString *delTitle = (phDel > 0 && modDisk == 0)
+            ? [NSString stringWithFormat:@"Delete %lu Items from Photos", (unsigned long)phDel]
+            : [NSString stringWithFormat:@"Move %lu Items to Trash", (unsigned long)(modDisk + phDel)];
+        AddItemObj(menu, target, paths, delTitle, @"trash", @"trash");
+    }
+    return menu;
 }
 
 NSMenu *LPContextMenu(NSString *path) {
     if (!path.length) return nil;
     LPHost *target = host;
+    if (target.selectedIndices.count > 1) {
+        NSArray<NSString *> *sel = [target selectedPaths];
+        if (sel.count > 1 && [sel containsObject:path]) return LPContextMenuForPaths(sel);
+    }
     BOOL isPhotos = LPIsPhotoURI(path);
     BOOL isVideo = LPIsVideoPath(path);
+    BOOL isSVG = LPIsSVGPath(path);
+    if (!isPhotos && !LPCanReadDiskFile(path)) return nil;
     NSMenu *menu = [NSMenu new];
     AddItem(menu, target, path, @"Copy", @"copy", @"doc.on.doc");
+    if (!isPhotos) AddItem(menu, target, path, @"Copy Path", @"copyPath", @"link");
+    if (!isVideo) {
+        AddItem(menu, target, path, @"Copy Text (OCR)", @"ocr", @"text.viewfinder");
+        AddItem(menu, target, path, @"Copy Subject (No Background)", @"copySubject", @"person.crop.rectangle");
+    }
+
     if (isPhotos) {
-        BOOL fav = LPPhotoIsFavorite(path);
-        AddItem(menu, target, path, fav ? @"Unfavorite" : @"Favorite", @"favorite", fav ? @"heart.slash" : @"heart");
-    } else {
-        AddItem(menu, target, path, @"Show in Finder", @"reveal", @"folder");
+        if (LPPhotoCanFavorite(path)) {
+            BOOL fav = LPPhotoIsFavorite(path);
+            AddItem(menu, target, path, fav ? @"Unfavorite" : @"Favorite", @"favorite", fav ? @"heart.slash" : @"heart");
+        }
+        if (!isVideo) {
+            AddSeparator(menu);
+            if (LPCanCropPath(path)) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
+            AddItem(menu, target, path, @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
+        }
+        if (LPPhotoCanDelete(path)) {
+            AddSeparator(menu);
+            AddItem(menu, target, path, @"Delete from Photos", @"trash", @"trash");
+        }
+        return menu;
+    }
+
+    AddSeparator(menu);
+    AddItem(menu, target, path, @"Show in Finder", @"reveal", @"folder");
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSMenu *apps = [NSMenu new];
+    for (NSURL *app in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
+        if ([app isEqual:NSBundle.mainBundle.bundleURL]) continue;
+        NSMenuItem *item = Command(app.lastPathComponent.stringByDeletingPathExtension, @"openWith", @"", target);
+        item.representedObject = @[url, app];
+        item.image = [NSWorkspace.sharedWorkspace iconForFile:app.path];
+        item.image.size = NSMakeSize(16, 16);
+        [apps addItem:item];
+    }
+    if (apps.numberOfItems > 0) {
         NSMenuItem *open = [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""];
         open.image = LPSymbol(@"arrow.up.forward.app");
-        NSMenu *apps = [NSMenu new];
         open.submenu = apps;
-        NSURL *url = [NSURL fileURLWithPath:path];
-        for (NSURL *app in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
-            if ([app isEqual:NSBundle.mainBundle.bundleURL]) continue;
-            NSMenuItem *item = Command(app.lastPathComponent.stringByDeletingPathExtension, @"openWith", @"", target);
-            item.representedObject = @[url, app];
-            item.image = [NSWorkspace.sharedWorkspace iconForFile:app.path];
-            item.image.size = NSMakeSize(16, 16);
-            [apps addItem:item];
-        }
-        [menu addItem:NSMenuItem.separatorItem];
-        if (!isVideo) {
-            AddItem(menu, target, path, @"Rotate Left", @"left", @"rotate.left");
-            AddItem(menu, target, path, @"Rotate Right", @"right", @"rotate.right");
-        }
-        AddItem(menu, target, path, @"Rename…", @"rename", @"pencil");
-        AddItem(menu, target, path, @"Copy to Folder…", @"copyTo", @"folder.badge.plus");
-        AddItem(menu, target, path, @"Move to Folder…", @"moveTo", @"folder.badge.gearshape");
     }
-    [menu addItem:NSMenuItem.separatorItem];
-    AddItem(menu, target, path, isPhotos ? @"Delete from Photos" : @"Move to Trash", @"trash", @"trash");
+
+    BOOL canRotate = LPCanRotatePath(path);
+    BOOL canCrop = LPCanCropPath(path);
+    BOOL canStrip = LPCanStripPath(path);
+    BOOL canModify = LPCanModifyDiskFile(path);
+
+    AddSeparator(menu);
+    if (canRotate) {
+        AddItem(menu, target, path, @"Rotate Left", @"left", @"rotate.left");
+        AddItem(menu, target, path, @"Rotate Right", @"right", @"rotate.right");
+        AddItem(menu, target, path, @"Flip Horizontal", @"flipH", @"arrow.left.and.right.righttriangle.left.righttriangle.right");
+        AddItem(menu, target, path, @"Flip Vertical", @"flipV", @"arrow.up.and.down.righttriangle.up.righttriangle.down");
+    }
+    if (canCrop) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
+    if (!isVideo || !LPIsMKVPath(path))
+        AddItem(menu, target, path, isVideo ? @"Export Video…" : @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
+    if (canStrip) AddItem(menu, target, path, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
+    if (isVideo) {
+        AddItem(menu, target, path, @"Save Video Frame…", @"grabFrame", @"camera.aperture");
+        if (!LPIsMKVPath(path)) AddItem(menu, target, path, @"Trim Video…", @"trimVideo", @"scissors");
+    }
+
+    AddSeparator(menu);
+    if (canModify) AddItem(menu, target, path, @"Rename…", @"rename", @"pencil");
+    AddItem(menu, target, path, @"Copy to Folder…", @"copyTo", @"folder.badge.plus");
+    if (canModify) AddItem(menu, target, path, @"Move to Folder…", @"moveTo", @"folder.badge.gearshape");
+    if (!isVideo && !isSVG) AddItem(menu, target, path, @"Set as Wallpaper", @"wallpaper", @"desktopcomputer");
+
+    if (canModify) {
+        AddSeparator(menu);
+        AddItem(menu, target, path, @"Move to Trash", @"trash", @"trash");
+    }
     return menu;
 }
 
@@ -233,50 +351,6 @@ static void PromptRename(LPHost *target, NSString *path) {
     if (editor && stemLen > 0) editor.selectedRange = NSMakeRange(0, stemLen);
 }
 
-static NSURL *UniqueDestURL(NSURL *dir, NSString *filename) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *candidate = [dir URLByAppendingPathComponent:filename];
-    if (![fm fileExistsAtPath:candidate.path]) return candidate;
-    NSString *stem = filename.stringByDeletingPathExtension;
-    NSString *ext = filename.pathExtension;
-    for (int n = 2; n < 1000; n++) {
-        NSString *alt = ext.length ? [NSString stringWithFormat:@"%@ %d.%@", stem, n, ext] :
-                                     [NSString stringWithFormat:@"%@ %d", stem, n];
-        candidate = [dir URLByAppendingPathComponent:alt];
-        if (![fm fileExistsAtPath:candidate.path]) return candidate;
-    }
-    return candidate;
-}
-
-static void TransferToFolder(LPHost *target, NSString *path, BOOL move) {
-    NSOpenPanel *panel = NSOpenPanel.openPanel;
-    panel.canChooseFiles = NO;
-    panel.canChooseDirectories = YES;
-    panel.canCreateDirectories = YES;
-    panel.allowsMultipleSelection = NO;
-    panel.prompt = move ? @"Move Here" : @"Copy Here";
-    NSString *lastDir = [NSUserDefaults.standardUserDefaults stringForKey:@"lastExportFolder"];
-    if (lastDir.length && [NSFileManager.defaultManager fileExistsAtPath:lastDir])
-        panel.directoryURL = [NSURL fileURLWithPath:lastDir];
-    [panel beginSheetModalForWindow:target.window completionHandler:^(NSModalResponse resp) {
-        if (resp != NSModalResponseOK || !panel.URL) return;
-        [NSUserDefaults.standardUserDefaults setObject:panel.URL.path forKey:@"lastExportFolder"];
-        NSURL *src = [NSURL fileURLWithPath:path];
-        NSURL *dst = UniqueDestURL(panel.URL, path.lastPathComponent);
-        NSFileManager *fm = NSFileManager.defaultManager;
-        BOOL ok = move ? [fm moveItemAtURL:src toURL:dst error:nil] : [fm copyItemAtURL:src toURL:dst error:nil];
-        LPRunOnHost(target, ^BOOL {
-            if (ok) {
-                LPToast([NSString stringWithFormat:@"%@ to %@", move ? @"Moved" : @"Copied", panel.URL.lastPathComponent]);
-                if (move) [target dispatch:@"changed" value:@"" number:0];
-            } else {
-                LPToast(move ? @"Couldn’t move file" : @"Couldn’t copy file");
-            }
-            return YES;
-        });
-    }];
-}
-
 static void PrintPhoto(LPHost *target, NSString *path) {
     NSImage *img = [target.images cached:path full:YES].image ?: target.pane.canvas.photo.image;
     if (!img) return;
@@ -296,18 +370,26 @@ static void PrintPhoto(LPHost *target, NSString *path) {
 
 void loupe_action(TEXT(action), TEXT(file)) {
     LPHost *target = host;
-    NSString *command = STRING(action), *path = STRING(file);
+    NSString *command = STRING(action);
+    NSArray<NSString *> *paths = LPDecodePaths(file, fileLength);
+    NSString *path = paths.firstObject ?: @"";
     BOOL isPhotos = LPIsPhotoURI(path);
     NSURL *url = (path.length && !isPhotos) ? [NSURL fileURLWithPath:path] : nil;
 
     if ([command isEqual:@"clearRecentMenu"]) [appDelegate.menus[@"recent"] removeAllItems];
+    else if ([command isEqual:@"selectAll"]) [target selectAllPhotos];
     else if ([command isEqual:@"newWindow"]) {
         uint64_t h = loupe_new_viewer();
         if (h) [appDelegate spawnWindowWithHandle:h ownsHandle:YES cascade:YES];
     } else if ([command isEqual:@"openPanel"]) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.canChooseFiles = panel.canChooseDirectories = panel.allowsMultipleSelection = YES;
-        panel.allowedContentTypes = @[UTTypeImage, UTTypeMovie];
+        NSMutableArray<UTType *> *types = [@[UTTypeImage, UTTypeMovie] mutableCopy];
+        UTType *mkv = [UTType typeWithFilenameExtension:@"mkv"];
+        UTType *webm = [UTType typeWithFilenameExtension:@"webm"];
+        if (mkv) [types addObject:mkv];
+        if (webm) [types addObject:webm];
+        panel.allowedContentTypes = types;
         [panel beginSheetModalForWindow:target.window completionHandler:^(NSModalResponse response) {
             if (response == NSModalResponseOK) [target openURLs:panel.URLs];
         }];
@@ -316,6 +398,8 @@ void loupe_action(TEXT(action), TEXT(file)) {
         [NSUserDefaults.standardUserDefaults setBool:target.sidebar.collapsed forKey:@"sidebarCollapsed"];
     } else if ([command isEqual:@"grid"]) {
         BOOL on = [path isEqual:@"1"];
+        [target.pane endCrop];
+        [target.pane endCompare];
         if (on) {
             target.sidebarWasCollapsedBeforeGrid = target.sidebar.collapsed;
             target.sidebar.collapsed = YES;
@@ -343,32 +427,78 @@ void loupe_action(TEXT(action), TEXT(file)) {
              ([command isEqual:@"exitFullscreen"] && (target.window.styleMask & NSWindowStyleMaskFullScreen)))
         [target.window toggleFullScreen:nil];
     else if ([command isEqual:@"reveal"] && url) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
-    else if ([command isEqual:@"copy"]) {
-        if (isPhotos) { LPPhotoCopy(path); return; }
+    else if ([command isEqual:@"copyPath"]) {
+        NSMutableArray<NSString *> *diskPaths = [NSMutableArray array];
+        for (NSString *p in paths) if (!LPIsPhotoURI(p)) [diskPaths addObject:p];
+        if (!diskPaths.count) return;
         NSPasteboard *pb = NSPasteboard.generalPasteboard;
         [pb clearContents];
-        [pb writeObjects:@[url]];
-        NSData *tiff = [target.images cached:path full:YES].image.TIFFRepresentation;
-        if (tiff) [pb setData:tiff forType:NSPasteboardTypeTIFF];
+        [pb setString:[diskPaths componentsJoinedByString:@"\n"] forType:NSPasteboardTypeString];
+        LPToast(diskPaths.count == 1 ? @"Copied path" : [NSString stringWithFormat:@"Copied %lu paths", (unsigned long)diskPaths.count]);
+    } else if ([command isEqual:@"ocr"]) {
+        LPOcrImage(target, path);
+    } else if ([command isEqual:@"copySubject"]) {
+        LPCopySubject(target, path);
+    } else if ([command isEqual:@"stripMeta"]) {
+        LPStripMetadataPaths(target, paths);
+    } else if ([command isEqual:@"crop"]) {
+        if (!target.pane.gridVisible && LPCanCropPath(path)) [target.pane beginCrop:path];
+    } else if ([command isEqual:@"compare"]) {
+        [target.pane beginCompare:paths.count > 1 ? paths : [target selectedPaths]];
+    } else if ([command isEqual:@"convert"]) {
+        LPPresentConvertSheet(target, paths);
+    } else if ([command isEqual:@"wallpaper"]) {
+        LPSetWallpaper(target, path);
+    } else if ([command isEqual:@"grabFrame"]) {
+        LPGrabVideoFrame(target, path);
+    } else if ([command isEqual:@"trimVideo"]) {
+        LPPresentTrimVideoSheet(target, path);
+    } else if ([command isEqual:@"copy"]) {
+        if (isPhotos) { LPPhotoCopy(path); return; }
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        for (NSString *p in paths) if (!LPIsPhotoURI(p)) [urls addObject:[NSURL fileURLWithPath:p]];
+        if (!urls.count) return;
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        [pb writeObjects:urls];
+        if (urls.count == 1) {
+            NSData *tiff = [target.images cached:path full:YES].image.TIFFRepresentation;
+            if (tiff) [pb setData:tiff forType:NSPasteboardTypeTIFF];
+        }
         LPToast(@"Copied");
     } else if ([command isEqual:@"share"]) {
         NSButton *button = target.buttons[@"share"];
-        if (isPhotos) { LPPhotoShare(path, button); return; }
-        NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:@[url]];
+        if (isPhotos) {
+            if (paths.count > 1) LPPhotoShareMany(paths, button);
+            else LPPhotoShare(path, button);
+            return;
+        }
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        for (NSString *p in paths) if (!LPIsPhotoURI(p)) [urls addObject:[NSURL fileURLWithPath:p]];
+        if (!urls.count) return;
+        NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:urls];
         [picker showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
     } else if ([command isEqual:@"deletePhoto"] && isPhotos) {
         LPPhotoDelete(path);
+    } else if ([command isEqual:@"deletePhotos"] && paths.count) {
+        LPPhotoDeleteMany(paths);
     } else if ([command isEqual:@"favorite"] && isPhotos) {
-        LPPhotoToggleFavorite(path);
+        if (paths.count > 1) LPPhotoToggleFavoriteMany(paths);
+        else LPPhotoToggleFavorite(path);
     } else if ([command isEqual:@"rename"] && !isPhotos) {
-        PromptRename(target, path);
-    } else if ([command isEqual:@"copyTo"] && !isPhotos) {
-        TransferToFolder(target, path, NO);
-    } else if ([command isEqual:@"moveTo"] && !isPhotos) {
-        TransferToFolder(target, path, YES);
+        if (paths.count > 1) LPPresentBatchRenameSheet(target, paths);
+        else PromptRename(target, path);
+    } else if ([command isEqual:@"copyTo"]) {
+        LPTransferPathsToFolder(target, paths, NO);
+    } else if ([command isEqual:@"moveTo"]) {
+        LPTransferPathsToFolder(target, paths, YES);
     } else if ([command isEqual:@"print"]) {
         PrintPhoto(target, path);
     } else if ([command hasPrefix:@"zoom"] || [command isEqual:@"fit"] || command.integerValue > 0) {
+        if (target.pane.compareVisible) {
+            [target.pane.compareView adjustZoom:command];
+            return;
+        }
         if (target.pane.gridVisible) {
             if ([command isEqual:@"zoomIn"]) [target.pane.grid scaleTiles:1.18];
             else if ([command isEqual:@"zoomOut"]) [target.pane.grid scaleTiles:1.0 / 1.18];

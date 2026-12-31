@@ -11,6 +11,11 @@ priv struct Source {
 priv enum Undo {
     Trash { photo: Photo, destination: str }
     Rotate { path: str, clockwise: bool }
+    Flip { path: str, horizontal: bool }
+    BatchTrash { items: Vec<Photo>, destinations: Vec<str> }
+    BatchRotate { paths: Vec<str>, clockwise: bool }
+    BatchFlip { paths: Vec<str>, horizontal: bool }
+    Backup { path: str, backup: str, label: str }
 }
 
 priv struct Viewer {
@@ -64,8 +69,10 @@ priv fn remember(mut paths: Vec<str>, folder: str) {
 priv fn undo_title(stack: Vec<Undo>) -> str {
     if stack.is_empty() { return "" }
     match stack[stack.len() - 1] {
-        .Trash { .. } => "Undo Move to Trash",
-        .Rotate { .. } => "Undo Rotate",
+        .Trash { .. } | .BatchTrash { .. } => "Undo Move to Trash",
+        .Rotate { .. } | .BatchRotate { .. } => "Undo Rotate",
+        .Flip { .. } | .BatchFlip { .. } => "Undo Flip",
+        .Backup { label, .. } => label.clone(),
     }
 }
 
@@ -328,6 +335,62 @@ priv fn rotate(mut v: Viewer, path: str, clockwise: bool, record: bool) -> bool 
     true
 }
 
+priv fn flip(mut v: Viewer, path: str, horizontal: bool, record: bool) -> bool needs { Mac } {
+    if is_photos(path) {
+        Mac.toast("Flip is only available for files on disk")
+        return false
+    }
+    if !Mac.flip(path, horizontal) {
+        Mac.toast("This file type can’t be flipped")
+        return false
+    }
+    if record { v.undo.push(.Flip { path: path.clone(), horizontal }) }
+    Mac.invalidate(path)
+    if path == v.album.current() { show(mut v, true) }
+    else { controls(v) }
+    true
+}
+
+priv fn batch_rotate(mut v: Viewer, paths: Vec<str>, clockwise: bool, record: bool) needs { Mac } {
+    let done: Vec<str> = []
+    for p in paths {
+        if !is_photos(p) && Mac.rotate(p, clockwise) {
+            Mac.invalidate(p)
+            done.push(p.clone())
+        }
+    }
+    if done.is_empty() {
+        Mac.toast("None of the selected files can be rotated")
+        return
+    }
+    let count = done.len()
+    let cur = v.album.current()
+    let hit_cur = done.find_index({ p => p == cur }).is_some()
+    if record { v.undo.push(.BatchRotate { paths: move done, clockwise }) }
+    if hit_cur { show(mut v, true) } else { controls(v) }
+    if record { Mac.toast("Rotated $count items") }
+}
+
+priv fn batch_flip(mut v: Viewer, paths: Vec<str>, horizontal: bool, record: bool) needs { Mac } {
+    let done: Vec<str> = []
+    for p in paths {
+        if !is_photos(p) && Mac.flip(p, horizontal) {
+            Mac.invalidate(p)
+            done.push(p.clone())
+        }
+    }
+    if done.is_empty() {
+        Mac.toast("None of the selected files can be flipped")
+        return
+    }
+    let count = done.len()
+    let cur = v.album.current()
+    let hit_cur = done.find_index({ p => p == cur }).is_some()
+    if record { v.undo.push(.BatchFlip { paths: move done, horizontal }) }
+    if hit_cur { show(mut v, true) } else { controls(v) }
+    if record { Mac.toast("Flipped $count items") }
+}
+
 priv fn remove_from_all(mut v: Viewer, path: str) -> Option<Photo> {
     let .Some(i) = v.all_items.find_index({ p => p.path == path }) else { return .None }
     let .Ok(photo) = try v.all_items.remove(i) else { return .None }
@@ -356,6 +419,39 @@ priv fn trash(mut v: Viewer, path: str) needs { Mac } {
     Mac.toast("Moved to Trash  ·  ⌘Z to undo")
 }
 
+priv fn batch_trash(mut v: Viewer, paths: Vec<str>) needs { Mac } {
+    let photo_uris: Vec<str> = []
+    let items: Vec<Photo> = []
+    let dests: Vec<str> = []
+    let buffer = Vec.filled<u8>(16384, 0)
+    for p in paths {
+        if is_photos(p) {
+            photo_uris.push(p.clone())
+            continue
+        }
+        if v.album.find(p).is_none() { continue }
+        let size = Mac.trash(p, mut buffer)
+        if size == 0 || size > buffer.len() { continue }
+        let dest = std.bytes.to_str(buffer.view_of()[0..size]) ?? ""
+        if remove_from_all(mut v, p) is .Some(photo) {
+            items.push(move photo)
+            dests.push(move dest)
+            Mac.invalidate(p)
+        }
+    }
+    if !photo_uris.is_empty() {
+        Mac.action("deletePhotos", encode_paths(photo_uris))
+    }
+    if !items.is_empty() {
+        let count = items.len()
+        let keep = v.album.current()
+        let index = v.album.index
+        v.undo.push(.BatchTrash { items: move items, destinations: move dests })
+        resort(mut v, keep, index)
+        Mac.toast("Moved $count items to Trash  ·  ⌘Z to undo")
+    }
+}
+
 priv fn handle_renamed(mut v: Viewer, old_path: str, new_path: str) needs { Mac } {
     if old_path.is_empty() || new_path.is_empty() { return }
     let name_at = file_name_start(new_path).to_u32()
@@ -369,6 +465,37 @@ priv fn handle_renamed(mut v: Viewer, old_path: str, new_path: str) needs { Mac 
     Mac.invalidate(old_path)
     let keep = if v.album.current() == old_path { new_path } else { v.album.current() }
     resort(mut v, keep, v.album.index)
+}
+
+priv fn handle_batch_renamed(mut v: Viewer, pairs: Vec<str>) needs { Mac } {
+    if pairs.len() < 2 { return }
+    let cur = v.album.current()
+    let keep = cur.clone()
+    let i: u64 = 0
+    while i + 1 < pairs.len() {
+        let old_p = pairs[i].clone()
+        let new_p = pairs[i + 1].clone()
+        let name_at = file_name_start(new_p).to_u32()
+        for j in 0..v.all_items.len() {
+            if v.all_items[j].path == old_p {
+                v.all_items[j].path = new_p.clone()
+                v.all_items[j].name_at = name_at
+                break
+            }
+        }
+        Mac.invalidate(old_p)
+        if cur == old_p { keep = new_p }
+        i += 2
+    }
+    resort(mut v, keep, v.album.index)
+}
+
+priv fn handle_backup(mut v: Viewer, path: str, backup: str, label: str) needs { Mac } {
+    if path.is_empty() || backup.is_empty() { return }
+    v.undo.push(.Backup { path: path.clone(), backup: backup.clone(), label: label.clone() })
+    Mac.invalidate(path)
+    if path == v.album.current() { show(mut v, true) }
+    else { controls(v) }
 }
 
 priv fn undo(mut v: Viewer) needs { Mac } {
@@ -385,11 +512,54 @@ priv fn undo(mut v: Viewer) needs { Mac } {
             resort(mut v, path, 0)
             Mac.toast("Restored")
         },
+        .BatchTrash { items, destinations } => {
+            let restored: u64 = 0
+            let first = ""
+            for i in 0..items.len() {
+                if i < destinations.len() && Mac.restore(destinations[i], items[i].path) {
+                    if first.is_empty() { first = items[i].path.clone() }
+                    v.all_items.push(items[i].clone())
+                    restored += 1
+                }
+            }
+            if restored == 0 {
+                Mac.toast("Couldn’t restore")
+                return
+            }
+            resort(mut v, first, 0)
+            Mac.toast("Restored $restored items")
+        },
         .Rotate { path, clockwise } => {
             let target = path.clone()
             let direction = !clockwise
             if !rotate(mut v, target, direction, false) { return }
             if v.album.find(target) is .Some(i) { navigate(mut v, i.to_i64(), false) }
+        },
+        .BatchRotate { paths, clockwise } => {
+            let list = Vec.with_capacity<str>(paths.len())
+            for p in paths { list.push(p.clone()) }
+            batch_rotate(mut v, list, !clockwise, false)
+        },
+        .Flip { path, horizontal } => {
+            let target = path.clone()
+            if !flip(mut v, target, horizontal, false) { return }
+            if v.album.find(target) is .Some(i) { navigate(mut v, i.to_i64(), false) }
+        },
+        .BatchFlip { paths, horizontal } => {
+            let list = Vec.with_capacity<str>(paths.len())
+            for p in paths { list.push(p.clone()) }
+            batch_flip(mut v, list, horizontal, false)
+        },
+        .Backup { path, backup, .. } => {
+            let target = path.clone()
+            if !Mac.restore(backup, target) {
+                Mac.toast("Couldn’t undo")
+                return
+            }
+            Mac.invalidate(target)
+            if target == v.album.current() { show(mut v, true) }
+            else if v.album.find(target) is .Some(i) { navigate(mut v, i.to_i64(), false) }
+            Mac.toast("Restored original")
         },
     }
     v.undo.truncate(last)

@@ -15,5 +15,14 @@ sips -s format jpeg -z 480 800 photos/photo10.png --out photos/photo2.jpg >/dev/
 cp photos/photo10.png photos/Trip/nested.png
 cp photos/photo10.png photos/.hidden/hidden.png
 cp photos/photo10.png photos/Test.app/Contents/icon.png
+if command -v ffmpeg >/dev/null 2>&1; then
+  mkdir -p "$temp/media"
+  ffmpeg -v error -y -f lavfi -i testsrc=duration=1.2:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.2 \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac "$temp/media/clip.mkv"
+  ffmpeg -v error -y -f lavfi -i testsrc=duration=1.2:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.2 \
+    -c:v libvpx-vp9 -pix_fmt yuv420p -b:v 200k -c:a libopus "$temp/media/clip.webm"
+  ffmpeg -v error -y -f lavfi -i testsrc=duration=1.0:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.0 \
+    -c:v hevc_videotoolbox -pix_fmt yuv420p -c:a flac "$temp/media/hevc.mkv" 2>/dev/null || true
+fi
 blood build --release -o LoupeSmoke
 ./LoupeSmoke "$temp/photos"

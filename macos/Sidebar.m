@@ -105,6 +105,12 @@
     return index < _photoCount ? (NSInteger)_photoRows[index] : NSNotFound;
 }
 
+- (NSString *)pathForPhoto:(NSUInteger)index {
+    if (index >= _photoCount) return nil;
+    NSUInteger row = _photoRows[index];
+    return (row < _rows.count && [_rows[row] isKindOfClass:NSString.class]) ? _rows[row] : nil;
+}
+
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return _rows.count; }
 - (BOOL)tableView:(NSTableView *)table isGroupRow:(NSInteger)row {
     return _hasGroups && ![_rows[row] isKindOfClass:NSString.class];
@@ -142,6 +148,16 @@
         thumb.pendingToken = nil;
     }
     BOOL selected = self.selectedRow == row;
+    if (_owner.selectedIndices.count > 1) {
+        NSUInteger lo = 0, hi = _photoCount;
+        while (lo < hi) {
+            NSUInteger mid = lo + (hi - lo) / 2;
+            uint32_t v = _photoRows[mid];
+            if (v < (uint32_t)row) lo = mid + 1;
+            else if (v > (uint32_t)row) hi = mid;
+            else { selected = [_owner.selectedIndices containsIndex:mid]; break; }
+        }
+    }
     thumb.layer.borderWidth = selected ? 2.5 : 0;
     thumb.alphaValue = selected ? 1 : 0.8;
     NSString *path = _rows[row];
@@ -184,7 +200,11 @@
         uint32_t v = _photoRows[mid];
         if (v < (uint32_t)row) lo = mid + 1;
         else if (v > (uint32_t)row) hi = mid;
-        else { [_owner dispatch:@"select" value:@"" number:(int64_t)mid]; return; }
+        else {
+            NSEventModifierFlags mods = NSApp.currentEvent.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift);
+            [_owner modifySelectionAt:mid modifiers:mods];
+            return;
+        }
     }
 }
 - (void)selectPhoto:(NSUInteger)index {
@@ -192,11 +212,19 @@
     NSInteger row = _photoRows[index];
     [self selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
     [self scrollRowToVisible:row];
+    [self syncSelection:_owner.selectedIndices.count > 1 ? _owner.selectedIndices : [NSIndexSet indexSetWithIndex:index]];
+}
+- (void)syncSelection:(NSIndexSet *)indices {
+    NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
+    [indices enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        if (idx < self->_photoCount) [rows addIndex:self->_photoRows[idx]];
+    }];
     [self enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *view, NSInteger visible) {
         NSView *cell = [view viewAtColumn:0];
         if ([cell isKindOfClass:LPThumb.class]) {
-            cell.layer.borderWidth = visible == row ? 2.5 : 0;
-            cell.alphaValue = visible == row ? 1 : 0.8;
+            BOOL sel = [rows containsIndex:(NSUInteger)visible];
+            cell.layer.borderWidth = sel ? 2.5 : 0;
+            cell.alphaValue = sel ? 1 : 0.8;
         }
     }];
 }
@@ -220,6 +248,9 @@ void loupe_end_rows(TEXT(footer)) {
         }
     }
     host.table.footer.stringValue = text;
+    [host.selectedIndices removeAllIndexes];
+    host.selectionAnchor = -1;
+    [host.pane updateBulkBar:nil];
     [host.table reloadData];
     [host.pane.grid reloadFromRows:host.table.rows photoCount:host.table.photoCount];
 }
@@ -229,6 +260,11 @@ void loupe_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
     host.window.title = LPIsPhotoURI(raw) ? LPPhotoTitle(raw, YES) : raw;
     host.subtitle = STRING(subtitle);
     host.window.subtitle = host.subtitle;
+    if (host.selectedIndices.count <= 1 && index < host.table.photoCount) {
+        [host.selectedIndices removeAllIndexes];
+        [host.selectedIndices addIndex:(NSUInteger)index];
+        host.selectionAnchor = (NSInteger)index;
+    }
     [host.table selectPhoto:index];
     [host.pane.grid selectPhoto:index];
     [host.pane updateArrows:index count:host.table.photoCount];

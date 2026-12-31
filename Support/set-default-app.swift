@@ -11,7 +11,8 @@ let app = URL(fileURLWithPath: CommandLine.arguments[1])
 var identifiers: Set<String> = [
     UTType.jpeg.identifier, UTType.png.identifier, UTType.heic.identifier, UTType.heif.identifier,
     UTType.gif.identifier, UTType.tiff.identifier, UTType.bmp.identifier, UTType.webP.identifier,
-    "public.avif", "public.jpeg-2000", "com.adobe.raw-image", "public.camera-raw-image",
+    UTType.svg.identifier, "public.avif", "public.jpeg-xl", "public.jpeg-2000",
+    "com.adobe.raw-image", "public.camera-raw-image",
 ]
 for id in (CGImageSourceCopyTypeIdentifiers() as? [String]) ?? [] {
     if let type = UTType(id), type.conforms(to: .rawImage) { identifiers.insert(id) }

@@ -27,12 +27,30 @@ typedef struct {
     int64_t percent, fitted;
 } LPLens;
 
+typedef struct {
+    uint64_t track_num;
+    int64_t pts_ns;
+    int64_t duration_ns;
+    uint64_t offset;
+    uint64_t length;
+    uint32_t flags;
+} LPMkvPacket;
+
 extern uint64_t loupe_new_viewer(void);
 extern void loupe_drop_viewer(uint64_t handle);
 extern bool loupe_event(uint64_t handle, TEXT(action), TEXT(data), int64_t number);
 extern void loupe_zoom(LPLens *lens, TEXT(command), double amount);
 extern int64_t loupe_swipe(double dx, double dy);
 extern int64_t loupe_orientation(int64_t current, bool clockwise);
+extern int64_t loupe_flip_orientation(int64_t current, bool horizontal);
+
+extern uint64_t loupe_mkv_open(const uint8_t *data, size_t dataLength);
+extern uint64_t loupe_mkv_info(uint64_t handle, uint8_t *out, size_t outLength);
+extern bool loupe_mkv_next(uint64_t handle, const uint8_t *data, size_t dataLength, LPMkvPacket *pkt);
+extern int64_t loupe_mkv_seek(uint64_t handle, const uint8_t *data, size_t dataLength, int64_t target_ns);
+extern void loupe_mkv_drop(uint64_t handle);
+extern uint64_t loupe_parse_subtitles(const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
+extern uint64_t loupe_clean_subtitle(const uint8_t *raw, size_t rawLength, bool is_ass, uint8_t *out, size_t outLength);
 
 NSData *LPEncodePaths(NSArray<NSString *> *paths);
 NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length);
@@ -42,6 +60,7 @@ void LPToast(NSString *text);
 void LPZoomLabel(NSString *text);
 void LPHover(BOOL inside);
 NSMenu *LPContextMenu(NSString *path);
+NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths);
 void LPOpen(NSArray<NSURL *> *urls);
 void LPStopWatch(void);
 
@@ -56,8 +75,20 @@ void LPStopWatch(void);
 
 BOOL LPIsPhotoURI(NSString *path);
 BOOL LPIsVideoPath(NSString *path);
+BOOL LPIsMKVPath(NSString *path);
+BOOL LPIsSVGPath(NSString *path);
+BOOL LPCanReadDiskFile(NSString *path);
+BOOL LPCanModifyDiskFile(NSString *path);
+BOOL LPCanRotatePath(NSString *path);
+BOOL LPCanCropPath(NSString *path);
+BOOL LPCanStripPath(NSString *path);
 BOOL LPPhotoIsLive(NSString *uri);
 BOOL LPPhotoIsFavorite(NSString *uri);
+BOOL LPPhotoCanFavorite(NSString *uri);
+BOOL LPPhotoCanDelete(NSString *uri);
+void LPPhotoDeleteMany(NSArray<NSString *> *uris);
+void LPPhotoToggleFavoriteMany(NSArray<NSString *> *uris);
+void LPPhotoShareMany(NSArray<NSString *> *uris, NSView *anchor);
 int64_t LPPhotoKind(NSString *path);
 NSString *LPPhotoSourceTitle(NSString *root);
 NSString *LPPhotoTitle(NSString *uri, BOOL fetchFilename);
@@ -89,9 +120,23 @@ NSString *LPFormatDuration(double seconds);
 - (void)keepFull:(NSArray<NSString *> *)paths;
 @end
 
+LPImage *LPDecodeMKVThumb(NSString *path);
+BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, double *outDuration, NSString **outCodec);
+
+@interface LPVideoHostView : NSView
+@property (readonly) BOOL playingVideo;
+@property (readonly) NSString *currentPath;
+- (void)openPath:(NSString *)path;
+- (void)stop;
+- (BOOL)handleKeyEvent:(NSEvent *)event;
+- (BOOL)loadSubtitleURL:(NSURL *)url;
+- (CGImageRef)copyCurrentFrameImage CF_RETURNS_RETAINED;
+@end
+
 @interface LPCanvas : NSScrollView
 @property NSString *path;
 @property NSImageView *photo;
+@property LPVideoHostView *videoHost;
 @property BOOL zoomLocked;
 - (void)show:(LPImage *)image path:(NSString *)path fade:(BOOL)fade;
 - (void)showVideo:(NSString *)path;

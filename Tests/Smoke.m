@@ -133,6 +133,164 @@ static void CheckWindow(NSURL *folder) {
     CHECK(LPEvent(@"last", @"", 0));
     WAIT_FOR([host.pane.canvas.path.lastPathComponent isEqual:@"nested.png"]);
     CHECK([host.window.title isEqual:@"nested.png"]);
+
+    // SVG rotation (90 -> 180 -> 270 -> 0 unwrap + undo) and intelligent context menus.
+    BOOL (^menuHas)(NSMenu *, NSString *) = ^BOOL(NSMenu *m, NSString *cmd) {
+        for (NSMenuItem *it in m.itemArray) if ([it.identifier isEqual:cmd]) return YES;
+        return NO;
+    };
+    BOOL (^menuHasCleanSeps)(NSMenu *) = ^BOOL(NSMenu *m) {
+        if (!m.numberOfItems) return NO;
+        if (m.itemArray.firstObject.isSeparatorItem || m.itemArray.lastObject.isSeparatorItem) return NO;
+        for (NSUInteger i = 1; i < m.itemArray.count; i++) {
+            if (m.itemArray[i].isSeparatorItem && m.itemArray[i - 1].isSeparatorItem) return NO;
+        }
+        return YES;
+    };
+
+    NSURL *svgURL = [folder URLByAppendingPathComponent:@"vector.svg"];
+    NSString *svgText = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        @"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\">"
+                        @"<defs><linearGradient id=\"g\"><stop offset=\"0%\" stop-color=\"red\"/></linearGradient></defs>"
+                        @"<rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"url(#g)\"/>"
+                        @"<rect x=\"0\" y=\"0\" width=\"40\" height=\"40\" fill=\"blue\"/>"
+                        @"</svg>\n";
+    CHECK([svgText writeToURL:svgURL atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(LPCanRotatePath(svgURL.path));
+    NSMenu *svgMenu = LPContextMenu(svgURL.path);
+    CHECK(menuHasCleanSeps(svgMenu));
+    CHECK(menuHas(svgMenu, @"left") && menuHas(svgMenu, @"right") && menuHas(svgMenu, @"trash"));
+
+    LPOpen(@[svgURL]);
+    WAIT_FOR([host.window.title isEqual:@"vector.svg"] && [host.window.subtitle containsString:@"200 × 100"]);
+    CHECK([appDelegate validateMenuItem:appDelegate.commands[@"right"]]);
+
+    // 4 consecutive clockwise rotations -> 6 (90), 3 (180), 8 (270), 1 (clean unwrap)
+    CHECK(LPEvent(@"right", @"", 0));
+    WAIT_FOR([host.window.subtitle containsString:@"100 × 200"] && [host.info.string containsString:@"100 × 200"]);
+    NSString *rot90 = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK([rot90 containsString:@"data-loupe-orient=\"6\""] && ![rot90 containsString:@"xmlns=\"\""]);
+    CHECK(LPEvent(@"right", @"", 0));
+    WAIT_FOR([host.window.subtitle containsString:@"200 × 100"]);
+    NSString *rot180 = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK([rot180 containsString:@"data-loupe-orient=\"3\""]);
+    CHECK(LPEvent(@"right", @"", 0));
+    WAIT_FOR([host.window.subtitle containsString:@"100 × 200"]);
+    CHECK(LPEvent(@"right", @"", 0));
+    WAIT_FOR([host.window.subtitle containsString:@"200 × 100"]);
+    NSString *rot360 = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK(![rot360 containsString:@"data-loupe-orient"]);
+
+    // Flip H then Undo restores clean unwrapped SVG.
+    CHECK(LPEvent(@"flipH", @"", 0));
+    NSString *flipped = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK([flipped containsString:@"data-loupe-orient=\"2\""]);
+    CHECK(LPEvent(@"undo", @"", 0));
+    NSString *unflipped = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK(![unflipped containsString:@"data-loupe-orient"]);
+
+    // Rotate CCW then Undo restores 200x100 and unwraps cleanly.
+    CHECK(LPEvent(@"left", @"", 0));
+    WAIT_FOR([host.window.subtitle containsString:@"100 × 200"]);
+    CHECK(LPEvent(@"undo", @"", 0));
+    WAIT_FOR([host.window.subtitle containsString:@"200 × 100"]);
+    NSString *undone = [NSString stringWithContentsOfURL:svgURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK(![undone containsString:@"data-loupe-orient"]);
+
+    // Multi-select, bulk context menu, batch rotate + single undo, Compare mode, Strip EXIF + undo.
+    NSString *p1 = first.path.stringByStandardizingPath, *p2 = second.path.stringByStandardizingPath;
+    LPOpen(@[first, second]);
+    WAIT_FOR(host.table.photoCount == 2);
+    [host selectAllPhotos];
+    CHECK(host.selectedIndices.count == 2);
+    CHECK(!host.pane.bulkBar.hidden);
+    NSMenu *bulkMenu = LPContextMenu(p1);
+    CHECK(menuHas(bulkMenu, @"compare") && menuHas(bulkMenu, @"convert") && menuHas(bulkMenu, @"rename"));
+    CHECK(LPEventData(@"right", LPEncodePaths(@[p1, p2]), 0));
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo Rotate"]);
+    CHECK(LPEvent(@"undo", @"", 0));
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo"]);
+    CHECK(LPEvent(@"compare", @"", 0));
+    CHECK(host.pane.compareVisible && host.pane.compareView.active);
+    [host.pane endCompare];
+    CHECK(!host.pane.compareVisible);
+    [host clearMultiSelection];
+    CHECK(host.selectedIndices.count == 1 && host.pane.bulkBar.hidden);
+
+    // Strip metadata + single undo on JPEG
+    LPStripMetadataPaths(host, @[p1]);
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo Strip Metadata"]);
+    CHECK(LPEvent(@"undo", @"", 0));
+    CHECK([appDelegate.commands[@"undo"].title isEqual:@"Undo"]);
+
+    // Real MKV (H.264+AAC) and WebM (VP9+Opus) Blood demuxer + VideoToolbox hardware thumb & playback.
+    NSURL *mediaDir = [[folder URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"media"];
+    NSURL *mkvURL = [mediaDir URLByAppendingPathComponent:@"clip.mkv"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:mkvURL.path]) {
+        NSUInteger mw = 0, mh = 0; double mdur = 0; NSString *mcodec = nil;
+        CHECK(LPMKVProbeDimensions(mkvURL.path, &mw, &mh, &mdur, &mcodec));
+        CHECK(mw == 320 && mh == 180 && mdur > 0.5 && [mcodec isEqualToString:@"V_MPEG4/ISO/AVC"]);
+        LPImage *mkvThumb = LPDecodeMKVThumb(mkvURL.path);
+        CHECK(mkvThumb && mkvThumb.image.isValid && mkvThumb.pixels.width == 320 && mkvThumb.pixels.height == 180);
+        LPOpen(@[mkvURL]);
+        WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
+        CGImageRef frame = [host.pane.canvas.videoHost copyCurrentFrameImage];
+        CHECK(frame != NULL && CGImageGetWidth(frame) == 320 && CGImageGetHeight(frame) == 180);
+        CGImageRelease(frame);
+        [host.pane.canvas stopMedia];
+    }
+    NSURL *webmURL = [mediaDir URLByAppendingPathComponent:@"clip.webm"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:webmURL.path]) {
+        NSUInteger ww = 0, wh = 0; double wdur = 0; NSString *wcodec = nil;
+        CHECK(LPMKVProbeDimensions(webmURL.path, &ww, &wh, &wdur, &wcodec));
+        CHECK(ww == 320 && wh == 180 && wdur > 0.5 && [wcodec isEqualToString:@"V_VP9"]);
+        LPImage *webmThumb = LPDecodeMKVThumb(webmURL.path);
+        CHECK(webmThumb && webmThumb.image.isValid && webmThumb.pixels.width == 320 && webmThumb.pixels.height == 180);
+        LPOpen(@[webmURL]);
+        WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
+        [host.pane.canvas stopMedia];
+    }
+    NSURL *hevcURL = [mediaDir URLByAppendingPathComponent:@"hevc.mkv"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:hevcURL.path]) {
+        NSUInteger hw = 0, hh = 0; double hdur = 0; NSString *hcodec = nil;
+        CHECK(LPMKVProbeDimensions(hevcURL.path, &hw, &hh, &hdur, &hcodec));
+        CHECK(hw == 320 && hh == 180 && [hcodec isEqualToString:@"V_MPEGH/ISO/HEVC"]);
+        LPImage *hevcThumb = LPDecodeMKVThumb(hevcURL.path);
+        CHECK(hevcThumb && hevcThumb.image.isValid && hevcThumb.pixels.width == 320 && hevcThumb.pixels.height == 180);
+    }
+
+    // Non-rotatable format (GIF) omits Rotate from context menu and disables it in menu bar.
+    NSURL *gifURL = [folder URLByAppendingPathComponent:@"tiny.gif"];
+    const uint8_t gifBytes[] = {
+        0x47,0x49,0x46,0x38,0x39,0x61, 0x01,0x00, 0x01,0x00, 0x80,0x00,0x00,
+        0x00,0x00,0x00, 0xFF,0xFF,0xFF, 0x2C, 0x00,0x00,0x00,0x00, 0x01,0x00,0x01,0x00, 0x00,
+        0x02,0x02,0x44,0x01,0x00, 0x3B
+    };
+    CHECK([[NSData dataWithBytes:gifBytes length:sizeof(gifBytes)] writeToURL:gifURL atomically:YES]);
+    CHECK(!LPCanRotatePath(gifURL.path));
+    NSMenu *gifMenu = LPContextMenu(gifURL.path);
+    CHECK(menuHasCleanSeps(gifMenu));
+    CHECK(!menuHas(gifMenu, @"left") && !menuHas(gifMenu, @"right"));
+    CHECK(menuHas(gifMenu, @"copy") && menuHas(gifMenu, @"rename") && menuHas(gifMenu, @"trash"));
+    LPOpen(@[gifURL]);
+    WAIT_FOR([host.window.title isEqual:@"tiny.gif"]);
+    CHECK(![appDelegate validateMenuItem:appDelegate.commands[@"right"]]);
+    CHECK([appDelegate validateMenuItem:appDelegate.commands[@"rename"]]);
+
+    // Read-only folder omits mutating actions (Rotate, Rename, Move, Trash) while keeping Copy/Reveal/Copy to Folder.
+    NSURL *roDir = [folder URLByAppendingPathComponent:@"Locked"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtURL:roDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSURL *roImg = [roDir URLByAppendingPathComponent:@"locked.jpg"];
+    CHECK([NSFileManager.defaultManager copyItemAtURL:first toURL:roImg error:nil]);
+    CHECK([NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0444} ofItemAtPath:roImg.path error:nil]);
+    CHECK([NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0555} ofItemAtPath:roDir.path error:nil]);
+    NSMenu *roMenu = LPContextMenu(roImg.path);
+    CHECK(menuHasCleanSeps(roMenu));
+    CHECK(menuHas(roMenu, @"copy") && menuHas(roMenu, @"reveal") && menuHas(roMenu, @"copyTo"));
+    CHECK(!menuHas(roMenu, @"left") && !menuHas(roMenu, @"right") && !menuHas(roMenu, @"rename") &&
+          !menuHas(roMenu, @"moveTo") && !menuHas(roMenu, @"trash"));
+    [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:roDir.path error:nil];
+    [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0644} ofItemAtPath:roImg.path error:nil];
 }
 
 // Exercise the actual window controllers without registering Finder services,

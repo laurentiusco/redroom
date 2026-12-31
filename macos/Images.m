@@ -52,7 +52,8 @@ static LPImage *DecodeSource(CGImageSourceRef src, NSURL *url, NSData *data, NSS
         size_t count = CGImageSourceGetCount(src);
         if (full && count > 1 && [type isEqual:UTTypeGIF]) {
             result.image = url ? [[NSImage alloc] initWithContentsOfURL:url] : [[NSImage alloc] initWithData:data];
-        } else if (full && count > 1 && ([type isEqual:UTTypeWebP] || [type isEqual:UTTypePNG])) {
+        } else if (full && count > 1 && ([type isEqual:UTTypeWebP] || [type isEqual:UTTypePNG] ||
+                   [uti isEqual:@"public.jpeg-xl"] || [uti isEqual:@"public.avif"])) {
             size_t cap = MIN(count, (size_t)240);
             NSMutableArray<NSImage *> *frames = [NSMutableArray arrayWithCapacity:cap];
             NSMutableArray<NSNumber *> *delays = [NSMutableArray arrayWithCapacity:cap];
@@ -156,6 +157,7 @@ static LPImage *DecodeVideoThumb(NSURL *url) {
 
 static LPImage *Decode(NSString *path, BOOL full) {
     if (LPIsPhotoURI(path)) return LPPhotoDecode(path, full);
+    if (LPIsMKVPath(path)) return LPDecodeMKVThumb(path);
     if (LPIsVideoPath(path)) return DecodeVideoThumb([NSURL fileURLWithPath:path]);
     NSURL *url = [NSURL fileURLWithPath:path];
     CGImageSourceRef src = Source(url);
@@ -411,6 +413,16 @@ static NSData *Metadata(NSString *path) {
     NSDictionary *file = [url resourceValuesForKeys:@[NSURLLocalizedTypeDescriptionKey,
         NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey] error:nil];
     NSString *kind = file[NSURLLocalizedTypeDescriptionKey] ?: url.pathExtension.uppercaseString;
+    if (LPIsMKVPath(path)) {
+        NSUInteger mw = 0, mh = 0;
+        double mdur = 0;
+        NSString *codec = nil;
+        LPMKVProbeDimensions(path, &mw, &mh, &mdur, &codec);
+        NSString *mKind = codec.length ? [NSString stringWithFormat:@"%@ (%@)", kind, codec] : kind;
+        return PackMetadata(path, @"", mKind, nil, mw, mh,
+                            file[NSURLFileSizeKey], file[NSURLCreationDateKey], file[NSURLContentModificationDateKey],
+                            NO, 0.0, 0.0);
+    }
     if (LPIsVideoPath(path)) {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
@@ -422,7 +434,15 @@ static NSData *Metadata(NSString *path) {
     CGImageSourceRef src = Source(url);
     NSDictionary *props = src ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL)) : nil;
     if (src) CFRelease(src);
-    return PackMetadata(path, @"", kind, props, 0, 0,
+    NSUInteger fbW = 0, fbH = 0;
+    if (!props && LPIsSVGPath(path)) {
+        NSImage *svg = [[NSImage alloc] initWithContentsOfURL:url];
+        if (svg.isValid && svg.size.width > 0 && svg.size.height > 0) {
+            fbW = (NSUInteger)llround(svg.size.width);
+            fbH = (NSUInteger)llround(svg.size.height);
+        }
+    }
+    return PackMetadata(path, @"", kind, props, fbW, fbH,
                         file[NSURLFileSizeKey], file[NSURLCreationDateKey], file[NSURLContentModificationDateKey],
                         NO, 0.0, 0.0);
 }

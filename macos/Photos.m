@@ -68,6 +68,16 @@ BOOL LPPhotoIsFavorite(NSString *uri) {
     return asset ? asset.isFavorite : NO;
 }
 
+BOOL LPPhotoCanFavorite(NSString *uri) {
+    PHAsset *asset = AssetForURI(uri);
+    return asset && [asset canPerformEditOperation:PHAssetEditOperationProperties];
+}
+
+BOOL LPPhotoCanDelete(NSString *uri) {
+    PHAsset *asset = AssetForURI(uri);
+    return asset && [asset canPerformEditOperation:PHAssetEditOperationDelete];
+}
+
 int64_t LPPhotoKind(NSString *path) {
     if (!LPIsPhotoURI(path) || !IsAuthorized()) return 0;
     if ([path isEqual:@"ph://all"] || [path isEqual:@"ph://favorites"] ||
@@ -388,44 +398,91 @@ void LPPhotoShare(NSString *uri, NSView *anchor) {
     }];
 }
 
-void LPPhotoDelete(NSString *uri) {
+void LPPhotoShareMany(NSArray<NSString *> *uris, NSView *anchor) {
     LPHost *target = host;
-    PHAsset *asset = AssetForURI(uri);
-    if (!asset) return;
+    NSMutableArray<NSImage *> *imgs = [NSMutableArray array];
+    dispatch_group_t g = dispatch_group_create();
+    for (NSString *uri in uris) {
+        LPImage *cached = [target.images cached:uri full:YES];
+        if (cached.image) { [imgs addObject:cached.image]; continue; }
+        dispatch_group_enter(g);
+        [target.images request:uri full:YES priority:NSOperationQueuePriorityHigh completion:^(LPImage *img) {
+            if (img.image) [imgs addObject:img.image];
+            dispatch_group_leave(g);
+        }];
+    }
+    dispatch_group_notify(g, dispatch_get_main_queue(), ^{
+        if (!imgs.count) return;
+        NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:imgs];
+        [picker showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSRectEdgeMinY];
+    });
+}
+
+void LPPhotoDelete(NSString *uri) {
+    LPPhotoDeleteMany(@[uri]);
+}
+
+void LPPhotoDeleteMany(NSArray<NSString *> *uris) {
+    LPHost *target = host;
+    NSMutableArray<PHAsset *> *assets = [NSMutableArray arrayWithCapacity:uris.count];
+    for (NSString *u in uris) {
+        PHAsset *a = AssetForURI(u);
+        if (a && [a canPerformEditOperation:PHAssetEditOperationDelete]) [assets addObject:a];
+    }
+    if (!assets.count) return;
     [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
-        [PHAssetChangeRequest deleteAssets:@[asset]];
+        [PHAssetChangeRequest deleteAssets:assets];
     } completionHandler:^(BOOL success, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (success) {
-                [target.images invalidate:uri];
+                for (NSString *u in uris) [target.images invalidate:u];
                 [target dispatch:@"changed" value:@"" number:0];
-                LPRunOnHost(target, ^BOOL { LPToast(@"Moved to Recently Deleted in Photos"); return YES; });
+                LPRunOnHost(target, ^BOOL {
+                    LPToast(assets.count == 1 ? @"Moved to Recently Deleted in Photos"
+                            : [NSString stringWithFormat:@"Deleted %lu items from Photos", (unsigned long)assets.count]);
+                    return YES;
+                });
             }
         });
     }];
 }
 
 void LPPhotoToggleFavorite(NSString *uri) {
+    LPPhotoToggleFavoriteMany(@[uri]);
+}
+
+void LPPhotoToggleFavoriteMany(NSArray<NSString *> *uris) {
     LPHost *target = host;
-    PHAsset *asset = AssetForURI(uri);
-    if (!asset) return;
-    BOOL nextFav = !asset.isFavorite;
-    NSString *key = uri.lastPathComponent;
+    NSMutableArray<PHAsset *> *assets = [NSMutableArray arrayWithCapacity:uris.count];
+    BOOL anyNotFav = NO;
+    for (NSString *u in uris) {
+        PHAsset *a = AssetForURI(u);
+        if (a && [a canPerformEditOperation:PHAssetEditOperationProperties]) {
+            [assets addObject:a];
+            if (!a.isFavorite) anyNotFav = YES;
+        }
+    }
+    if (!assets.count) return;
+    BOOL nextFav = anyNotFav;
     [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
-        PHAssetChangeRequest *req = [PHAssetChangeRequest changeRequestForAsset:asset];
-        req.favorite = nextFav;
+        for (PHAsset *a in assets) {
+            PHAssetChangeRequest *req = [PHAssetChangeRequest changeRequestForAsset:a];
+            req.favorite = nextFav;
+        }
     } completionHandler:^(BOOL success, NSError *error) {
         if (!success) return;
-        PHAsset *refreshed = [PHAsset fetchAssetsWithLocalIdentifiers:@[DecodeID(key)] options:nil].firstObject;
-        if (refreshed) {
-            EnsureCaches();
-            os_unfair_lock_lock(&photoLock);
-            assetCache[key] = refreshed;
-            os_unfair_lock_unlock(&photoLock);
-        }
+        NSMutableArray<NSString *> *ids = [NSMutableArray arrayWithCapacity:uris.count];
+        for (NSString *u in uris) [ids addObject:DecodeID(u.lastPathComponent)];
+        PHFetchResult<PHAsset *> *refreshed = [PHAsset fetchAssetsWithLocalIdentifiers:ids options:nil];
+        EnsureCaches();
+        os_unfair_lock_lock(&photoLock);
+        for (PHAsset *a in refreshed) assetCache[EncodeID(a.localIdentifier)] = a;
+        os_unfair_lock_unlock(&photoLock);
         dispatch_async(dispatch_get_main_queue(), ^{
             LPRunOnHost(target, ^BOOL {
-                LPToast(nextFav ? @"Added to Favorites" : @"Removed from Favorites");
+                if (assets.count == 1) LPToast(nextFav ? @"Added to Favorites" : @"Removed from Favorites");
+                else LPToast([NSString stringWithFormat:@"%@ %lu items",
+                              nextFav ? @"Favorited" : @"Unfavorited", (unsigned long)assets.count]);
                 return YES;
             });
             [target dispatch:@"sync" value:@"" number:0];

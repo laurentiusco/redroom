@@ -13,7 +13,9 @@
 - (void)addGroup:(NSString *)title count:(uint64_t)count;
 - (void)addPhoto:(NSString *)path;
 - (NSInteger)rowForPhoto:(NSUInteger)index;
+- (NSString *)pathForPhoto:(NSUInteger)index;
 - (void)selectPhoto:(NSUInteger)index;
+- (void)syncSelection:(NSIndexSet *)indices;
 @end
 
 @interface LPGridView : NSScrollView <NSCollectionViewDataSource, NSCollectionViewDelegateFlowLayout>
@@ -22,9 +24,27 @@
 @property CGFloat itemSize;
 @property NSInteger selectedIndex;
 - (void)reloadFromRows:(NSArray *)rows photoCount:(NSUInteger)count;
+- (void)reloadPhoto:(NSString *)path;
 - (void)selectPhoto:(NSUInteger)index;
+- (void)syncSelection:(NSIndexSet *)indices;
 - (BOOL)handleKeyCode:(unsigned short)keyCode;
 - (void)scaleTiles:(CGFloat)factor;
+@end
+
+@interface LPCropView : NSView
+@property (weak) LPHost *owner;
+@property NSString *path;
+@property CGImageRef sourceCG;
+@property (copy) void (^onFinish)(BOOL changed);
+- (void)beginForPath:(NSString *)path image:(NSImage *)image;
+@end
+
+@interface LPCompareView : NSView
+@property (weak) LPHost *owner;
+@property (readonly) BOOL active;
+- (void)showPaths:(NSArray<NSString *> *)paths images:(LPImages *)images;
+- (void)closeCompare;
+- (void)adjustZoom:(NSString *)command;
 @end
 
 @interface LPHistogramView : NSView
@@ -35,6 +55,10 @@
 @property (weak) LPHost *owner;
 @property LPCanvas *canvas;
 @property LPGridView *grid;
+@property LPCropView *cropOverlay;
+@property LPCompareView *compareView;
+@property NSView *bulkBar;
+@property NSTextField *bulkLabel;
 @property NSView *empty;
 @property NSProgressIndicator *progress;
 @property NSTextField *toast;
@@ -51,6 +75,8 @@
 @property BOOL gridVisible;
 @property BOOL hudVisible;
 @property BOOL searchVisible;
+@property BOOL cropVisible;
+@property BOOL compareVisible;
 @property NSString *backgroundMode;
 - (void)updateArrows:(NSInteger)index count:(NSInteger)count;
 - (void)setGridMode:(BOOL)enabled;
@@ -58,6 +84,11 @@
 - (void)setHudText:(NSString *)text;
 - (void)applyBackground:(NSString *)mode;
 - (void)updateLiveBadge:(BOOL)isLive;
+- (void)updateBulkBar:(NSArray<NSString *> *)paths;
+- (void)beginCrop:(NSString *)path;
+- (void)endCrop;
+- (void)beginCompare:(NSArray<NSString *> *)paths;
+- (void)endCompare;
 @end
 
 @interface LPHost : NSObject <NSWindowDelegate, NSToolbarDelegate>
@@ -72,6 +103,8 @@
 @property LPImages *images;
 @property NSString *subtitle;
 @property NSString *current;
+@property NSMutableIndexSet *selectedIndices;
+@property NSInteger selectionAnchor;
 @property NSMutableArray<NSString *> *order;
 @property NSMutableDictionary<NSString *, NSButton *> *buttons;
 @property NSTimer *timer;
@@ -85,6 +118,12 @@
 - (void)openURLs:(NSArray<NSURL *> *)urls;
 - (void)stopWatch;
 - (void)send:(id)sender;
+- (NSArray<NSString *> *)selectedPaths;
+- (void)setSingleSelection:(NSUInteger)index;
+- (void)modifySelectionAt:(NSUInteger)index modifiers:(NSEventModifierFlags)flags;
+- (void)selectAllPhotos;
+- (void)clearMultiSelection;
+- (void)syncSelectionUI;
 @end
 
 @interface LPHost (Window)
@@ -111,3 +150,13 @@ void LPPhotoWatchHost(LPHost *target);
 void LPPhotoStopWatchHost(LPHost *target);
 int64_t LPNextScanGen(LPHost *target, int64_t gen);
 int64_t LPCurrentScanGen(LPHost *target);
+
+void LPOcrImage(LPHost *target, NSString *path);
+void LPCopySubject(LPHost *target, NSString *path);
+void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths);
+void LPSetWallpaper(LPHost *target, NSString *path);
+void LPPresentConvertSheet(LPHost *target, NSArray<NSString *> *paths);
+void LPPresentBatchRenameSheet(LPHost *target, NSArray<NSString *> *paths);
+void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL move);
+void LPGrabVideoFrame(LPHost *target, NSString *path);
+void LPPresentTrimVideoSheet(LPHost *target, NSString *path);

@@ -32,6 +32,7 @@ extern service Mac {
     fn action(cmd: [u8], path: [u8]) = "loupe_action"
     fn timer(seconds: i64) = "loupe_timer"
     fn rotate(path: [u8], clockwise: bool) -> bool = "loupe_rotate"
+    fn flip(path: [u8], horizontal: bool) -> bool = "loupe_flip"
     fn trash(path: [u8], mut destination: [u8]) -> u64 = "loupe_trash"
     fn restore(trashed: [u8], original: [u8]) -> bool = "loupe_restore"
 }

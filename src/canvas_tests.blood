@@ -42,3 +42,17 @@ test "rotation and its inverse preserve every EXIF mirror state" {
     assert orientation(2, true) == 7
     assert orientation(0, false) == 8
 }
+
+test "flip horizontal and vertical are involutions across every EXIF state" {
+    for n in 1..=8 {
+        let i = n.to_i64()
+        assert flip_orientation(flip_orientation(i, true), true) == i
+        assert flip_orientation(flip_orientation(i, false), false) == i
+        assert flip_orientation(flip_orientation(i, true), false) == orientation(orientation(i, true), true)
+    }
+    assert flip_orientation(1, true) == 2
+    assert flip_orientation(1, false) == 4
+    assert flip_orientation(6, true) == 5
+    assert flip_orientation(6, false) == 7
+    assert flip_orientation(0, true) == 2
+}

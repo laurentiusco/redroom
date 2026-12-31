@@ -42,6 +42,8 @@ static NSArray *Files(NSPasteboard *board) {
     }
     self.buttons = [NSMutableDictionary dictionary];
     self.order = [NSMutableArray array];
+    self.selectedIndices = [NSMutableIndexSet indexSet];
+    self.selectionAnchor = -1;
     [self buildWindow];
     [self dispatch:@"configure" value:@"" number:buildMenus ? 0 : 1];
     if (buildMenus) NSApp.mainMenu = appDelegate.menus[@""];
@@ -62,10 +64,18 @@ static NSArray *Files(NSPasteboard *board) {
 }
 
 - (void)openURLs:(NSArray<NSURL *> *)urls {
-    if (urls.count == 1 && urls[0].isFileURL &&
-        [urls[0].pathExtension.lowercaseString isEqualToString:@"photoslibrary"]) {
-        [self dispatch:@"photos" value:@"ph://all" number:0];
-        return;
+    if (urls.count == 1 && urls[0].isFileURL) {
+        NSString *ext = urls[0].pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"photoslibrary"]) {
+            [self dispatch:@"photos" value:@"ph://all" number:0];
+            return;
+        }
+        if (([ext isEqualToString:@"srt"] || [ext isEqualToString:@"vtt"]) &&
+            self.pane.canvas.videoHost.playingVideo) {
+            if ([self.pane.canvas.videoHost loadSubtitleURL:urls[0]])
+                LPRunOnHost(self, ^BOOL { LPToast([@"Loaded " stringByAppendingString:urls[0].lastPathComponent]); return YES; });
+            return;
+        }
     }
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *url in urls) if (url.isFileURL) [paths addObject:url.path.stringByStandardizingPath];
@@ -115,6 +125,79 @@ static NSArray *Files(NSPasteboard *board) {
     return urls.count > 0;
 }
 
+- (NSArray<NSString *> *)selectedPaths {
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:MAX((NSUInteger)1, _selectedIndices.count)];
+    [_selectedIndices enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        NSString *p = [self.table pathForPhoto:idx];
+        if (p.length) [out addObject:p];
+    }];
+    if (!out.count && self.current.length) [out addObject:self.current];
+    return out;
+}
+
+- (void)setSingleSelection:(NSUInteger)index {
+    [_selectedIndices removeAllIndexes];
+    if (index < self.table.photoCount) {
+        [_selectedIndices addIndex:index];
+        _selectionAnchor = (NSInteger)index;
+    } else {
+        _selectionAnchor = -1;
+    }
+    [self syncSelectionUI];
+}
+
+- (void)modifySelectionAt:(NSUInteger)index modifiers:(NSEventModifierFlags)flags {
+    if (index >= self.table.photoCount) return;
+    if (flags & NSEventModifierFlagCommand) {
+        if ([_selectedIndices containsIndex:index]) {
+            if (_selectedIndices.count > 1) [_selectedIndices removeIndex:index];
+        } else {
+            [_selectedIndices addIndex:index];
+        }
+        _selectionAnchor = (NSInteger)index;
+        [self syncSelectionUI];
+        if (_selectedIndices.count == 1) [self dispatch:@"select" value:@"" number:(int64_t)_selectedIndices.firstIndex];
+    } else if (flags & NSEventModifierFlagShift) {
+        NSUInteger anchor = (_selectionAnchor >= 0 && (NSUInteger)_selectionAnchor < self.table.photoCount)
+            ? (NSUInteger)_selectionAnchor : index;
+        NSUInteger lo = MIN(anchor, index), hi = MAX(anchor, index);
+        [_selectedIndices removeAllIndexes];
+        [_selectedIndices addIndexesInRange:NSMakeRange(lo, hi - lo + 1)];
+        [self syncSelectionUI];
+    } else {
+        [self setSingleSelection:index];
+        [self dispatch:@"select" value:@"" number:(int64_t)index];
+    }
+}
+
+- (void)selectAllPhotos {
+    if (!self.table.photoCount) return;
+    [_selectedIndices removeAllIndexes];
+    [_selectedIndices addIndexesInRange:NSMakeRange(0, self.table.photoCount)];
+    _selectionAnchor = 0;
+    [self syncSelectionUI];
+}
+
+- (void)clearMultiSelection {
+    if (_selectedIndices.count <= 1) return;
+    NSUInteger keep = _selectedIndices.firstIndex;
+    if (self.current.length) {
+        NSUInteger curIdx = [self.table.rows indexOfObject:self.current];
+        if (curIdx != NSNotFound) {
+            for (NSUInteger i = 0; i < self.table.photoCount; i++) {
+                if ([self.table rowForPhoto:i] == (NSInteger)curIdx) { keep = i; break; }
+            }
+        }
+    }
+    [self setSingleSelection:keep];
+}
+
+- (void)syncSelectionUI {
+    [self.table syncSelection:_selectedIndices];
+    [self.pane.grid syncSelection:_selectedIndices];
+    [self.pane updateBulkBar:_selectedIndices.count > 1 ? [self selectedPaths] : nil];
+}
+
 - (void)send:(id)sender {
     NSString *command = [sender identifier];
     id target = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
@@ -123,6 +206,20 @@ static NSArray *Files(NSPasteboard *board) {
     } else if ([command isEqual:@"openWith"]) {
         [NSWorkspace.sharedWorkspace openURLs:@[target[0]] withApplicationAtURL:target[1]
             configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+    } else if ([target isKindOfClass:NSArray.class]) {
+        [self dispatchData:command data:LPEncodePaths(target) number:0];
+    } else if (!target && self.selectedIndices.count > 1) {
+        static NSSet<NSString *> *bulkCmds;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            bulkCmds = [NSSet setWithArray:@[@"left", @"right", @"flipH", @"flipV", @"trash", @"convert",
+                @"rename", @"copyTo", @"moveTo", @"stripMeta", @"compare", @"share", @"favorite", @"copy", @"copyPath"]];
+        });
+        if ([bulkCmds containsObject:command]) {
+            [self dispatchData:command data:LPEncodePaths([self selectedPaths]) number:0];
+            return;
+        }
+        [self dispatch:command value:@"" number:0];
     } else [self dispatch:command value:target ?: @"" number:0];
 }
 @end
@@ -176,6 +273,15 @@ static NSArray *Files(NSPasteboard *board) {
         if (flags == NSEventModifierFlagShift) mods = @"shift";
         else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) mods = @"plus";
         else if (flags) return event;
+        if (!flags && event.keyCode == 53) {
+            if (winHost.pane.cropVisible) { [winHost.pane endCrop]; return nil; }
+            if (winHost.pane.compareVisible) { [winHost.pane endCompare]; return nil; }
+            if (winHost.selectedIndices.count > 1) { [winHost clearMultiSelection]; return nil; }
+        }
+        if (winHost.pane.cropVisible) return event;
+        if (!winHost.pane.gridVisible && !winHost.pane.compareVisible &&
+            winHost.pane.canvas.videoHost.playingVideo &&
+            [winHost.pane.canvas.videoHost handleKeyEvent:event]) return nil;
         if (!flags && winHost.pane.gridVisible && [winHost.pane.grid handleKeyCode:event.keyCode]) return nil;
         return [winHost dispatch:@"key" value:mods number:event.keyCode] ? nil : event;
     }];
@@ -206,23 +312,85 @@ static NSArray *Files(NSPasteboard *board) {
     LPHost *target = self.active ?: self.windows.firstObject;
     if (!target) return NO;
     NSString *command = item.identifier;
+    NSUInteger count = target.table.photoCount;
+    BOOL hasPhoto = count > 0;
+    NSArray<NSString *> *sel = hasPhoto ? [target selectedPaths] : @[];
+    BOOL bulk = sel.count > 1;
+    NSString *cur = hasPhoto ? target.current : nil;
+    BOOL isPhotos = LPIsPhotoURI(cur);
+    BOOL isVideo = hasPhoto && LPIsVideoPath(cur);
+    BOOL inGrid = target.pane.gridVisible;
+    BOOL inCompare = target.pane.compareVisible;
+
     if ([command isEqual:@"undo"]) return ![item.title isEqual:@"Undo"];
     if ([command isEqual:@"clear"]) return self.menus[@"recent"].numberOfItems > 1;
-    if ([command isEqual:@"play"]) return target.table.photoCount > 1;
-    BOOL isPhotos = LPIsPhotoURI(target.current);
-    BOOL isVideo = LPIsVideoPath(target.current);
-    if ([command isEqual:@"favorite"]) return isPhotos && target.table.photoCount > 0;
-    if (isPhotos && ([@[@"reveal", @"left", @"right", @"recursive", @"rename", @"copyTo", @"moveTo"] containsObject:command]))
+    if ([command isEqual:@"selectAll"]) return count > 1;
+    if ([command isEqual:@"play"] || [command isEqual:@"previous"] || [command isEqual:@"next"] ||
+        [command isEqual:@"first"] || [command isEqual:@"last"]) return count > 1 && !inCompare;
+    if ([command isEqual:@"compare"]) {
+        NSUInteger imgs = 0;
+        for (NSString *p in sel) if (!LPIsVideoPath(p)) imgs++;
+        return imgs >= 2 && imgs <= 4;
+    }
+    if ([command isEqual:@"favorite"]) {
+        if (!bulk) return isPhotos && LPPhotoCanFavorite(cur);
+        for (NSString *p in sel) if (LPIsPhotoURI(p) && LPPhotoCanFavorite(p)) return YES;
         return NO;
-    if (isVideo && ([@[@"left", @"right", @"print"] containsObject:command])) return NO;
-    static NSSet<NSString *> *photoCommands;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        photoCommands = [NSSet setWithArray:@[@"copy", @"trash", @"reveal", @"left", @"right", @"rename",
-            @"copyTo", @"moveTo", @"print", @"fit", @"zoomIn", @"zoomOut", @"100", @"lockZoom", @"grid",
-            @"previous", @"next", @"first", @"last"]];
-    });
-    if ([photoCommands containsObject:command]) return target.table.photoCount > 0;
+    }
+    if ([command isEqual:@"recursive"]) return !isPhotos;
+    if ([command isEqual:@"left"] || [command isEqual:@"right"] ||
+        [command isEqual:@"flipH"] || [command isEqual:@"flipV"]) {
+        if (!bulk) return LPCanRotatePath(cur);
+        for (NSString *p in sel) if (LPCanRotatePath(p)) return YES;
+        return NO;
+    }
+    if ([command isEqual:@"crop"]) return !bulk && !inGrid && LPCanCropPath(cur);
+    if ([command isEqual:@"stripMeta"]) {
+        if (!bulk) return LPCanStripPath(cur);
+        for (NSString *p in sel) if (LPCanStripPath(p)) return YES;
+        return NO;
+    }
+    if ([command isEqual:@"convert"]) {
+        if (!hasPhoto) return NO;
+        if (bulk) { for (NSString *p in sel) if (!LPIsVideoPath(p)) return YES; return NO; }
+        return !isVideo || !LPIsMKVPath(cur);
+    }
+    if ([command isEqual:@"ocr"] || [command isEqual:@"copySubject"]) return hasPhoto && !bulk && !isVideo;
+    if ([command isEqual:@"wallpaper"]) return !bulk && LPCanReadDiskFile(cur) && !isVideo && !LPIsSVGPath(cur);
+    if ([command isEqual:@"grabFrame"]) return hasPhoto && !bulk && isVideo && !inGrid;
+    if ([command isEqual:@"trimVideo"]) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsMKVPath(cur) && !inGrid;
+    if ([command isEqual:@"rename"]) {
+        if (!bulk) return LPCanModifyDiskFile(cur);
+        NSUInteger mod = 0;
+        for (NSString *p in sel) if (LPCanModifyDiskFile(p)) mod++;
+        return mod >= 2;
+    }
+    if ([command isEqual:@"moveTo"]) {
+        if (!bulk) return LPCanModifyDiskFile(cur);
+        for (NSString *p in sel) if (LPCanModifyDiskFile(p)) return YES;
+        return NO;
+    }
+    if ([command isEqual:@"copyTo"] || [command isEqual:@"copyPath"]) {
+        if (!bulk) return LPCanReadDiskFile(cur);
+        for (NSString *p in sel) if (LPCanReadDiskFile(p)) return YES;
+        return NO;
+    }
+    if ([command isEqual:@"reveal"]) return !bulk && LPCanReadDiskFile(cur);
+    if ([command isEqual:@"trash"]) {
+        if (!bulk) return isPhotos ? LPPhotoCanDelete(cur) : LPCanModifyDiskFile(cur);
+        for (NSString *p in sel) {
+            if (LPIsPhotoURI(p) ? LPPhotoCanDelete(p) : LPCanModifyDiskFile(p)) return YES;
+        }
+        return NO;
+    }
+    if ([command isEqual:@"copy"]) return hasPhoto && (isPhotos || LPCanReadDiskFile(cur));
+    if ([command isEqual:@"print"]) return hasPhoto && !bulk && !isVideo;
+    if ([command isEqual:@"zoomIn"] || [command isEqual:@"zoomOut"] || [command isEqual:@"fit"])
+        return hasPhoto && (!isVideo || inGrid || inCompare);
+    if ([command isEqual:@"100"]) return hasPhoto && !isVideo && (!inGrid || inCompare);
+    if ([command isEqual:@"lockZoom"]) return hasPhoto && !isVideo && !inGrid && !inCompare;
+    if ([command isEqual:@"grid"]) return hasPhoto;
+    if ([command isEqual:@"search"]) return hasPhoto || target.pane.searchVisible;
     return YES;
 }
 
@@ -309,6 +477,7 @@ void loupe_invalidate(TEXT(file)) {
     NSUInteger row = [host.table.rows indexOfObject:path];
     if (row != NSNotFound) [host.table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row]
                                                 columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+    [host.pane.grid reloadPhoto:path];
 }
 
 uint8_t loupe_run(uint64_t handle) {

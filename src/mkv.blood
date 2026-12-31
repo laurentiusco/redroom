@@ -1,0 +1,767 @@
+namespace loupe
+
+// Pure-Blood EBML / Matroska / WebM zero-copy container demuxer.
+// Parses file headers, Tracks, CodecPrivate slices, SeekHead, Cues, Clusters,
+// SimpleBlocks, BlockGroups, and Xiph/Fixed/EBML lacing directly from an mmap'd
+// byte slice, handing compressed frame byte ranges to macOS VideoToolbox & AudioToolbox.
+
+@derive(Copy)
+@repr(C)
+pub struct MkvPacket {
+    track_num: u64 = 0
+    pts_ns: i64 = 0
+    duration_ns: i64 = 0
+    offset: u64 = 0
+    length: u64 = 0
+    flags: u32 = 0 // bit 0: keyframe, bit 1: invisible, bit 2: discardable
+}
+
+priv struct MkvTrack {
+    number: u64 = 0
+    kind: u8 = 0 // 1=video, 2=audio, 17=subtitle
+    is_default: bool = true
+    codec_id: str = ""
+    language: str = ""
+    name: str = ""
+    codec_private_off: u64 = 0
+    codec_private_len: u64 = 0
+    default_duration_ns: u64 = 0
+    codec_delay_ns: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    display_width: u32 = 0
+    display_height: u32 = 0
+    sample_rate: f64 = 0.0
+    output_sample_rate: f64 = 0.0
+    channels: u32 = 1
+    bit_depth: u32 = 0
+    color_primaries: u32 = 0
+    color_transfer: u32 = 0
+    color_matrix: u32 = 0
+    color_range: u32 = 0
+}
+
+@derive(Copy)
+priv struct MkvCue {
+    time_ns: i64 = 0
+    cluster_off: u64 = 0
+    track_num: u64 = 0
+}
+
+priv struct MkvDemuxer {
+    segment_data_off: u64 = 0
+    segment_end: u64 = 0
+    first_cluster_off: u64 = 0
+    timestamp_scale: u64 = 1000000
+    duration_ns: i64 = 0
+    tracks: Vec<MkvTrack> = []
+    cues: Vec<MkvCue> = []
+    // Streaming cursor inside Segment / current Cluster
+    cursor: u64 = 0
+    cluster_end: u64 = 0
+    cluster_time_ns: i64 = 0
+    in_cluster: bool = false
+    pending: Vec<MkvPacket> = []
+    pending_idx: u64 = 0
+}
+
+// EBML Element IDs
+priv const ID_EBML: u64        = 0x1A45DFA3
+priv const ID_SEGMENT: u64     = 0x18538067
+priv const ID_SEEK_HEAD: u64   = 0x114D9B74
+priv const ID_SEEK: u64        = 0x4DBB
+priv const ID_SEEK_ID: u64     = 0x53AB
+priv const ID_SEEK_POS: u64    = 0x53AC
+priv const ID_INFO: u64        = 0x1549A966
+priv const ID_TS_SCALE: u64    = 0x2AD7B1
+priv const ID_DURATION: u64    = 0x4489
+priv const ID_TRACKS: u64      = 0x1654AE6B
+priv const ID_TRACK_ENTRY: u64 = 0xAE
+priv const ID_TRACK_NUM: u64   = 0xD7
+priv const ID_TRACK_TYPE: u64  = 0x83
+priv const ID_FLAG_DEF: u64    = 0x88
+priv const ID_CODEC_ID: u64    = 0x86
+priv const ID_CODEC_PRIV: u64  = 0x63A2
+priv const ID_TRACK_NAME: u64  = 0x536E
+priv const ID_LANG: u64        = 0x22B59C
+priv const ID_LANG_BCP: u64    = 0x22B59D
+priv const ID_DEF_DUR: u64     = 0x23E383
+priv const ID_CODEC_DELAY: u64 = 0x56AA
+priv const ID_VIDEO: u64       = 0xE0
+priv const ID_PIXEL_W: u64     = 0xB0
+priv const ID_PIXEL_H: u64     = 0xBA
+priv const ID_DISP_W: u64      = 0x54B0
+priv const ID_DISP_H: u64      = 0x54BA
+priv const ID_COLOUR: u64      = 0x55B0
+priv const ID_MATRIX: u64      = 0x55B1
+priv const ID_RANGE: u64       = 0x55B9
+priv const ID_TRANSFER: u64    = 0x55BA
+priv const ID_PRIMARIES: u64   = 0x55BB
+priv const ID_AUDIO: u64       = 0xE1
+priv const ID_SAMPLE_FREQ: u64 = 0xB5
+priv const ID_OUT_FREQ: u64    = 0x78B5
+priv const ID_CHANNELS: u64    = 0x9F
+priv const ID_BIT_DEPTH: u64   = 0x6264
+priv const ID_CUES: u64        = 0x1C53BB6B
+priv const ID_CUE_POINT: u64   = 0xBB
+priv const ID_CUE_TIME: u64    = 0xB3
+priv const ID_CUE_POS: u64     = 0xB7
+priv const ID_CUE_TRACK: u64   = 0xF7
+priv const ID_CUE_CLUST: u64   = 0xF1
+priv const ID_CLUSTER: u64     = 0x1F43B675
+priv const ID_CLUST_TIME: u64  = 0xE7
+priv const ID_SIMPLE_BLK: u64  = 0xA3
+priv const ID_BLK_GROUP: u64   = 0xA0
+priv const ID_BLOCK: u64       = 0xA1
+priv const ID_BLK_DUR: u64     = 0x9B
+priv const ID_REF_BLK: u64     = 0xFB
+priv const ID_CHAPTERS: u64    = 0x1043A770
+priv const ID_ATTACHMENTS: u64 = 0x1941A469
+priv const ID_TAGS: u64        = 0x1254C367
+
+priv fn is_segment_child(id: u64) -> bool {
+    id == ID_SEEK_HEAD || id == ID_INFO || id == ID_TRACKS || id == ID_CUES ||
+    id == ID_CLUSTER || id == ID_CHAPTERS || id == ID_ATTACHMENTS || id == ID_TAGS
+}
+
+priv fn vint_width(first: u8) -> u64 {
+    if first == 0 { return 0 }
+    let w: u64 = 1
+    let mask: u8 = 0x80
+    while (first & mask) == 0 && w < 8 {
+        mask = mask >> 1
+        w += 1
+    }
+    w
+}
+
+// Element ID VINT keeps the leading marker bit (1..4 bytes).
+priv fn read_id(data: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let w = vint_width(data[pos])
+    if w == 0 || w > 4 || pos + w > end { return .None }
+    let val: u64 = 0
+    for i in 0..w { val = (val << 8) | data[pos + i].to_u64() }
+    pos += w
+    .Some(val)
+}
+
+// Data Size VINT strips the leading marker bit (1..8 bytes).
+// Returns (size, is_unknown_sentinel).
+priv fn read_size(data: [u8], mut pos: u64, end: u64) -> Option<(u64, bool)> {
+    if pos >= end { return .None }
+    let first = data[pos]
+    let w = vint_width(first)
+    if w == 0 || w > 8 || pos + w > end { return .None }
+    let mask: u8 = if w == 8 { 0 } else { (1u8 << (8 - w.to_u8())) - 1 }
+    let val: u64 = (first & mask).to_u64()
+    for i in 1..w { val = (val << 8) | data[pos + i].to_u64() }
+    let all_ones: u64 = (1u64 << (7 * w)) - 1
+    pos += w
+    .Some((val, val == all_ones))
+}
+
+priv fn read_vint_unsigned(data: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    let .Some((v, _)) = read_size(data, mut pos, end) else { return .None }
+    .Some(v)
+}
+
+priv fn read_vint_signed(data: [u8], mut pos: u64, end: u64) -> Option<i64> {
+    if pos >= end { return .None }
+    let first = data[pos]
+    let w = vint_width(first)
+    if w == 0 || w > 8 || pos + w > end { return .None }
+    let mask: u8 = if w == 8 { 0 } else { (1u8 << (8 - w.to_u8())) - 1 }
+    let val: u64 = (first & mask).to_u64()
+    for i in 1..w { val = (val << 8) | data[pos + i].to_u64() }
+    let bias: i64 = ((1u64 << (7 * w - 1)) - 1).to_i64()
+    pos += w
+    .Some(val.to_i64() - bias)
+}
+
+priv fn read_be_u64(data: [u8], off: u64, len: u64) -> u64 {
+    if len == 0 || len > 8 || off + len > data.len() { return 0 }
+    let v: u64 = 0
+    for i in 0..len { v = (v << 8) | data[off + i].to_u64() }
+    v
+}
+
+priv fn read_be_f64(data: [u8], off: u64, len: u64) -> f64 {
+    if len == 4 && off + 4 <= data.len() {
+        let bits = read_be_u64(data, off, 4).to_u32()
+        return std.f32.from_bits(bits).to_f64()
+    }
+    if len == 8 && off + 8 <= data.len() {
+        return std.f64.from_bits(read_be_u64(data, off, 8))
+    }
+    0.0
+}
+
+priv fn read_utf8_trim(data: [u8], off: u64, len: u64) -> str {
+    if len == 0 || off + len > data.len() { return "" }
+    let actual = len
+    while actual > 0 && data[off + actual - 1] == 0 { actual -= 1 }
+    std.bytes.to_str(data[off..(off + actual)]) ?? ""
+}
+
+priv fn parse_info(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
+    let pos = start
+    let raw_dur = 0.0
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_TS_SCALE {
+            let s = read_be_u64(data, pos, elem_end - pos)
+            if s > 0 { d.timestamp_scale = s }
+        } else if id == ID_DURATION {
+            raw_dur = read_be_f64(data, pos, elem_end - pos)
+        }
+        pos = elem_end
+    }
+    if raw_dur > 0.0 {
+        d.duration_ns = std.f64.round(raw_dur * d.timestamp_scale.to_f64()).to_i64()
+    }
+}
+
+priv fn parse_colour(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        let v = read_be_u64(data, pos, elem_end - pos).to_u32()
+        if id == ID_MATRIX { t.color_matrix = v }
+        else if id == ID_RANGE { t.color_range = v }
+        else if id == ID_TRANSFER { t.color_transfer = v }
+        else if id == ID_PRIMARIES { t.color_primaries = v }
+        pos = elem_end
+    }
+}
+
+priv fn parse_video_elem(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_PIXEL_W { t.width = read_be_u64(data, pos, elem_end - pos).to_u32() }
+        else if id == ID_PIXEL_H { t.height = read_be_u64(data, pos, elem_end - pos).to_u32() }
+        else if id == ID_DISP_W { t.display_width = read_be_u64(data, pos, elem_end - pos).to_u32() }
+        else if id == ID_DISP_H { t.display_height = read_be_u64(data, pos, elem_end - pos).to_u32() }
+        else if id == ID_COLOUR { parse_colour(mut t, data, pos, elem_end) }
+        pos = elem_end
+    }
+}
+
+priv fn parse_audio_elem(mut t: MkvTrack, data: [u8], start: u64, end: u64) {
+    t.sample_rate = 8000.0
+    t.channels = 1
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_SAMPLE_FREQ { t.sample_rate = read_be_f64(data, pos, elem_end - pos) }
+        else if id == ID_OUT_FREQ { t.output_sample_rate = read_be_f64(data, pos, elem_end - pos) }
+        else if id == ID_CHANNELS { t.channels = read_be_u64(data, pos, elem_end - pos).to_u32() }
+        else if id == ID_BIT_DEPTH { t.bit_depth = read_be_u64(data, pos, elem_end - pos).to_u32() }
+        pos = elem_end
+    }
+}
+
+priv fn parse_track_entry(data: [u8], start: u64, end: u64) -> MkvTrack {
+    let t = MkvTrack {}
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        let len = elem_end - pos
+        if id == ID_TRACK_NUM { t.number = read_be_u64(data, pos, len) }
+        else if id == ID_TRACK_TYPE { t.kind = read_be_u64(data, pos, len).to_u8() }
+        else if id == ID_FLAG_DEF { t.is_default = read_be_u64(data, pos, len) != 0 }
+        else if id == ID_CODEC_ID { t.codec_id = read_utf8_trim(data, pos, len) }
+        else if id == ID_CODEC_PRIV { t.codec_private_off = pos; t.codec_private_len = len }
+        else if id == ID_TRACK_NAME { t.name = read_utf8_trim(data, pos, len) }
+        else if id == ID_LANG && t.language.is_empty() { t.language = read_utf8_trim(data, pos, len) }
+        else if id == ID_LANG_BCP { t.language = read_utf8_trim(data, pos, len) }
+        else if id == ID_DEF_DUR { t.default_duration_ns = read_be_u64(data, pos, len) }
+        else if id == ID_CODEC_DELAY { t.codec_delay_ns = read_be_u64(data, pos, len) }
+        else if id == ID_VIDEO { parse_video_elem(mut t, data, pos, elem_end) }
+        else if id == ID_AUDIO { parse_audio_elem(mut t, data, pos, elem_end) }
+        pos = elem_end
+    }
+    if t.output_sample_rate > 0.0 { t.sample_rate = t.output_sample_rate }
+    t
+}
+
+priv fn parse_tracks(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_TRACK_ENTRY {
+            let track = parse_track_entry(data, pos, elem_end)
+            if track.number > 0 { d.tracks.push(move track) }
+        }
+        pos = elem_end
+    }
+}
+
+priv fn parse_cues(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_CUE_POINT {
+            let p = pos
+            let cue_time: u64 = 0
+            let has_time = false
+            let cue_track: u64 = 0
+            let cue_clust: u64 = 0
+            let has_pos = false
+            while p < elem_end {
+                let .Some(cid) = read_id(data, mut p, elem_end) else { break }
+                let .Some((csz, cunk)) = read_size(data, mut p, elem_end) else { break }
+                let cend = if cunk || p + csz > elem_end { elem_end } else { p + csz }
+                if cid == ID_CUE_TIME {
+                    cue_time = read_be_u64(data, p, cend - p)
+                    has_time = true
+                } else if cid == ID_CUE_POS && !has_pos {
+                    let q = p
+                    while q < cend {
+                        let .Some(pid) = read_id(data, mut q, cend) else { break }
+                        let .Some((psz, punk)) = read_size(data, mut q, cend) else { break }
+                        let pend = if punk || q + psz > cend { cend } else { q + psz }
+                        if pid == ID_CUE_TRACK { cue_track = read_be_u64(data, q, pend - q) }
+                        else if pid == ID_CUE_CLUST {
+                            cue_clust = read_be_u64(data, q, pend - q)
+                            has_pos = true
+                        }
+                        q = pend
+                    }
+                }
+                p = cend
+            }
+            if has_time && has_pos {
+                let abs_off = d.segment_data_off + cue_clust
+                if abs_off < d.segment_end {
+                    let t_ns = (cue_time * d.timestamp_scale).to_i64()
+                    d.cues.push(MkvCue { time_ns: t_ns, cluster_off: abs_off, track_num: cue_track })
+                }
+            }
+        }
+        pos = elem_end
+    }
+}
+
+priv fn parse_seek_head(data: [u8], start: u64, end: u64, mut targets: Vec<(u64, u64)>) {
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_SEEK {
+            let p = pos
+            let sid: u64 = 0
+            let spos: u64 = 0
+            let has_pos = false
+            while p < elem_end {
+                let .Some(cid) = read_id(data, mut p, elem_end) else { break }
+                let .Some((csz, cunk)) = read_size(data, mut p, elem_end) else { break }
+                let cend = if cunk || p + csz > elem_end { elem_end } else { p + csz }
+                if cid == ID_SEEK_ID { sid = read_be_u64(data, p, cend - p) }
+                else if cid == ID_SEEK_POS { spos = read_be_u64(data, p, cend - p); has_pos = true }
+                p = cend
+            }
+            if sid != 0 && has_pos { targets.push((sid, spos)) }
+        }
+        pos = elem_end
+    }
+}
+
+priv fn mkv_open(data: [u8]) -> Option<MkvDemuxer> {
+    let pos: u64 = 0
+    let len = data.len()
+    let .Some(ebml_id) = read_id(data, mut pos, len) else { return .None }
+    if ebml_id != ID_EBML { return .None }
+    let .Some((ebml_sz, ebml_unk)) = read_size(data, mut pos, len) else { return .None }
+    if ebml_unk || pos + ebml_sz > len { return .None }
+    pos += ebml_sz
+
+    // Locate Segment (skip any void/padding elements before Segment).
+    let seg_found = false
+    let seg_data: u64 = 0
+    let seg_end: u64 = len
+    while pos < len {
+        let .Some(id) = read_id(data, mut pos, len) else { return .None }
+        let .Some((sz, unk)) = read_size(data, mut pos, len) else { return .None }
+        if id == ID_SEGMENT {
+            seg_found = true
+            seg_data = pos
+            seg_end = if unk || pos + sz > len { len } else { pos + sz }
+            break
+        }
+        if unk || pos + sz > len { return .None }
+        pos += sz
+    }
+    if !seg_found { return .None }
+
+    let d = MkvDemuxer { segment_data_off: seg_data, segment_end: seg_end }
+    let seek_targets: Vec<(u64, u64)> = []
+    let saw_info = false
+    let saw_tracks = false
+    let saw_cues = false
+
+    let scan = seg_data
+    while scan < seg_end {
+        let elem_start = scan
+        let .Some(id) = read_id(data, mut scan, seg_end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut scan, seg_end) else { break }
+        if id == ID_CLUSTER {
+            d.first_cluster_off = elem_start
+            break
+        }
+        let elem_end = if unk || scan + sz > seg_end { seg_end } else { scan + sz }
+        if id == ID_SEEK_HEAD { parse_seek_head(data, scan, elem_end, mut seek_targets) }
+        else if id == ID_INFO { parse_info(mut d, data, scan, elem_end); saw_info = true }
+        else if id == ID_TRACKS { parse_tracks(mut d, data, scan, elem_end); saw_tracks = true }
+        else if id == ID_CUES { parse_cues(mut d, data, scan, elem_end); saw_cues = true }
+        scan = elem_end
+    }
+
+    // Follow SeekHead entries to jump directly to Info, Tracks, or Cues at EOF.
+    for entry in seek_targets {
+        let target_id = entry.0
+        let abs_off = seg_data + entry.1
+        if abs_off >= seg_end { continue }
+        let need = (target_id == ID_INFO && !saw_info) ||
+                   (target_id == ID_TRACKS && !saw_tracks) ||
+                   (target_id == ID_CUES && !saw_cues)
+        if !need { continue }
+        let p = abs_off
+        let .Some(id) = read_id(data, mut p, seg_end) else { continue }
+        if id != target_id { continue }
+        let .Some((sz, unk)) = read_size(data, mut p, seg_end) else { continue }
+        let eend = if unk || p + sz > seg_end { seg_end } else { p + sz }
+        if id == ID_INFO { parse_info(mut d, data, p, eend); saw_info = true }
+        else if id == ID_TRACKS { parse_tracks(mut d, data, p, eend); saw_tracks = true }
+        else if id == ID_CUES { parse_cues(mut d, data, p, eend); saw_cues = true }
+    }
+
+    if d.tracks.is_empty() || d.first_cluster_off == 0 { return .None }
+    d.cursor = d.first_cluster_off
+    .Some(move d)
+}
+
+priv fn track_default_dur(d: MkvDemuxer, track_num: u64) -> i64 {
+    for t in d.tracks {
+        if t.number == track_num { return t.default_duration_ns.to_i64() }
+    }
+    0
+}
+
+priv fn decode_block(mut d: MkvDemuxer, data: [u8], start: u64, end: u64, block_dur_ns: i64, is_simple: bool, group_key: bool) {
+    let pos = start
+    let .Some(track_num) = read_vint_unsigned(data, mut pos, end) else { return }
+    if pos + 3 > end { return }
+    let rel_u16 = ((data[pos].to_u16() << 8) | data[pos + 1].to_u16())
+    let rel_i16 = if rel_u16 >= 32768 { rel_u16.to_i64() - 65536 } else { rel_u16.to_i64() }
+    let bflags = data[pos + 2]
+    pos += 3
+
+    let pts_ns = d.cluster_time_ns + rel_i16 * d.timestamp_scale.to_i64()
+    let lacing = (bflags >> 1) & 3
+    let key = if is_simple { (bflags & 0x80) != 0 } else { group_key }
+    let invis = (bflags & 0x08) != 0
+    let disc = is_simple && (bflags & 0x01) != 0
+    let mut_flags: u32 = (if key { 1 } else { 0 }) | (if invis { 2 } else { 0 }) | (if disc { 4 } else { 0 })
+    let def_dur = track_default_dur(d, track_num)
+
+    if lacing == 0 {
+        let dur = if block_dur_ns > 0 { block_dur_ns } else { def_dur }
+        d.pending.push(MkvPacket {
+            track_num, pts_ns, duration_ns: dur,
+            offset: pos, length: end - pos, flags: mut_flags,
+        })
+        return
+    }
+
+    if pos >= end { return }
+    let frame_count = data[pos].to_u64() + 1
+    pos += 1
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(frame_count)
+    if lacing == 1 {
+        // Xiph lacing
+        let total: u64 = 0
+        for _ in 0..(frame_count - 1) {
+            let fsz: u64 = 0
+            while pos < end {
+                let b = data[pos].to_u64()
+                pos += 1
+                fsz += b
+                if b < 255 { break }
+            }
+            sizes.push(fsz)
+            total += fsz
+        }
+        if pos + total > end { return }
+        sizes.push((end - pos) - total)
+    } else if lacing == 2 {
+        // Fixed-size lacing
+        let avail = end - pos
+        let each = avail / frame_count
+        if each * frame_count != avail { return }
+        for _ in 0..frame_count { sizes.push(each) }
+    } else {
+        // EBML lacing
+        let .Some(first_sz) = read_vint_unsigned(data, mut pos, end) else { return }
+        sizes.push(first_sz)
+        let cur = first_sz.to_i64()
+        let total = first_sz
+        for _ in 1..(frame_count - 1) {
+            let .Some(delta) = read_vint_signed(data, mut pos, end) else { return }
+            cur += delta
+            if cur < 0 { return }
+            let usz = cur.to_u64()
+            sizes.push(usz)
+            total += usz
+        }
+        if pos + total > end { return }
+        sizes.push((end - pos) - total)
+    }
+
+    let step_dur = if block_dur_ns > 0 { block_dur_ns / frame_count.to_i64() } else { def_dur }
+    let off = pos
+    for i in 0..sizes.len() {
+        let flen = sizes[i]
+        if off + flen > end { break }
+        d.pending.push(MkvPacket {
+            track_num,
+            pts_ns: pts_ns + i.to_i64() * step_dur,
+            duration_ns: step_dur,
+            offset: off,
+            length: flen,
+            flags: if i == 0 { mut_flags } else { mut_flags & 6 },
+        })
+        off += flen
+    }
+}
+
+priv fn mkv_next(mut d: MkvDemuxer, data: [u8], mut out: MkvPacket) -> bool {
+    loop {
+        if d.pending_idx < d.pending.len() {
+            let p = d.pending[d.pending_idx]
+            d.pending_idx += 1
+            if d.pending_idx >= d.pending.len() {
+                d.pending.clear()
+                d.pending_idx = 0
+            }
+            out.track_num = p.track_num
+            out.pts_ns = p.pts_ns
+            out.duration_ns = p.duration_ns
+            out.offset = p.offset
+            out.length = p.length
+            out.flags = p.flags
+            return true
+        }
+
+        if d.in_cluster {
+            if d.cursor >= d.cluster_end {
+                d.in_cluster = false
+                continue
+            }
+            let elem_start = d.cursor
+            let .Some(id) = read_id(data, mut d.cursor, d.cluster_end) else {
+                d.in_cluster = false
+                continue
+            }
+            if is_segment_child(id) {
+                // Reached next top-level Segment element (unknown-size cluster boundary).
+                d.cursor = elem_start
+                d.in_cluster = false
+                continue
+            }
+            let .Some((sz, unk)) = read_size(data, mut d.cursor, d.cluster_end) else {
+                d.in_cluster = false
+                continue
+            }
+            let elem_end = if unk || d.cursor + sz > d.cluster_end { d.cluster_end } else { d.cursor + sz }
+            if id == ID_CLUST_TIME {
+                d.cluster_time_ns = (read_be_u64(data, d.cursor, elem_end - d.cursor) * d.timestamp_scale).to_i64()
+            } else if id == ID_SIMPLE_BLK {
+                decode_block(mut d, data, d.cursor, elem_end, 0, true, false)
+            } else if id == ID_BLK_GROUP {
+                let p = d.cursor
+                let blk_start: u64 = 0
+                let blk_end: u64 = 0
+                let blk_dur: i64 = 0
+                let has_ref = false
+                while p < elem_end {
+                    let .Some(gid) = read_id(data, mut p, elem_end) else { break }
+                    let .Some((gsz, gunk)) = read_size(data, mut p, elem_end) else { break }
+                    let gend = if gunk || p + gsz > elem_end { elem_end } else { p + gsz }
+                    if gid == ID_BLOCK { blk_start = p; blk_end = gend }
+                    else if gid == ID_BLK_DUR { blk_dur = (read_be_u64(data, p, gend - p) * d.timestamp_scale).to_i64() }
+                    else if gid == ID_REF_BLK { has_ref = true }
+                    p = gend
+                }
+                if blk_end > blk_start {
+                    decode_block(mut d, data, blk_start, blk_end, blk_dur, false, !has_ref)
+                }
+            }
+            d.cursor = elem_end
+            continue
+        }
+
+        // Not inside a Cluster: scan top-level Segment elements for the next Cluster.
+        if d.cursor >= d.segment_end { return false }
+        let .Some(id) = read_id(data, mut d.cursor, d.segment_end) else { return false }
+        let .Some((sz, unk)) = read_size(data, mut d.cursor, d.segment_end) else { return false }
+        let elem_end = if unk || d.cursor + sz > d.segment_end { d.segment_end } else { d.cursor + sz }
+        if id == ID_CLUSTER {
+            d.in_cluster = true
+            d.cluster_end = elem_end
+            d.cluster_time_ns = 0
+        } else {
+            d.cursor = elem_end
+        }
+    }
+}
+
+priv fn mkv_seek(mut d: MkvDemuxer, data: [u8], target_ns: i64) -> i64 {
+    d.pending.clear()
+    d.pending_idx = 0
+    d.in_cluster = false
+    if target_ns <= 0 || d.cues.is_empty() {
+        // Fallback when Cues are missing: scan cluster headers from first cluster.
+        if target_ns > 0 && d.cues.is_empty() {
+            let best_off = d.first_cluster_off
+            let best_time: i64 = 0
+            let pos = d.first_cluster_off
+            while pos < d.segment_end {
+                let start = pos
+                let .Some(id) = read_id(data, mut pos, d.segment_end) else { break }
+                let .Some((sz, unk)) = read_size(data, mut pos, d.segment_end) else { break }
+                let eend = if unk || pos + sz > d.segment_end { d.segment_end } else { pos + sz }
+                if id == ID_CLUSTER {
+                    let p = pos
+                    let ct: i64 = -1
+                    while p < eend {
+                        let .Some(cid) = read_id(data, mut p, eend) else { break }
+                        let .Some((csz, cunk)) = read_size(data, mut p, eend) else { break }
+                        let cend = if cunk || p + csz > eend { eend } else { p + csz }
+                        if cid == ID_CLUST_TIME {
+                            ct = (read_be_u64(data, p, cend - p) * d.timestamp_scale).to_i64()
+                            break
+                        }
+                        if cid == ID_SIMPLE_BLK || cid == ID_BLK_GROUP { break }
+                        p = cend
+                    }
+                    if ct >= 0 {
+                        if ct <= target_ns { best_off = start; best_time = ct }
+                        else { break }
+                    }
+                }
+                if unk { break }
+                pos = eend
+            }
+            d.cursor = best_off
+            return best_time
+        }
+        d.cursor = d.first_cluster_off
+        return 0
+    }
+    // Binary search Cues for latest entry with time_ns <= target_ns.
+    let lo: u64 = 0
+    let hi: u64 = d.cues.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.cues[mid].time_ns <= target_ns { lo = mid + 1 }
+        else { hi = mid }
+    }
+    let idx = if lo > 0 { lo - 1 } else { 0 }
+    d.cursor = d.cues[idx].cluster_off
+    d.cues[idx].time_ns
+}
+
+priv fn push_lp_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn encode_mkv_info(d: MkvDemuxer) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u64_le(d.duration_ns.to_u64())
+    out.push_u64_le(d.timestamp_scale)
+    out.push_u32_le(d.tracks.len().to_u32())
+    out.push_u32_le(d.cues.len().to_u32())
+    for t in d.tracks {
+        out.push_u64_le(t.number)
+        out.push_byte(t.kind)
+        out.push_byte(if t.is_default { 1 } else { 0 })
+        out.push_u16_le(0)
+        out.push_u32_le(t.width)
+        out.push_u32_le(t.height)
+        out.push_u32_le(t.display_width)
+        out.push_u32_le(t.display_height)
+        out.push_u32_le(t.channels)
+        out.push_u32_le(t.bit_depth)
+        out.push_u64_le(t.sample_rate.to_bits())
+        out.push_u64_le(t.codec_delay_ns)
+        out.push_u64_le(t.default_duration_ns)
+        out.push_u64_le(t.codec_private_off)
+        out.push_u64_le(t.codec_private_len)
+        out.push_u32_le(t.color_primaries)
+        out.push_u32_le(t.color_transfer)
+        out.push_u32_le(t.color_matrix)
+        out.push_u32_le(t.color_range)
+        push_lp_str(mut out, t.codec_id)
+        push_lp_str(mut out, t.language)
+        push_lp_str(mut out, t.name)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@export("loupe_mkv_open")
+pub fn mkv_open_ffi(data: [u8]) -> u64 {
+    let .Some(demux) = mkv_open(data) else { return 0 }
+    let .Ok(handle) = std.hot.try_box_new(move demux) else { return 0 }
+    handle
+}
+
+@export("loupe_mkv_info")
+pub fn mkv_info_ffi(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return 0 }
+    let packed = encode_mkv_info(d)
+    let _ = std.hot.try_box_put(handle, move d)
+    if packed.len() <= out.len() {
+        for i in 0..packed.len() { out[i] = packed[i] }
+    }
+    packed.len()
+}
+
+@export("loupe_mkv_next")
+pub fn mkv_next_ffi(handle: u64, data: [u8], mut pkt: MkvPacket) -> bool {
+    let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return false }
+    let ok = mkv_next(mut d, data, mut pkt)
+    let _ = std.hot.try_box_put(handle, move d)
+    ok
+}
+
+@export("loupe_mkv_seek")
+pub fn mkv_seek_ffi(handle: u64, data: [u8], target_ns: i64) -> i64 {
+    let .Some(d) = std.hot.try_box_take<MkvDemuxer>(handle) else { return 0 }
+    let actual = mkv_seek(mut d, data, target_ns)
+    let _ = std.hot.try_box_put(handle, move d)
+    actual
+}
+
+@export("loupe_mkv_drop")
+pub fn mkv_drop_ffi(handle: u64) {
+    let _ = std.hot.try_box_drop<MkvDemuxer>(handle)
+}

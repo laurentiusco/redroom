@@ -30,9 +30,35 @@ BOOL LPIsVideoPath(NSString *path) {
     static NSSet<NSString *> *videoExts;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        videoExts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"mkv", @"avi", @"mts", @"m2ts"]];
+        videoExts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"mkv", @"webm", @"avi", @"mts", @"m2ts"]];
     });
     return [videoExts containsObject:ext];
+}
+
+BOOL LPIsMKVPath(NSString *path) {
+    if (!path.length || LPIsPhotoURI(path)) return NO;
+    NSString *ext = path.pathExtension.lowercaseString;
+    return [ext isEqualToString:@"mkv"] || [ext isEqualToString:@"webm"];
+}
+
+BOOL LPIsSVGPath(NSString *path) {
+    if (!path.length || LPIsPhotoURI(path)) return NO;
+    if ([path.pathExtension.lowercaseString isEqualToString:@"svg"]) return YES;
+    UTType *type = nil;
+    [[NSURL fileURLWithPath:path] getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
+    return type && [type conformsToType:UTTypeSVG];
+}
+
+BOOL LPCanReadDiskFile(NSString *path) {
+    if (!path.length || LPIsPhotoURI(path)) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDir = NO;
+    return [fm fileExistsAtPath:path isDirectory:&isDir] && !isDir && [fm isReadableFileAtPath:path];
+}
+
+BOOL LPCanModifyDiskFile(NSString *path) {
+    if (!LPCanReadDiskFile(path)) return NO;
+    return [NSFileManager.defaultManager isWritableFileAtPath:path.stringByDeletingLastPathComponent];
 }
 
 NSData *LPEncodePaths(NSArray<NSString *> *paths) {
@@ -115,6 +141,7 @@ static BOOL IsMedia(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *ext
     NSString *ext = url.pathExtension;
     if (ext.length) {
         NSString *lower = ext.lowercaseString;
+        if ([lower isEqualToString:@"mkv"] || [lower isEqualToString:@"webm"]) return YES;
         NSNumber *cached = extCache[lower];
         if (cached) return cached.boolValue;
         UTType *extType = [UTType typeWithFilenameExtension:lower];
@@ -230,13 +257,306 @@ uint64_t loupe_trash(TEXT(path), uint8_t *out, size_t capacity) {
 }
 
 bool loupe_restore(TEXT(trashed), TEXT(original)) {
-    return [NSFileManager.defaultManager moveItemAtPath:STRING(trashed) toPath:STRING(original) error:nil];
+    NSString *src = STRING(trashed), *dst = STRING(original);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:dst]) return [fm moveItemAtPath:src toPath:dst error:nil];
+    NSURL *srcURL = [NSURL fileURLWithPath:src], *dstURL = [NSURL fileURLWithPath:dst];
+    if ([fm replaceItemAtURL:dstURL withItemAtURL:srcURL backupItemName:nil options:0 resultingItemURL:nil error:nil])
+        return true;
+    NSURL *scratch = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
+                       appropriateForURL:dstURL create:YES error:nil];
+    if (!scratch) return false;
+    NSURL *tmp = [scratch URLByAppendingPathComponent:dstURL.lastPathComponent];
+    BOOL ok = [fm copyItemAtURL:srcURL toURL:tmp error:nil] &&
+              [fm replaceItemAtURL:dstURL withItemAtURL:tmp backupItemName:nil options:0 resultingItemURL:nil error:nil];
+    [fm removeItemAtURL:scratch error:nil];
+    if (ok) [fm removeItemAtURL:srcURL error:nil];
+    return ok;
 }
 
-// Write into a same-volume replacement directory. Verify the new tag before
-// committing, since some destinations silently ignore orientation metadata.
-bool loupe_rotate(TEXT(path), bool clockwise) {
-    NSURL *url = [NSURL fileURLWithPath:STRING(path)];
+static NSString *FormatSVGNum(double v) {
+    if (fabs(v) < 1e-9) v = 0.0;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.4f", v);
+    char *dot = strchr(buf, '.');
+    if (dot) {
+        char *end = buf + strlen(buf) - 1;
+        while (end > dot && *end == '0') *end-- = '\0';
+        if (end == dot) *end = '\0';
+    }
+    return [NSString stringWithUTF8String:buf];
+}
+
+static void SetXMLAttr(NSXMLElement *el, NSString *name, NSString *value) {
+    NSXMLNode *existing = [el attributeForName:name];
+    if (existing) existing.stringValue = value;
+    else [el addAttribute:[NSXMLNode attributeWithName:name stringValue:value]];
+}
+
+static BOOL ParseSVGLength(NSString *raw, double *outPx) {
+    if (!raw.length) return NO;
+    NSString *s = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!s.length) return NO;
+    const char *c = s.UTF8String;
+    char *end = NULL;
+    double val = strtod(c, &end);
+    if (end == c || !isfinite(val) || val <= 0.0) return NO;
+    while (*end == ' ' || *end == '\t') end++;
+    NSString *unit = [[NSString stringWithUTF8String:end] lowercaseString];
+    double scale = 1.0;
+    if (!unit.length || [unit isEqualToString:@"px"]) scale = 1.0;
+    else if ([unit isEqualToString:@"pt"]) scale = 96.0 / 72.0;
+    else if ([unit isEqualToString:@"pc"]) scale = 16.0;
+    else if ([unit isEqualToString:@"in"]) scale = 96.0;
+    else if ([unit isEqualToString:@"cm"]) scale = 96.0 / 2.54;
+    else if ([unit isEqualToString:@"mm"]) scale = 96.0 / 25.4;
+    else return NO;
+    *outPx = val * scale;
+    return YES;
+}
+
+static BOOL ParseSVGViewBox(NSString *raw, double *x0, double *y0, double *w, double *h) {
+    if (!raw.length) return NO;
+    const char *p = raw.UTF8String;
+    double vals[4];
+    for (int i = 0; i < 4; i++) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') p++;
+        char *end = NULL;
+        vals[i] = strtod(p, &end);
+        if (end == p || !isfinite(vals[i])) return NO;
+        p = end;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '\0' || vals[2] <= 0.0 || vals[3] <= 0.0) return NO;
+    *x0 = vals[0]; *y0 = vals[1]; *w = vals[2]; *h = vals[3];
+    return YES;
+}
+
+static NSXMLElement *FindSVGRotateWrapper(NSXMLElement *root) {
+    for (NSXMLNode *child in root.children) {
+        if (child.kind == NSXMLElementKind) {
+            NSXMLElement *el = (NSXMLElement *)child;
+            if ([el.localName.lowercaseString isEqualToString:@"g"] &&
+                ([el attributeForName:@"data-loupe-orient"] || [el attributeForName:@"data-loupe-rotate"]))
+                return el;
+        }
+    }
+    return nil;
+}
+
+static BOOL ExtractSVGBounds(NSXMLElement *root, double *x0, double *y0, double *w, double *h,
+                             BOOL *hadViewBox, NSString **origVB, int *curOrient, NSXMLElement **outWrapper) {
+    if (!root || ![root.localName.lowercaseString isEqualToString:@"svg"]) return NO;
+    NSXMLElement *wrapper = FindSVGRotateWrapper(root);
+    if (wrapper) {
+        int o = 0;
+        NSXMLNode *oAttr = [wrapper attributeForName:@"data-loupe-orient"];
+        if (oAttr) {
+            o = oAttr.stringValue.intValue;
+        } else {
+            int a = [[wrapper attributeForName:@"data-loupe-rotate"].stringValue intValue];
+            o = (a == 90) ? 6 : (a == 180) ? 3 : (a == 270) ? 8 : 0;
+        }
+        NSString *saved = [wrapper attributeForName:@"data-loupe-viewbox"].stringValue;
+        if (o >= 2 && o <= 8 && saved.length) {
+            BOOL had = ![saved hasPrefix:@"none:"];
+            NSString *vb = had ? saved : [saved substringFromIndex:5];
+            if (ParseSVGViewBox(vb, x0, y0, w, h)) {
+                *hadViewBox = had;
+                *origVB = vb;
+                *curOrient = o;
+                *outWrapper = wrapper;
+                return YES;
+            }
+        }
+        return NO;
+    }
+    *curOrient = 1;
+    *outWrapper = nil;
+    NSXMLNode *vbAttr = [root attributeForName:@"viewBox"];
+    if (vbAttr && ParseSVGViewBox(vbAttr.stringValue, x0, y0, w, h)) {
+        *hadViewBox = YES;
+        *origVB = vbAttr.stringValue;
+        return YES;
+    }
+    double pw = 0, ph = 0;
+    if (ParseSVGLength([root attributeForName:@"width"].stringValue, &pw) &&
+        ParseSVGLength([root attributeForName:@"height"].stringValue, &ph)) {
+        *x0 = 0; *y0 = 0; *w = pw; *h = ph;
+        *hadViewBox = NO;
+        *origVB = [NSString stringWithFormat:@"0 0 %@ %@", FormatSVGNum(pw), FormatSVGNum(ph)];
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL IsSVGNonDrawableTag(NSString *localName) {
+    NSString *tag = localName.lowercaseString;
+    return [tag isEqualToString:@"defs"] || [tag isEqualToString:@"title"] ||
+           [tag isEqualToString:@"desc"] || [tag isEqualToString:@"metadata"] ||
+           [tag isEqualToString:@"style"];
+}
+
+static BOOL CanRotateSVG(NSURL *url) {
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithContentsOfURL:url options:NSXMLNodePreserveAll error:nil];
+    if (!doc) return NO;
+    double x0, y0, w, h;
+    BOOL hadVB = NO;
+    NSString *origVB = nil;
+    int orient = 1;
+    NSXMLElement *wrapper = nil;
+    return ExtractSVGBounds(doc.rootElement, &x0, &y0, &w, &h, &hadVB, &origVB, &orient, &wrapper);
+}
+
+// Unified 8-state D4 dihedral transform matching EXIF orientation 1..8.
+// op: 0 = rotate CCW, 1 = rotate CW, 2 = flip H, 3 = flip V.
+static bool TransformSVG(NSURL *url, int op) {
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithContentsOfURL:url options:NSXMLNodePreserveAll error:nil];
+    if (!doc) return false;
+    NSXMLElement *root = doc.rootElement;
+    double x0 = 0, y0 = 0, w = 0, h = 0;
+    BOOL hadVB = NO;
+    NSString *origVB = nil;
+    int curOrient = 1;
+    NSXMLElement *wrapper = nil;
+    if (!ExtractSVGBounds(root, &x0, &y0, &w, &h, &hadVB, &origVB, &curOrient, &wrapper)) return false;
+
+    int nextOrient = (op < 2) ? (int)loupe_orientation(curOrient, op == 1)
+                              : (int)loupe_flip_orientation(curOrient, op == 2);
+
+    // Swap width and height whenever transposition parity changes (states 5..8 are transposed).
+    if ((curOrient >= 5) != (nextOrient >= 5)) {
+        NSXMLNode *wAttr = [root attributeForName:@"width"];
+        NSXMLNode *hAttr = [root attributeForName:@"height"];
+        if (wAttr && hAttr) {
+            NSString *ws = wAttr.stringValue;
+            wAttr.stringValue = hAttr.stringValue;
+            hAttr.stringValue = ws;
+        } else if (wAttr) {
+            NSString *ws = wAttr.stringValue;
+            [root removeAttributeForName:@"width"];
+            SetXMLAttr(root, @"height", ws);
+        } else if (hAttr) {
+            NSString *hs = hAttr.stringValue;
+            [root removeAttributeForName:@"height"];
+            SetXMLAttr(root, @"width", hs);
+        }
+    }
+
+    if (nextOrient == 1) {
+        if (hadVB) SetXMLAttr(root, @"viewBox", origVB);
+        else [root removeAttributeForName:@"viewBox"];
+        if (wrapper) {
+            NSUInteger idx = wrapper.index;
+            NSArray<NSXMLNode *> *kids = [wrapper.children copy];
+            for (NSXMLNode *kid in kids) {
+                [kid detach];
+                [root insertChild:kid atIndex:idx++];
+            }
+            [wrapper detach];
+        }
+    } else {
+        NSString *newVB = nil;
+        NSString *xform = nil;
+        BOOL swapped = (nextOrient >= 5);
+        newVB = swapped
+            ? [NSString stringWithFormat:@"0 0 %@ %@", FormatSVGNum(h), FormatSVGNum(w)]
+            : [NSString stringWithFormat:@"%@ %@ %@ %@", FormatSVGNum(x0), FormatSVGNum(y0), FormatSVGNum(w), FormatSVGNum(h)];
+        switch (nextOrient) {
+            case 2: xform = [NSString stringWithFormat:@"translate(%@ 0) scale(-1 1)", FormatSVGNum(2.0 * x0 + w)]; break;
+            case 3: xform = [NSString stringWithFormat:@"translate(%@ %@) rotate(180)", FormatSVGNum(2.0 * x0 + w), FormatSVGNum(2.0 * y0 + h)]; break;
+            case 4: xform = [NSString stringWithFormat:@"translate(0 %@) scale(1 -1)", FormatSVGNum(2.0 * y0 + h)]; break;
+            case 5: xform = [NSString stringWithFormat:@"translate(%@ %@) matrix(0 1 1 0 0 0)", FormatSVGNum(-y0), FormatSVGNum(-x0)]; break;
+            case 6: xform = [NSString stringWithFormat:@"translate(%@ %@) rotate(90)", FormatSVGNum(y0 + h), FormatSVGNum(-x0)]; break;
+            case 7: xform = [NSString stringWithFormat:@"translate(%@ %@) matrix(0 -1 -1 0 0 0)", FormatSVGNum(y0 + h), FormatSVGNum(x0 + w)]; break;
+            case 8: xform = [NSString stringWithFormat:@"translate(%@ %@) rotate(270)", FormatSVGNum(-y0), FormatSVGNum(x0 + w)]; break;
+            default: break;
+        }
+        SetXMLAttr(root, @"viewBox", newVB);
+        if (!wrapper) {
+            wrapper = root.URI.length ? [NSXMLElement elementWithName:@"g" URI:root.URI]
+                                      : [NSXMLElement elementWithName:@"g"];
+            NSArray<NSXMLNode *> *children = [root.children copy];
+            for (NSXMLNode *child in children) {
+                if (child.kind != NSXMLElementKind) continue;
+                if (IsSVGNonDrawableTag(((NSXMLElement *)child).localName)) continue;
+                [child detach];
+                [wrapper addChild:child];
+            }
+            NSString *savedVB = hadVB ? origVB : [@"none:" stringByAppendingString:origVB];
+            SetXMLAttr(wrapper, @"data-loupe-viewbox", savedVB);
+            [root addChild:wrapper];
+        }
+        [wrapper removeAttributeForName:@"data-loupe-rotate"];
+        SetXMLAttr(wrapper, @"data-loupe-orient", [NSString stringWithFormat:@"%d", nextOrient]);
+        SetXMLAttr(wrapper, @"transform", xform);
+    }
+
+    NSXMLNodeOptions xmlOpts = NSXMLNodePreserveWhitespace | NSXMLNodePreserveEntities |
+                               NSXMLNodePreserveCDATA | NSXMLNodePreservePrefixes |
+                               NSXMLNodeCompactEmptyElement | NSXMLNodeUseDoubleQuotes;
+    NSData *outData = [doc XMLDataWithOptions:xmlOpts];
+    if (!outData.length) return false;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *scratch = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
+                       appropriateForURL:url create:YES error:nil];
+    if (!scratch) return false;
+    BOOL ok = NO;
+    NSURL *temp = [scratch URLByAppendingPathComponent:url.lastPathComponent];
+    if ([outData writeToURL:temp atomically:YES]) {
+        NSImage *verify = [[NSImage alloc] initWithContentsOfURL:temp];
+        if (verify.isValid) {
+            ok = [fm replaceItemAtURL:url withItemAtURL:temp backupItemName:nil options:0 resultingItemURL:nil error:nil];
+        }
+    }
+    [fm removeItemAtURL:scratch error:nil];
+    return ok;
+}
+
+BOOL LPCanRotatePath(NSString *path) {
+    if (!LPCanModifyDiskFile(path) || LPIsVideoPath(path)) return NO;
+    if (![NSFileManager.defaultManager isWritableFileAtPath:path]) return NO;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    if (LPIsSVGPath(path)) return CanRotateSVG(url);
+    static CFDictionaryRef opts;
+    static NSSet<NSString *> *rotatableUTIs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        opts = CFBridgingRetain(@{(__bridge id)kCGImageSourceShouldCache: @NO});
+        rotatableUTIs = [NSSet setWithArray:@[@"public.jpeg", @"public.png", @"public.heic", @"public.tiff"]];
+    });
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, opts);
+    if (!src) return NO;
+    NSString *uti = (__bridge NSString *)CGImageSourceGetType(src);
+    BOOL ok = uti && CGImageSourceGetCount(src) == 1 && [rotatableUTIs containsObject:uti];
+    CFRelease(src);
+    return ok;
+}
+
+BOOL LPCanCropPath(NSString *path) {
+    if (!path.length || LPIsVideoPath(path) || LPIsSVGPath(path)) return NO;
+    return LPIsPhotoURI(path) ? YES : LPCanReadDiskFile(path);
+}
+
+BOOL LPCanStripPath(NSString *path) {
+    if (!LPCanModifyDiskFile(path) || LPIsVideoPath(path) || LPIsSVGPath(path)) return NO;
+    if (![NSFileManager.defaultManager isWritableFileAtPath:path]) return NO;
+    static CFDictionaryRef opts;
+    static NSSet<NSString *> *writableUTIs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        opts = CFBridgingRetain(@{(__bridge id)kCGImageSourceShouldCache: @NO});
+        writableUTIs = [NSSet setWithArray:@[@"public.jpeg", @"public.png", @"public.heic", @"public.tiff", @"public.avif"]];
+    });
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], opts);
+    if (!src) return NO;
+    NSString *uti = (__bridge NSString *)CGImageSourceGetType(src);
+    BOOL ok = uti && CGImageSourceGetCount(src) == 1 && [writableUTIs containsObject:uti];
+    CFRelease(src);
+    return ok;
+}
+
+static bool TransformRasterOrientation(NSURL *url, int64_t (^nextTag)(int64_t cur)) {
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
     if (!src) return false;
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -245,7 +565,7 @@ bool loupe_rotate(TEXT(path), bool clockwise) {
     if (CGImageSourceGetCount(src) != 1 || !CGImageSourceGetType(src)) goto cleanup;
     {
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
-        int64_t tag = loupe_orientation([props[(__bridge id)kCGImagePropertyOrientation] integerValue], clockwise);
+        int64_t tag = nextTag([props[(__bridge id)kCGImagePropertyOrientation] integerValue]);
         scratch = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
                      appropriateForURL:url create:YES error:nil];
         if (!scratch) goto cleanup;
@@ -269,4 +589,22 @@ cleanup:
     if (scratch) [fm removeItemAtURL:scratch error:nil];
     CFRelease(src);
     return ok;
+}
+
+// Write into a same-volume replacement directory. Verify the new tag before
+// committing, since some destinations silently ignore orientation metadata.
+bool loupe_rotate(TEXT(path), bool clockwise) {
+    NSString *p = STRING(path);
+    if (!LPCanModifyDiskFile(p) || ![NSFileManager.defaultManager isWritableFileAtPath:p]) return false;
+    NSURL *url = [NSURL fileURLWithPath:p];
+    if (LPIsSVGPath(p)) return TransformSVG(url, clockwise ? 1 : 0);
+    return TransformRasterOrientation(url, ^int64_t(int64_t cur) { return loupe_orientation(cur, clockwise); });
+}
+
+bool loupe_flip(TEXT(path), bool horizontal) {
+    NSString *p = STRING(path);
+    if (!LPCanModifyDiskFile(p) || ![NSFileManager.defaultManager isWritableFileAtPath:p]) return false;
+    NSURL *url = [NSURL fileURLWithPath:p];
+    if (LPIsSVGPath(p)) return TransformSVG(url, horizontal ? 2 : 3);
+    return TransformRasterOrientation(url, ^int64_t(int64_t cur) { return loupe_flip_orientation(cur, horizontal); });
 }

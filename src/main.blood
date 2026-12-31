@@ -98,6 +98,11 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         "renamed" => {
             let pair = decode_paths(data)
             if pair.len() == 2 { handle_renamed(mut v, pair[0].clone(), pair[1].clone()) }
+            else if pair.len() >= 4 { handle_batch_renamed(mut v, pair) }
+        },
+        "backup" => {
+            let parts = decode_paths(data)
+            if parts.len() == 3 { handle_backup(mut v, parts[0].clone(), parts[1].clone(), parts[2].clone()) }
         },
         "next" => navigate(mut v, i + 1, false),
         "previous" => navigate(mut v, i - 1, false),
@@ -175,19 +180,31 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
             recent_menu(v.recents)
         },
         "undo" => undo(mut v),
-        "left" | "right" | "trash" | "copy" | "reveal" | "share" | "favorite" |
-        "rename" | "copyTo" | "moveTo" | "print" => {
-            let value = if data.is_empty() { "" } else { std.bytes.to_str(data) ?? "" }
-            let path = if value.is_empty() { v.album.current() } else { value.clone() }
-            if path.is_empty() || (!value.is_empty() && v.album.find(path).is_none()) { return true }
-            match cmd {
-                "left" | "right" => { let _ = rotate(mut v, path, cmd == "right", true) },
-                "trash" => trash(mut v, path),
-                _ => Mac.action(cmd, path),
+        "left" | "right" | "flipH" | "flipV" | "trash" | "copy" | "copyPath" | "ocr" | "copySubject" |
+        "stripMeta" | "crop" | "wallpaper" | "convert" | "compare" | "grabFrame" | "trimVideo" |
+        "reveal" | "share" | "favorite" | "rename" | "copyTo" | "moveTo" | "print" => {
+            let paths = decode_paths(data)
+            if paths.len() > 1 {
+                match cmd {
+                    "left" | "right" => batch_rotate(mut v, paths, cmd == "right", true),
+                    "flipH" | "flipV" => batch_flip(mut v, paths, cmd == "flipH", true),
+                    "trash" => batch_trash(mut v, paths),
+                    _ => Mac.action(cmd, data),
+                }
+            } else {
+                let value = if paths.len() == 1 { paths[0].clone() } else { "" }
+                let path = if value.is_empty() { v.album.current() } else { value.clone() }
+                if path.is_empty() || (!value.is_empty() && v.album.find(path).is_none()) { return true }
+                match cmd {
+                    "left" | "right" => { let _ = rotate(mut v, path, cmd == "right", true) },
+                    "flipH" | "flipV" => { let _ = flip(mut v, path, cmd == "flipH", true) },
+                    "trash" => trash(mut v, path),
+                    _ => Mac.action(cmd, path),
+                }
             }
         },
         "zoomIn" | "zoomOut" | "fit" | "25" | "50" | "100" | "200" | "400" |
-        "sidebar" | "fullscreen" | "openPanel" | "newWindow" | "search" => Mac.action(cmd, ""),
+        "sidebar" | "fullscreen" | "openPanel" | "newWindow" | "search" | "selectAll" => Mac.action(cmd, ""),
         _ => {
             if !cmd.starts_with("recent") || cmd.len() != 7 { return false }
             let digit = cmd.byte(6)

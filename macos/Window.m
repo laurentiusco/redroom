@@ -103,6 +103,7 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
 @implementation LPPane {
     NSButton *_clearSearch;
     NSImageView *_searchIcon;
+    NSButton *_bulkCompare, *_bulkConvert, *_bulkRotate, *_bulkRename, *_bulkTrash, *_bulkClear;
 }
 - (instancetype)initWithFrame:(NSRect)frame owner:(LPHost *)owner {
     if ((self = [super initWithFrame:frame])) {
@@ -119,6 +120,18 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
         _grid.images = owner.images;
         _grid.hidden = YES;
         [self addSubview:_grid];
+
+        self.compareView = [[LPCompareView alloc] initWithFrame:self.bounds];
+        _compareView.owner = owner;
+        _compareView.hidden = YES;
+        [self addSubview:_compareView];
+
+        self.cropOverlay = [[LPCropView alloc] initWithFrame:self.bounds];
+        _cropOverlay.owner = owner;
+        _cropOverlay.hidden = YES;
+        __weak LPPane *weakPane = self;
+        _cropOverlay.onFinish = ^(BOOL changed) { [weakPane endCrop]; };
+        [self addSubview:_cropOverlay];
 
         NSImageView *icon = [NSImageView imageViewWithImage:[LPSymbol(@"photo.on.rectangle.angled")
             imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:44 weight:NSFontWeightLight]]];
@@ -241,8 +254,121 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
         self.searchCount = cnt;
         self.searchBar = bar;
         [self addSubview:bar];
+
+        // Floating bulk action bar (bottom-center, visible when 2+ items selected)
+        NSView *bulk = [NSView new];
+        bulk.wantsLayer = YES;
+        bulk.layer.backgroundColor = [NSColor colorWithWhite:0.12 alpha:0.95].CGColor;
+        bulk.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        bulk.layer.borderWidth = 1;
+        bulk.layer.cornerRadius = 17;
+        bulk.hidden = YES;
+
+        NSTextField *blbl = [NSTextField labelWithString:@""];
+        blbl.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
+        blbl.textColor = NSColor.whiteColor;
+        [bulk addSubview:blbl];
+        self.bulkLabel = blbl;
+
+        NSButton *(^makeBulkBtn)(NSString *, NSString *, NSString *) = ^NSButton *(NSString *title, NSString *cmd, NSString *sym) {
+            NSButton *b = title.length
+                ? [NSButton buttonWithTitle:title image:LPSymbol(sym) target:owner action:@selector(send:)]
+                : [NSButton buttonWithImage:LPSymbol(sym) target:owner action:@selector(send:)];
+            b.imagePosition = title.length ? NSImageLeading : NSImageOnly;
+            b.bordered = NO;
+            b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+            b.contentTintColor = NSColor.whiteColor;
+            b.identifier = cmd;
+            [bulk addSubview:b];
+            return b;
+        };
+        _bulkCompare = makeBulkBtn(@" Compare", @"compare", @"rectangle.split.2x1");
+        _bulkConvert = makeBulkBtn(@" Convert…", @"convert", @"arrow.triangle.2.circlepath");
+        _bulkRotate  = makeBulkBtn(@" Rotate", @"right", @"rotate.right");
+        _bulkRename  = makeBulkBtn(@" Rename…", @"rename", @"pencil");
+        _bulkTrash   = makeBulkBtn(@" Trash", @"trash", @"trash");
+        _bulkTrash.contentTintColor = NSColor.systemRedColor;
+        _bulkClear   = [NSButton buttonWithImage:LPSymbol(@"xmark.circle.fill") target:self action:@selector(clearBulk:)];
+        _bulkClear.bordered = NO;
+        _bulkClear.contentTintColor = NSColor.secondaryLabelColor;
+        _bulkClear.toolTip = @"Clear selection (Esc)";
+        [bulk addSubview:_bulkClear];
+        self.bulkBar = bulk;
+        [self addSubview:bulk];
     }
     return self;
+}
+
+- (void)clearBulk:(id)sender { [_owner clearMultiSelection]; }
+
+- (void)updateBulkBar:(NSArray<NSString *> *)paths {
+    BOOL show = paths.count > 1 && !_cropVisible && !_compareVisible;
+    _bulkBar.hidden = !show;
+    if (!show) return;
+    _bulkLabel.stringValue = [NSString stringWithFormat:@"%lu selected", (unsigned long)paths.count];
+    NSUInteger imgs = 0, rot = 0, modDisk = 0, delAny = 0;
+    for (NSString *p in paths) {
+        if (!LPIsVideoPath(p)) imgs++;
+        if (LPCanRotatePath(p)) rot++;
+        if (LPCanModifyDiskFile(p)) { modDisk++; delAny++; }
+        else if (LPIsPhotoURI(p) && LPPhotoCanDelete(p)) delAny++;
+    }
+    _bulkCompare.hidden = !(imgs >= 2 && imgs <= 4);
+    _bulkRotate.hidden = (rot == 0);
+    _bulkRename.hidden = (modDisk < 2);
+    _bulkTrash.hidden = (delAny == 0);
+    self.needsLayout = YES;
+}
+
+- (void)beginCrop:(NSString *)path {
+    if (!LPCanCropPath(path)) return;
+    [self endCompare];
+    [_canvas stopMedia];
+    _cropVisible = YES;
+    _cropOverlay.hidden = NO;
+    [_cropOverlay beginForPath:path image:_canvas.photo.image];
+    _previous.hidden = YES;
+    _next.hidden = YES;
+    _hudPill.hidden = YES;
+    _bulkBar.hidden = YES;
+    [self.window makeFirstResponder:_cropOverlay];
+    self.needsLayout = YES;
+}
+
+- (void)endCrop {
+    if (!_cropVisible) return;
+    _cropVisible = NO;
+    _cropOverlay.hidden = YES;
+    [self updateArrows:_grid.selectedIndex >= 0 ? _grid.selectedIndex : 0 count:_owner.table.photoCount];
+    [self setHudText:_hud.stringValue];
+    [self updateBulkBar:_owner.selectedIndices.count > 1 ? [_owner selectedPaths] : nil];
+    [self.window makeFirstResponder:nil];
+}
+
+- (void)beginCompare:(NSArray<NSString *> *)paths {
+    NSMutableArray<NSString *> *imgs = [NSMutableArray array];
+    for (NSString *p in paths) if (!LPIsVideoPath(p)) [imgs addObject:p];
+    if (imgs.count < 2) { LPToast(@"Select 2 to 4 images to compare"); return; }
+    [self endCrop];
+    [_canvas stopMedia];
+    _compareVisible = YES;
+    _compareView.hidden = NO;
+    _bulkBar.hidden = YES;
+    _previous.hidden = YES;
+    _next.hidden = YES;
+    _hudPill.hidden = YES;
+    [_compareView showPaths:imgs images:_owner.images];
+    self.needsLayout = YES;
+}
+
+- (void)endCompare {
+    if (!_compareVisible) return;
+    _compareVisible = NO;
+    [_compareView closeCompare];
+    _compareView.hidden = YES;
+    [self updateArrows:_grid.selectedIndex >= 0 ? _grid.selectedIndex : 0 count:_owner.table.photoCount];
+    [self setHudText:_hud.stringValue];
+    [self updateBulkBar:_owner.selectedIndices.count > 1 ? [_owner selectedPaths] : nil];
 }
 
 - (void)toggleLive:(id)sender { [_canvas playLivePhoto:YES]; }
@@ -318,6 +444,8 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
     NSRect b = self.bounds;
     _canvas.frame = b;
     _grid.frame = b;
+    _compareView.frame = b;
+    _cropOverlay.frame = b;
     _previous.frame = NSMakeRect(18, NSMidY(b) - 21, 42, 42);
     _next.frame = NSMakeRect(NSMaxX(b) - 60, NSMidY(b) - 21, 42, 42);
     NSSize size = _empty.fittingSize;
@@ -327,8 +455,25 @@ static NSButton *Arrow(LPHost *owner, NSString *name, NSString *symbol, NSString
 
     NSSize text = _toast.fittingSize;
     CGFloat width = text.width + 30;
-    _toast.superview.frame = NSMakeRect(NSMidX(b) - width/2, 22, width, 30);
+    CGFloat toastY = _bulkBar.hidden ? 22 : 64;
+    _toast.superview.frame = NSMakeRect(NSMidX(b) - width/2, toastY, width, 30);
     _toast.frame = NSMakeRect(0, floor((30 - text.height)/2), width, text.height);
+
+    if (!_bulkBar.hidden) {
+        CGFloat x = 14;
+        NSSize ls = _bulkLabel.fittingSize;
+        _bulkLabel.frame = NSMakeRect(x, 9, ls.width + 4, 16);
+        x += ls.width + 14;
+        for (NSButton *btn in @[_bulkCompare, _bulkConvert, _bulkRotate, _bulkRename, _bulkTrash]) {
+            if (btn.hidden) continue;
+            NSSize bs = btn.fittingSize;
+            btn.frame = NSMakeRect(x, 5, bs.width + 8, 24);
+            x += bs.width + 12;
+        }
+        _bulkClear.frame = NSMakeRect(x, 7, 20, 20);
+        CGFloat bw = x + 28;
+        _bulkBar.frame = NSMakeRect(floor(NSMidX(b) - bw/2), 16, bw, 34);
+    }
 
     if (!_liveBadge.hidden) {
         NSSize ls = _liveBadge.fittingSize;

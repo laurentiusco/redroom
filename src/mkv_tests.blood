@@ -1,0 +1,188 @@
+namespace loupe
+
+priv fn push_ebml_id(mut b: std.bytes.Bytes, id: u64) {
+    if id <= 0xFF { b.push_byte(id.to_u8()) }
+    else if id <= 0xFFFF { b.push_byte(((id >> 8) & 0xFF).to_u8()); b.push_byte((id & 0xFF).to_u8()) }
+    else if id <= 0xFFFFFF {
+        b.push_byte(((id >> 16) & 0xFF).to_u8())
+        b.push_byte(((id >> 8) & 0xFF).to_u8())
+        b.push_byte((id & 0xFF).to_u8())
+    } else {
+        b.push_byte(((id >> 24) & 0xFF).to_u8())
+        b.push_byte(((id >> 16) & 0xFF).to_u8())
+        b.push_byte(((id >> 8) & 0xFF).to_u8())
+        b.push_byte((id & 0xFF).to_u8())
+    }
+}
+
+priv fn push_ebml_size(mut b: std.bytes.Bytes, sz: u64) {
+    if sz < 127 {
+        b.push_byte((0x80 | sz).to_u8())
+    } else {
+        b.push_byte((0x40 | ((sz >> 8) & 0x3F)).to_u8())
+        b.push_byte((sz & 0xFF).to_u8())
+    }
+}
+
+priv fn push_elem(mut b: std.bytes.Bytes, id: u64, payload: [u8]) {
+    push_ebml_id(mut b, id)
+    push_ebml_size(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+priv fn push_u8_elem(mut b: std.bytes.Bytes, id: u64, v: u8) {
+    push_ebml_id(mut b, id)
+    push_ebml_size(mut b, 1)
+    b.push_byte(v)
+}
+
+priv fn push_u16_elem(mut b: std.bytes.Bytes, id: u64, v: u16) {
+    push_ebml_id(mut b, id)
+    push_ebml_size(mut b, 2)
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+    b.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn make_synthetic_mkv() -> Vec<u8> {
+    let ebml = std.bytes.Bytes.new()
+    push_elem(mut ebml, 0x4282, b"webm")
+
+    // Info: timestamp_scale=1_000_000, duration=2000.0 ms (f64)
+    let info = std.bytes.Bytes.new()
+    push_elem(mut info, ID_TS_SCALE, b"\x0F\x42\x40")
+    let dur_bits = 2000.0f64.to_bits()
+    let dur_bytes = std.bytes.Bytes.new()
+    for s in 0..8 { dur_bytes.push_byte(((dur_bits >> ((7 - s) * 8)) & 0xFF).to_u8()) }
+    push_elem(mut info, ID_DURATION, dur_bytes.view_of())
+
+    // Tracks: track 1 = VP9 1280x720, track 2 = Opus 48000 Hz stereo
+    let vid = std.bytes.Bytes.new()
+    push_u16_elem(mut vid, ID_PIXEL_W, 1280)
+    push_u16_elem(mut vid, ID_PIXEL_H, 720)
+    let tr1 = std.bytes.Bytes.new()
+    push_u8_elem(mut tr1, ID_TRACK_NUM, 1)
+    push_u8_elem(mut tr1, ID_TRACK_TYPE, 1)
+    push_elem(mut tr1, ID_CODEC_ID, b"V_VP9")
+    push_elem(mut tr1, ID_VIDEO, vid.view_of())
+
+    let aud = std.bytes.Bytes.new()
+    let sr_bits = 48000.0f64.to_bits()
+    let sr_bytes = std.bytes.Bytes.new()
+    for s in 0..8 { sr_bytes.push_byte(((sr_bits >> ((7 - s) * 8)) & 0xFF).to_u8()) }
+    push_elem(mut aud, ID_SAMPLE_FREQ, sr_bytes.view_of())
+    push_u8_elem(mut aud, ID_CHANNELS, 2)
+    let tr2 = std.bytes.Bytes.new()
+    push_u8_elem(mut tr2, ID_TRACK_NUM, 2)
+    push_u8_elem(mut tr2, ID_TRACK_TYPE, 2)
+    push_elem(mut tr2, ID_CODEC_ID, b"A_OPUS")
+    push_elem(mut tr2, ID_CODEC_PRIV, b"OpusHead")
+    push_elem(mut tr2, ID_AUDIO, aud.view_of())
+
+    let tracks = std.bytes.Bytes.new()
+    push_elem(mut tracks, ID_TRACK_ENTRY, tr1.view_of())
+    push_elem(mut tracks, ID_TRACK_ENTRY, tr2.view_of())
+
+    // Cluster 1 at t=0ms: SimpleBlock (track 1, keyframe, 4 bytes) + Fixed-laced audio (2 frames of 3 bytes)
+    let cl1 = std.bytes.Bytes.new()
+    push_u8_elem(mut cl1, ID_CLUST_TIME, 0)
+    push_elem(mut cl1, ID_SIMPLE_BLK, b"\x81\x00\x00\x80ABCD")
+    // Track 2 (0x82), rel=10ms (0x00 0x0A), flags=0x04 (fixed lacing), count-1=1 (2 frames), 6 bytes "111222"
+    push_elem(mut cl1, ID_SIMPLE_BLK, b"\x82\x00\x0A\x04\x01111222")
+
+    // Cluster 2 at t=1000ms: BlockGroup (track 1, dur=40ms, keyframe)
+    let cl2 = std.bytes.Bytes.new()
+    push_u16_elem(mut cl2, ID_CLUST_TIME, 1000)
+    let bg = std.bytes.Bytes.new()
+    push_elem(mut bg, ID_BLOCK, b"\x81\x00\x00\x00EFGH")
+    push_u8_elem(mut bg, ID_BLK_DUR, 40)
+    push_elem(mut cl2, ID_BLK_GROUP, bg.view_of())
+
+    let seg_body = std.bytes.Bytes.new()
+    push_elem(mut seg_body, ID_INFO, info.view_of())
+    push_elem(mut seg_body, ID_TRACKS, tracks.view_of())
+    let cl1_rel = seg_body.len()
+    push_elem(mut seg_body, ID_CLUSTER, cl1.view_of())
+    let cl2_rel = seg_body.len()
+    push_elem(mut seg_body, ID_CLUSTER, cl2.view_of())
+
+    // Cues pointing to Cluster 1 (t=0) and Cluster 2 (t=1000)
+    let cp1 = std.bytes.Bytes.new()
+    push_u8_elem(mut cp1, ID_CUE_TIME, 0)
+    let tp1 = std.bytes.Bytes.new()
+    push_u8_elem(mut tp1, ID_CUE_TRACK, 1)
+    push_u16_elem(mut tp1, ID_CUE_CLUST, cl1_rel.to_u16())
+    push_elem(mut cp1, ID_CUE_POS, tp1.view_of())
+
+    let cp2 = std.bytes.Bytes.new()
+    push_u16_elem(mut cp2, ID_CUE_TIME, 1000)
+    let tp2 = std.bytes.Bytes.new()
+    push_u8_elem(mut tp2, ID_CUE_TRACK, 1)
+    push_u16_elem(mut tp2, ID_CUE_CLUST, cl2_rel.to_u16())
+    push_elem(mut cp2, ID_CUE_POS, tp2.view_of())
+
+    let cues = std.bytes.Bytes.new()
+    push_elem(mut cues, ID_CUE_POINT, cp1.view_of())
+    push_elem(mut cues, ID_CUE_POINT, cp2.view_of())
+    push_elem(mut seg_body, ID_CUES, cues.view_of())
+
+    let file = std.bytes.Bytes.new()
+    push_elem(mut file, ID_EBML, ebml.view_of())
+    push_elem(mut file, ID_SEGMENT, seg_body.view_of())
+    std.bytes.Bytes.into_vec(move file)
+}
+
+test "mkv demuxer parses tracks, lacing, block groups and cues seek" {
+    let raw = make_synthetic_mkv()
+    let data = raw.view_of()
+    let .Some(d) = mkv_open(data) else { assert false; return }
+    assert d.duration_ns == 2000000000
+    assert d.tracks.len() == 2
+    assert d.tracks[0].codec_id == "V_VP9"
+    assert d.tracks[0].width == 1280 && d.tracks[0].height == 720
+    assert d.tracks[1].codec_id == "A_OPUS"
+    assert d.tracks[1].channels == 2 && d.tracks[1].sample_rate == 48000.0
+    assert d.tracks[1].codec_private_len == 8
+
+    let pkt = MkvPacket {}
+    // Packet 1: video keyframe "ABCD" at t=0
+    assert mkv_next(mut d, data, mut pkt)
+    assert pkt.track_num == 1 && pkt.pts_ns == 0 && (pkt.flags & 1) == 1 && pkt.length == 4
+    assert data[pkt.offset..(pkt.offset + pkt.length)] == b"ABCD"
+
+    // Packets 2 & 3: fixed-laced audio "111" and "222" at t=10ms
+    assert mkv_next(mut d, data, mut pkt)
+    assert pkt.track_num == 2 && pkt.pts_ns == 10000000 && pkt.length == 3
+    assert data[pkt.offset..(pkt.offset + pkt.length)] == b"111"
+    assert mkv_next(mut d, data, mut pkt)
+    assert pkt.track_num == 2 && pkt.length == 3
+    assert data[pkt.offset..(pkt.offset + pkt.length)] == b"222"
+
+    // Packet 4: cluster 2 BlockGroup "EFGH" at t=1000ms, dur=40ms, keyframe
+    assert mkv_next(mut d, data, mut pkt)
+    assert pkt.track_num == 1 && pkt.pts_ns == 1000000000 && pkt.duration_ns == 40000000 && (pkt.flags & 1) == 1
+    assert data[pkt.offset..(pkt.offset + pkt.length)] == b"EFGH"
+    assert !mkv_next(mut d, data, mut pkt)
+
+    // Seek to 1200ms lands on cluster 2 (1000ms) even without SeekHead (scan fallback)
+    let landed = mkv_seek(mut d, data, 1200000000)
+    assert landed == 1000000000
+    assert mkv_next(mut d, data, mut pkt)
+    assert data[pkt.offset..(pkt.offset + pkt.length)] == b"EFGH"
+}
+
+test "subtitle parser handles SRT, WebVTT and ASS override stripping" {
+    let srt = "1\r\n00:00:01,500 --> 00:00:04,250\r\n<i>Hello</i> world\r\nSecond line\r\n\r\n2\n00:01:02,000 --> 00:01:05,000\nDone\n"
+    let cues = parse_subtitles(srt)
+    assert cues.len() == 2
+    assert cues[0].start_ms == 1500 && cues[0].end_ms == 4250
+    assert cues[0].text == "Hello world\nSecond line"
+    assert cues[1].start_ms == 62000 && cues[1].text == "Done"
+
+    let vtt = "WEBVTT\n\n01:05.200 --> 01:08.500 align:center\n<c.yellow>WebVTT cue</c>\n"
+    let vcues = parse_subtitles(vtt)
+    assert vcues.len() == 1
+    assert vcues[0].start_ms == 65200 && vcues[0].end_ms == 68500 && vcues[0].text == "WebVTT cue"
+
+    let ass = "12,0,Default,Speaker,0,0,0,,{\\an8\\i1}Line one\\NLine two"
+    assert clean_subtitle(ass, true) == "Line one\nLine two"
+}

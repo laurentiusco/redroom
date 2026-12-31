@@ -1,0 +1,185 @@
+namespace loupe
+
+// Pure-Blood SRT, WebVTT, and Matroska ASS/SSA subtitle parser & sanitizer.
+
+priv struct SubCue {
+    start_ms: i64 = 0
+    end_ms: i64 = 0
+    text: str = ""
+}
+
+priv fn parse_digits(data: [u8], mut pos: u64, end: u64) -> Option<i64> {
+    let start = pos
+    let val: i64 = 0
+    while pos < end && data[pos] >= '0' && data[pos] <= '9' {
+        val = val * 10 + (data[pos] - '0').to_i64()
+        pos += 1
+    }
+    if pos == start { return .None }
+    .Some(val)
+}
+
+// Parses HH:MM:SS,mmm / HH:MM:SS.mmm / MM:SS.mmm into milliseconds.
+priv fn parse_sub_ts(data: [u8], mut pos: u64, end: u64) -> Option<i64> {
+    while pos < end && (data[pos] == ' ' || data[pos] == '\t') { pos += 1 }
+    let a = parse_digits(data, mut pos, end)?
+    if pos >= end || data[pos] != ':' { return .None }
+    pos += 1
+    let b = parse_digits(data, mut pos, end)?
+    let hours: i64 = 0
+    let mins: i64 = a
+    let secs: i64 = b
+    if pos < end && data[pos] == ':' {
+        pos += 1
+        hours = a
+        mins = b
+        secs = parse_digits(data, mut pos, end)?
+    }
+    let ms: i64 = 0
+    if pos < end && (data[pos] == ',' || data[pos] == '.') {
+        pos += 1
+        let dstart = pos
+        let raw = parse_digits(data, mut pos, end) ?? 0
+        let digits = pos - dstart
+        if digits == 1 { ms = raw * 100 }
+        else if digits == 2 { ms = raw * 10 }
+        else if digits == 3 { ms = raw }
+        else { ms = raw / 10 }
+    }
+    .Some(((hours * 3600 + mins * 60 + secs) * 1000) + ms)
+}
+
+// Strips ASS/SSA override blocks ({...}), HTML/VTT tags (<...>), converts \N/\n to newline.
+priv fn clean_subtitle(raw: [u8], is_ass: bool) -> str {
+    let pos: u64 = 0
+    let len = raw.len()
+    if is_ass {
+        // Matroska S_TEXT/ASS block format: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+        let commas: u64 = 0
+        while pos < len && commas < 8 {
+            if raw[pos] == ',' { commas += 1 }
+            pos += 1
+        }
+        if commas < 8 { pos = 0 }
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let in_brace = false
+    let in_tag = false
+    while pos < len {
+        let c = raw[pos]
+        if c == '\r' { pos += 1; continue }
+        if in_brace {
+            if c == '}' { in_brace = false }
+            pos += 1
+            continue
+        }
+        if in_tag {
+            if c == '>' { in_tag = false }
+            pos += 1
+            continue
+        }
+        if c == '{' && pos + 1 < len && raw[pos + 1] == '\\' {
+            in_brace = true
+            pos += 2
+            continue
+        }
+        if c == '<' {
+            // Only treat as HTML/VTT tag if a closing '>' appears ahead on this line.
+            let scan = pos + 1
+            let closed = false
+            while scan < len && raw[scan] != '\n' {
+                if raw[scan] == '>' { closed = true; break }
+                scan += 1
+            }
+            if closed { in_tag = true; pos += 1; continue }
+        }
+        if c == '\\' && pos + 1 < len {
+            let nxt = raw[pos + 1]
+            if nxt == 'N' || nxt == 'n' { out.push_byte('\n'); pos += 2; continue }
+            if nxt == 'h' { out.push_byte(' '); pos += 2; continue }
+        }
+        out.push_byte(c)
+        pos += 1
+    }
+    (std.bytes.Bytes.into_str(move out) ?? "").trim()
+}
+
+priv fn parse_subtitles(data: [u8]) -> Vec<SubCue> {
+    let cues: Vec<SubCue> = []
+    let pos: u64 = 0
+    let len = data.len()
+    // Skip UTF-8 BOM if present.
+    if len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { pos = 3 }
+
+    while pos < len {
+        let line_end = find_byte(data, pos, len, '\n')
+        let trimmed_end = if line_end > pos && data[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        // Look for "-->" in this line.
+        let arrow: u64 = trimmed_end
+        let k = pos
+        while k + 2 < trimmed_end {
+            if data[k] == '-' && data[k + 1] == '-' && data[k + 2] == '>' { arrow = k; break }
+            k += 1
+        }
+        if arrow < trimmed_end {
+            let p1 = pos
+            let p2 = arrow + 3
+            if parse_sub_ts(data, mut p1, arrow) is .Some(start_ms) {
+                if parse_sub_ts(data, mut p2, trimmed_end) is .Some(end_ms) {
+                    let body = std.bytes.Bytes.new()
+                    pos = if line_end < len { line_end + 1 } else { len }
+                    while pos < len {
+                        let le = find_byte(data, pos, len, '\n')
+                        let te = if le > pos && data[le - 1] == '\r' { le - 1 } else { le }
+                        let blank = for j in pos..te {
+                            if data[j] != ' ' && data[j] != '\t' { break false }
+                        } else { true }
+                        if blank {
+                            pos = if le < len { le + 1 } else { len }
+                            break
+                        }
+                        if !body.is_empty() { body.push_byte('\n') }
+                        body.push_bytes(data[pos..te])
+                        pos = if le < len { le + 1 } else { len }
+                    }
+                    let text = clean_subtitle(body.view_of(), false)
+                    if !text.is_empty() && end_ms > start_ms {
+                        cues.push(SubCue { start_ms, end_ms, text })
+                    }
+                    continue
+                }
+            }
+        }
+        pos = if line_end < len { line_end + 1 } else { len }
+    }
+    cues
+}
+
+@export("loupe_parse_subtitles")
+pub fn parse_subtitles_ffi(data: [u8], mut out: [u8]) -> u64 {
+    let cues = parse_subtitles(data)
+    let buf = std.bytes.Bytes.with_capacity(cues.len() * 48 + 4)
+    buf.push_u32_le(cues.len().to_u32())
+    for c in cues {
+        buf.push_u64_le(c.start_ms.to_u64())
+        buf.push_u64_le(c.end_ms.to_u64())
+        let tb: [u8] = c.text
+        buf.push_u32_le(tb.len().to_u32())
+        buf.push_bytes(tb)
+    }
+    let vec = std.bytes.Bytes.into_vec(move buf)
+    if vec.len() <= out.len() {
+        for i in 0..vec.len() { out[i] = vec[i] }
+    }
+    vec.len()
+}
+
+@export("loupe_clean_subtitle")
+pub fn clean_subtitle_ffi(raw: [u8], is_ass: bool, mut out: [u8]) -> u64 {
+    let cleaned = clean_subtitle(raw, is_ass)
+    let b: [u8] = cleaned
+    if b.len() <= out.len() {
+        for i in 0..b.len() { out[i] = b[i] }
+    }
+    b.len()
+}

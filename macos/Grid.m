@@ -19,6 +19,12 @@
     [super mouseDown:event];
     LPGridCell *it = _item;
     if (!it || !it.owner) return;
+    NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    if (mods) {
+        [it.owner modifySelectionAt:(NSUInteger)it.photoIndex modifiers:mods];
+        return;
+    }
+    [it.owner setSingleSelection:(NSUInteger)it.photoIndex];
     [it.owner dispatch:@"select" value:@"" number:it.photoIndex];
     if (event.clickCount == 2) [it.owner dispatch:@"openSelected" value:@"" number:0];
 }
@@ -182,6 +188,18 @@
     [_collection reloadData];
 }
 
+- (void)reloadPhoto:(NSString *)path {
+    if (!path.length) return;
+    for (NSUInteger s = 0; s < _sections.count; s++) {
+        NSUInteger idx = [_sections[s].paths indexOfObject:path];
+        if (idx != NSNotFound) {
+            NSIndexPath *ip = [NSIndexPath indexPathForItem:(NSInteger)idx inSection:(NSInteger)s];
+            [_collection reloadItemsAtIndexPaths:[NSSet setWithObject:ip]];
+            return;
+        }
+    }
+}
+
 - (NSIndexPath *)indexPathForPhoto:(NSUInteger)index {
     for (NSUInteger s = 0; s < _sections.count; s++) {
         LPGridSection *sec = _sections[s];
@@ -194,18 +212,33 @@
 - (void)selectPhoto:(NSUInteger)index {
     NSInteger old = _selectedIndex;
     _selectedIndex = (index < _photoCount) ? (NSInteger)index : -1;
-    if (old >= 0) {
-        NSIndexPath *oldIP = [self indexPathForPhoto:(NSUInteger)old];
-        if (oldIP) [(LPGridCell *)[_collection itemAtIndexPath:oldIP] applySelected:NO];
-    }
-    if (_selectedIndex >= 0) {
-        NSIndexPath *ip = [self indexPathForPhoto:(NSUInteger)_selectedIndex];
-        if (ip) {
-            [(LPGridCell *)[_collection itemAtIndexPath:ip] applySelected:YES];
-            if (!self.hidden) {
-                [_collection scrollToItemsAtIndexPaths:[NSSet setWithObject:ip]
-                                        scrollPosition:NSCollectionViewScrollPositionNearestHorizontalEdge];
+    if (_owner.selectedIndices.count > 1) {
+        [self syncSelection:_owner.selectedIndices];
+    } else {
+        if (old >= 0) {
+            NSIndexPath *oldIP = [self indexPathForPhoto:(NSUInteger)old];
+            if (oldIP) [(LPGridCell *)[_collection itemAtIndexPath:oldIP] applySelected:NO];
+        }
+        if (_selectedIndex >= 0) {
+            NSIndexPath *ip = [self indexPathForPhoto:(NSUInteger)_selectedIndex];
+            if (ip) {
+                [(LPGridCell *)[_collection itemAtIndexPath:ip] applySelected:YES];
+                if (!self.hidden) {
+                    [_collection scrollToItemsAtIndexPaths:[NSSet setWithObject:ip]
+                                            scrollPosition:NSCollectionViewScrollPositionNearestHorizontalEdge];
+                }
             }
+        }
+    }
+}
+
+- (void)syncSelection:(NSIndexSet *)indices {
+    for (NSCollectionViewItem *item in _collection.visibleItems) {
+        if ([item isKindOfClass:LPGridCell.class]) {
+            LPGridCell *cell = (LPGridCell *)item;
+            BOOL sel = indices.count > 0 ? [indices containsIndex:(NSUInteger)cell.photoIndex]
+                                         : (cell.photoIndex == _selectedIndex);
+            [cell applySelected:sel];
         }
     }
 }
@@ -261,7 +294,9 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     cell.path = path;
     cell.photoIndex = (NSInteger)flatIdx;
     cell.view.toolTip = LPIsPhotoURI(path) ? LPPhotoTitle(path, NO) : path.lastPathComponent;
-    [cell applySelected:(NSInteger)flatIdx == _selectedIndex];
+    BOOL sel = _owner.selectedIndices.count > 1 ? [_owner.selectedIndices containsIndex:flatIdx]
+                                                : ((NSInteger)flatIdx == _selectedIndex);
+    [cell applySelected:sel];
 
     void (^applyResult)(LPImage *) = ^(LPImage *res) {
         if (!res) return;
