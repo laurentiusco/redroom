@@ -44,11 +44,11 @@ extern int64_t redroom_swipe(double dx, double dy);
 extern int64_t redroom_orientation(int64_t current, bool clockwise);
 extern int64_t redroom_flip_orientation(int64_t current, bool horizontal);
 
-extern uint64_t redroom_mkv_open(const uint8_t *data, size_t dataLength);
-extern uint64_t redroom_mkv_info(uint64_t handle, uint8_t *out, size_t outLength);
-extern bool redroom_mkv_next(uint64_t handle, const uint8_t *data, size_t dataLength, LPMkvPacket *pkt);
-extern int64_t redroom_mkv_seek(uint64_t handle, const uint8_t *data, size_t dataLength, int64_t target_ns);
-extern void redroom_mkv_drop(uint64_t handle);
+extern uint64_t redroom_media_open(const uint8_t *data, size_t dataLength);
+extern uint64_t redroom_media_info(uint64_t handle, const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
+extern bool redroom_media_next(uint64_t handle, const uint8_t *data, size_t dataLength, LPMkvPacket *pkt, uint8_t *scratch, size_t scratchLength);
+extern int64_t redroom_media_seek(uint64_t handle, const uint8_t *data, size_t dataLength, int64_t target_ns);
+extern void redroom_media_drop(uint64_t handle);
 extern uint64_t redroom_parse_subtitles(const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
 extern uint64_t redroom_clean_subtitle(const uint8_t *raw, size_t rawLength, bool is_ass, uint8_t *out, size_t outLength);
 
@@ -75,7 +75,11 @@ void LPStopWatch(void);
 
 BOOL LPIsPhotoURI(NSString *path);
 BOOL LPIsVideoPath(NSString *path);
+BOOL LPIsAudioPath(NSString *path);
+BOOL LPIsMediaPlaybackPath(NSString *path);
+BOOL LPIsDemuxedPath(NSString *path);
 BOOL LPIsMKVPath(NSString *path);
+BOOL LPIsStreamURL(NSString *path);
 BOOL LPIsSVGPath(NSString *path);
 BOOL LPCanReadDiskFile(NSString *path);
 BOOL LPCanModifyDiskFile(NSString *path);
@@ -121,15 +125,26 @@ NSString *LPFormatDuration(double seconds);
 @end
 
 LPImage *LPDecodeMKVThumb(NSString *path);
+LPImage *LPDecodeAudioThumb(NSString *path);
 BOOL LPMKVProbeDimensions(NSString *path, NSUInteger *outW, NSUInteger *outH, double *outDuration, NSString **outCodec);
 
 @interface LPVideoHostView : NSView
 @property (readonly) BOOL playingVideo;
+@property (readonly) BOOL isAudioOnly;
 @property (readonly) NSString *currentPath;
 - (void)openPath:(NSString *)path;
+- (void)openStreamURL:(NSURL *)url;
 - (void)stop;
 - (BOOL)handleKeyEvent:(NSEvent *)event;
 - (BOOL)loadSubtitleURL:(NSURL *)url;
+- (void)triggerAirPlayOrRemux;
+- (void)togglePictureInPicture;
+- (void)cycleABLoop;
+- (void)cycleAspectRatio;
+- (void)rotatePreview90;
+- (void)jumpChapter:(NSInteger)delta;
+- (void)adjustSubtitleDelay:(double)deltaSeconds;
+- (void)cycleSubtitleSize;
 - (CGImageRef)copyCurrentFrameImage CF_RETURNS_RETAINED;
 @end
 

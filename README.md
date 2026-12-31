@@ -4,45 +4,46 @@
 
 # Redroom
 
-**A 664 KB native macOS photo and video viewer written in [Blood](https://github.com/anomalyco/blood).**
+**A 732 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
 
-Open any photo to browse its folder, open a directory to browse the whole tree, or browse your Apple Photos library.<br />
-Signed, Apple notarized, no catalog, no third-party runtime dependencies.
+Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, cast over AirPlay, or browse your Apple Photos library.<br />
+Signed, Apple notarized, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.4.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.5.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
 ---
 
-macOS still has no great built-in way to flip through a folder of photos. Preview opens only the single file you clicked. Quick Look vanishes the moment you click away and cannot zoom, pan, or inspect EXIF data. Apple Photos wants to import everything into a managed library.
+macOS still makes browsing local media harder than it should be. Preview opens only the one file you clicked. Quick Look vanishes the moment you click away and cannot zoom, pan, or show EXIF. Apple Photos wants to import everything into a library. QuickTime refuses MKV, WebM, Ogg, Opus, FLAC, and AVI, so everyone installs VLC or IINA and carries 120 MB+ of bundled libraries around.
 
-Redroom opens photos and videos straight from disk and gets out of the way. Double-click one image in a 10,000-photo folder and it is on screen in 29 ms while the rest of the folder scans in the background. Press `G` for a contact-sheet grid, `⌘F` to filter instantly across filenames and folders, `⇧⌘L` to lock zoom while comparing burst shots, or `⇧⌘P` to browse your Apple Photos library (including iCloud Photos, Live Photos, and albums) without ever touching Photos unless you ask.
+Redroom opens photos, videos, and audio straight from disk and stays out of your way. Double-click one image in a 10,000-photo folder and pixels hit the screen in 29 ms while the rest of the folder scans in the background. Press `G` for a contact-sheet grid, `⌘F` to filter across filenames and folders, `⇧⌘L` to lock zoom across burst shots, or `⇧⌘P` to browse your Apple Photos library without touching Photos unless you ask.
 
-The signed, Apple-notarized `Redroom.app` bundle is 664 KB (311 KB zipped).
+For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, AirPlay casting (with instant lossless MP4 remux for MKV/TS/AVI/FLV), Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, and HLS network streams.
+
+The signed, Apple-notarized `Redroom.app` bundle is 732 KB (351 KB zipped).
 
 ## Why Redroom
 
-| | Redroom | Preview | Quick Look | Apple Photos |
+| | Redroom | Preview | QuickTime | VLC |
 | --- | --- | --- | --- | --- |
-| Click one photo, arrow through the folder | Yes | No | Loses focus easily | No |
-| Contact-sheet grid (`G`), instant filter (`⌘F`), multi-select | Yes | No | No | Library-only |
-| Side-by-side synced Compare (2–4 photos, `⇧C`) | Yes | No | No | No |
-| Recursive subfolders with sticky headers | Yes | No | No | Only via import |
-| Direct Apple Photos, iCloud & Live Photos | Yes (opt-in) | No | No | Yes |
-| Lock zoom & pan across burst shots (`⇧⌘L`) | Yes | No | No | No |
-| HDR / EDR on XDR displays | Yes | Yes | Yes | Yes |
-| Canvas backgrounds & transparency checkerboard (`B`) | Yes | No | No | No |
-| EXIF, RGB histogram, exposure HUD (`H`), Apple Maps GPS | Yes | Separate modal | No | Partial |
-| Lossless rotate (`⌘L`/`⌘R`), flip, SVG rotate/flip, Crop (`C`), Strip EXIF | Yes | Partial | No | Library-only |
-| Parallel batch Convert / Resize (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG) | Yes | One by one | No | Export only |
-| Apple Vision OCR (`Copy Text`) & Background Removal (`Copy Subject`) | Yes | Partial | Partial | Partial |
-| Native MKV & WebM hardware playback (Blood demuxer + VideoToolbox) | Yes | No | No | No |
-| RAW, HEIC, AVIF, JPEG XL, SVG, animated WebP/APNG/JXL/GIF, video | Yes | Partial | Limited | Library-only |
-| Multi-window (`⌘N`) & live folder reload | Yes | Partial | N/A | No |
-| Signed & notarized bundle size | **664 KB** | System app | System app | System app |
+| Click one photo, arrow through the folder | Yes | No | No | No |
+| Contact-sheet grid (`G`), instant filter (`⌘F`), multi-select | Yes | No | No | No |
+| Side-by-side synced Compare (2 to 4 photos, `⇧C`) | Yes | No | No | No |
+| Recursive subfolders with sticky headers | Yes | No | No | No |
+| Direct Apple Photos, iCloud, and Live Photos | Yes (opt-in) | No | No | No |
+| Lock zoom & pan across burst shots (`⇧⌘L`), HDR / EDR | Yes | Partial | No | No |
+| EXIF, RGB histogram, exposure HUD (`H`), Apple Maps GPS | Yes | Separate modal | No | No |
+| Lossless rotate (`⌘L`/`⌘R`), flip, SVG rotate/flip, Crop (`C`), Strip EXIF | Yes | Partial | No | No |
+| Batch Convert / Resize (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG) | Yes | One by one | No | No |
+| Apple Vision OCR (`Copy Text`) & Background Removal (`Copy Subject`) | Yes | Partial | No | No |
+| MKV, WebM, MPEG-TS, AVI, FLV, Ogg, Opus, FLAC playback | Yes | No | No | Yes |
+| AirPlay casting (including 1-click lossless remux for MKV/TS/AVI/FLV) | Yes | No | MP4/MOV only | No |
+| Picture-in-Picture (`⌃⌘P`), Float-on-Top (`⌃⌘T`), 200% boost | Yes | No | PiP & Float | Partial |
+| Chapters, SRT/VTT/ASS subtitles with sync & size, A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
+| Signed & notarized bundle size | **732 KB** | System app | System app | ~120 MB+ |
 
-Unlike Electron or cross-platform Qt viewers that ship 80 to 200 MB runtimes and feel slightly off on a Mac trackpad, Redroom talks directly to AppKit, ImageIO, AVKit, and PhotoKit. Every gesture (pinch-to-zoom, two-finger double-tap, horizontal swipe between photos, inertial pan) behaves like a native macOS app because it is one.
+Redroom talks directly to AppKit, ImageIO, VideoToolbox, AudioToolbox, AVKit, and PhotoKit. Trackpad gestures (pinch-to-zoom, two-finger double-tap, horizontal swipe, inertial pan), AirPlay, Picture-in-Picture, and HDR output work natively instead of through a cross-platform wrapper.
 
 ## Install
 
@@ -56,7 +57,7 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.4.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
+Download `Redroom-1.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
 
 ### Build from source
 
@@ -87,12 +88,12 @@ swift Support/set-default-app.swift /Applications/Redroom.app
 
 ## Built with Blood
 
-Redroom's application logic is written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit, ImageIO, AVKit, and PhotoKit.
+Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no runtime VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the entire notarized bundle at 664 KB, including the MKV/WebM demuxer and Vision tools.
-- **Explicit OS boundary (`needs { Mac }`).** Every platform interaction (AppKit views, ImageIO decoding, PhotoKit, AVKit, FSEvents, Finder operations, preferences) lives behind one compact `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
-- **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`) and borrowed `[u8]` slices cross straight between Blood and Objective-C. Folder scans, Photos library fetches, path lists, and EXIF metadata travel as packed little-endian byte buffers instead of JSON.
-- **Zero-copy Blood MKV/WebM demuxer.** `src/mkv.blood` and `src/subtitles.blood` parse Matroska/WebM EBML tracks, `SeekHead`, `Cues`, clusters, Xiph/Fixed/EBML lacing, and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file and feed compressed frames directly into macOS `VideoToolbox` (hardware H.264, HEVC, VP9, AV1, ProRes) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No bundled FFmpeg or `libmpv`.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling with `--opt z --lto full` keeps the notarized `Redroom.app` bundle at 732 KB (670 KB stripped Mach-O binary), including five container demuxers, subtitle parsers, and Vision tools.
+- **Explicit OS boundary (`needs { Mac }`).** Every platform call (AppKit views, ImageIO, PhotoKit, AVKit, FSEvents, Finder operations, preferences) crosses one `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
+- **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`, `MkvPacket`) and borrowed `[u8]` slices pass directly between Blood and Objective-C. Folder scans, Photos fetches, track metadata, and EXIF data move as packed little-endian byte buffers instead of JSON.
+- **Five pure-Blood container demuxers.** `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` parse Matroska/WebM (tracks, `SeekHead`, `Cues`, clusters, chapters, Xiph/Fixed/EBML lacing), MPEG-TS/BDAV (`PAT`/`PMT`/`PES`, Annex-B to `avcC`/`hvcC`, ADTS to AAC), RIFF AVI (`hdrl`/`strl`/`movi`/`idx1`), FLV (AVC/AAC/MP3), Ogg (OpusHead, 3-header Vorbis Xiph, OggFLAC), and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file. Compressed packets go directly into macOS `VideoToolbox` (H.264, HEVC, VP9, AV1, ProRes, MPEG-2, MJPEG) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No FFmpeg, no `libmpv`, no external codecs.
 
 ## Performance and size
 
@@ -100,84 +101,82 @@ Measured on an Apple silicon Mac against a 10,000-photo folder tree (20 subfolde
 
 | Metric | Result |
 | --- | --- |
-| Signed & notarized `Redroom.app` bundle | **664 KB** (311 KB zip download) |
+| Signed & notarized `Redroom.app` bundle | **732 KB** (351 KB zip download) |
+| Stripped arm64 executable | **670 KB** (686,416 bytes) |
 | Open 1 photo in a 10,000-photo folder | **29 ms** to pixels on screen |
 | Scan and sort 10,000 photos | **~52 ms** end to end (~2 ms to re-sort by name) |
 | Full-resolution 12 MP decode | **~20 ms** JPEG, **~25 ms** PNG |
 
 How it stays fast:
 
-- **Immediate first-photo decode.** Opening a single photo (or restoring your last session) seeds that photo and starts decoding immediately instead of waiting for the folder scan to finish.
-- **Extension-cached directory scans.** `redroom_scan` caches `UTType` conformance per lowercase extension instead of hitting Launch Services for every file, falling back to content-type and ImageIO sniffing only for extensionless or unrecognized files.
-- **Pure-Blood ASCII natural sort.** Filename sorting runs directly on UTF-8 bytes in Blood following Finder's ordering rules and falls back to `localizedStandardCompare:` only for non-ASCII names, rare punctuation, or exact ties.
-- **Isolated, cancellable decode queues.** Full-resolution decodes run on a `UserInteractive` queue so fast sidebar or grid scrolling never stalls the active photo. Recycled sidebar and grid cells cancel off-screen thumbnail decodes, and stepping past a photo cancels stale prefetch work.
-- **Direct HDR ImageIO decoding.** Upright full-resolution images decode through `CGImageSourceCreateImageAtIndex` with `kCGImageSourceDecodeToHDR`, avoiding ImageIO's thumbnail resampler while preserving Apple Gain Map and PQ/HLG HDR on XDR displays.
+- **Immediate first-photo decode.** Opening a single photo (or restoring your last session) seeds that photo and starts decoding right away instead of waiting for the folder scan.
+- **Extension-cached directory scans.** `redroom_scan` caches `UTType` conformance per lowercase extension instead of hitting Launch Services on every file, falling back to content-type and ImageIO sniffing only for extensionless or unknown files.
+- **Pure-Blood ASCII natural sort.** Filename sorting runs directly on UTF-8 bytes in Blood following Finder's rules and falls back to `localizedStandardCompare:` only for non-ASCII names, rare punctuation, or ties.
+- **Isolated, cancellable decode queues.** Full-resolution decodes run on a `UserInteractive` queue so fast sidebar or grid scrolling never stalls the active photo. Recycled cells cancel off-screen thumbnail decodes, and stepping past a photo cancels stale prefetch work.
+- **Direct HDR ImageIO decoding.** Upright full-resolution images decode through `CGImageSourceCreateImageAtIndex` with `kCGImageSourceDecodeToHDR`, bypassing ImageIO's thumbnail resampler while keeping Apple Gain Map and PQ/HLG HDR intact on XDR displays.
 - **Adaptive key-repeat loading.** Deliberate clicks and steps start full-resolution decoding with zero delay. Rapid stepping (< 70 ms between steps, such as holding an arrow key) flips through cached thumbnails and waits 45 ms before queuing a full decode.
-- **Compressed multi-resolution icon.** `Support/AppIcon.icns` packs 6 unique resolutions (32, 64, 128, 256, 512, and 1024 px) as 8-bit indexed RGBA PNGs (`PLTE` + full 8-bit `tRNS` alpha) compressed with Zopfli, reaching 56.7 dB PSNR at 44 KB total.
+- **Compressed multi-resolution icon.** `Support/AppIcon.icns` packs 6 resolutions (32, 64, 128, 256, 512, and 1024 px) as 8-bit indexed RGBA PNGs (`PLTE` + full 8-bit `tRNS` alpha) compressed with Zopfli, at 44 KB total.
 
-## Opening photos
+## Opening media
 
-- **Files and folders on disk:** Double-click any photo or video in Finder to browse its siblings, right-click a folder or selection and choose Quick Actions / Services -> Open in Redroom, drop items on the Dock icon or window, press `⌘O`, or pass paths from the terminal:
+- **Files and folders on disk:** Double-click any photo, video, or audio file in Finder to browse its siblings, right-click a folder or selection and choose Quick Actions / Services -> Open in Redroom, drop items on the Dock icon or window, press `⌘O`, or pass paths from the terminal:
 
 ```bash
-/Applications/Redroom.app/Contents/MacOS/Redroom ~/Pictures/Trip
+/Applications/Redroom.app/Contents/MacOS/Redroom ~/Movies
 ```
 
-- **Apple Photos library:** Press `⇧⌘P`, open `File -> Photos Library` (All Photos, Favorites, Screenshots, or any album), click **Photos Library** on the start screen, or drop a `.photoslibrary` bundle onto the window. All Photos, Favorites, and Screenshots group newest-first under sticky month headers (`December 2026`, `November 2026`), fetch iCloud originals on demand, play Live Photos and videos inline, toggle Favorites with `.`, and refresh live via PhotoKit.
+- **Network streams:** Press `⌘U` (`File -> Open Network URL…`) to play HTTP/HTTPS video or HLS (`.m3u8`) streams directly in Redroom.
+- **Apple Photos library:** Press `⇧⌘P`, open `File -> Photos Library` (All Photos, Favorites, Screenshots, or any album), click **Photos Library** on the start screen, or drop a `.photoslibrary` bundle onto the window. All Photos, Favorites, and Screenshots group newest-first under sticky month headers, fetch iCloud originals on demand, play Live Photos and videos inline, toggle Favorites with `.`, and refresh live via PhotoKit.
 
-Opening a disk folder includes its subfolders by default (toggle with View -> Include Subfolders). Redroom remembers window size and position, sidebar state, background preference, sort order, and your last open folder/photo.
+Opening a disk folder includes its subfolders by default (toggle with `View -> Include Subfolders`). Redroom remembers window size and position, sidebar state, background preference, sort order, playback resume positions (for media over 60 seconds), and your last open folder/file.
 
 ## Controls
 
 | Action | Keys / gesture |
 | --- | --- |
-| Next / previous photo | → ←, ↓ ↑, Page Down / Page Up, Space / ⇧Space, two-finger swipe, hover arrows |
-| First / last photo | Home / End |
+| Next / previous item | → ←, ↓ ↑ (when not playing media), Page Down / Page Up, Space / ⇧Space, two-finger swipe, hover arrows |
+| First / last item | Home / End |
 | Contact-sheet Grid View | G (arrows move, Return opens, Esc exits, ⌘=/⌘− resizes tiles) |
 | Multi-select & bulk actions | ⌘-click, ⇧-click, ⌘A (Select All), Esc clears; floating bulk bar for Convert, Rotate, Rename, Trash |
-| Side-by-side Compare (2–4 images) | ⇧C (synchronized zoom and pan across all panes; Esc exits) |
+| Side-by-side Compare (2 to 4 images) | ⇧C (synchronized zoom and pan across all panes; Esc exits) |
 | Instant search / filter | ⌘F (multi-term match across names, folders, extensions, months; Esc clears) |
 | Open Photos Library | ⇧⌘P (or File -> Photos Library for Favorites, Screenshots, and albums) |
+| Open Network URL (HTTP / HLS `.m3u8`) | ⌘U |
 | New Window | ⌘N |
-| Zoom in / out | ⌘= / ⌘−, mouse wheel, pinch, ⌘ + trackpad scroll |
-| Zoom to fit / actual size | ⌘0 / ⌘1 (or 25%, 50%, 100%, 200%, 400% in the toolbar menu) |
-| Toggle fit / zoomed view | Double-click or two-finger double-tap |
+| Zoom in / out / fit / actual size | ⌘= / ⌘− / ⌘0 / ⌘1, pinch, double-click, two-finger double-tap |
 | Lock zoom & pan across photos | ⇧⌘L |
-| Pan when zoomed | Drag or trackpad scroll |
-| Toggle sidebar | ⌃⌘S |
-| Info inspector & RGB histogram | ⌘I |
-| Exposure HUD overlay | H |
+| Toggle sidebar / Info inspector / Exposure HUD | ⌃⌘S / ⌘I / H |
 | Cycle canvas background (Dark / Black / Light / Checkerboard) | B |
-| Full screen | F or ⌃⌘F (Esc exits) |
+| Full screen / Float on Top | F or ⌃⌘F / ⌃⌘T |
 | Rotate / Flip (lossless EXIF & reversible SVG) | ⌘L / ⌘R, Image -> Flip Horizontal / Vertical |
-| Interactive Crop | C (Free, 1:1, 4:3, 16:9, 3:2 presets; Apply with ⌘Z undo or Save Copy) |
-| Convert / Resize (single or batch) | ⌥⌘E (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG 2×/4×, Video -> MP4/HEVC/GIF) |
+| Interactive Crop / Convert & Resize | C / ⌥⌘E (JPEG, PNG, HEIC, AVIF, TIFF, PDF, SVG 2×/4×, Video -> MP4/HEVC/GIF) |
 | Strip EXIF & GPS / Vision OCR / Remove Background | Image / Edit / right-click context menu |
-| Video playback (MP4, MOV, MKV, WebM) | Space or K play/pause, J/L seek ±10s, ⌥←/⌥→ seek ±5s, , / . frame-step, [ / ] speed, M mute, drag `.srt`/`.vtt` onto window |
-| Favorite / unfavorite (Photos Library) | . |
-| Slideshow play / pause | P (Esc stops; 2s, 3s, 5s, 10s in Image -> Slide Duration) |
+| Play / pause, seek, frame-step, speed | Space or K, J/L (±10s), ⌥←/⌥→ (±5s), , / . (frame-step), [ / ] (0.25× to 4×) |
+| Volume (up to 200% boost) & Mute | ↑ / ↓ (while playing media), HUD volume slider, M mute |
+| AirPlay / Cast & Picture-in-Picture | HUD AirPlay button or Playback -> AirPlay / Cast…, ⌃⌘P for PiP |
+| Lossless Remux to MP4 (MKV/WebM/TS/AVI/FLV) | File -> Remux to MP4 (Lossless) or 1-click inside AirPlay menu |
+| Chapters, A-B Loop, Aspect Ratio, Preview Rotate | ⌘[ / ⌘] (chapters), A (set A -> B -> clear), V (aspect), Playback -> Rotate Video Preview 90° |
+| Subtitles (embedded + drag `.srt`/`.vtt`/`.ass`) | CC button, ⇧, / ⇧. (±0.25s sync), Playback -> Cycle Subtitle Size |
+| Auto-Play Next in Folder / Save Video Frame / Trim | Playback menu (also prevents display sleep while playing) |
+| Slideshow play / pause / Favorite (Photos Library) | P (2s to 10s) / . |
 | Rename / Batch Rename / Copy or Move to Folder | ⇧⌘E / File menu / right-click |
-| Copy / Copy Path / Show in Finder / Print | ⌘C / ⌥⌘C / ⇧⌘R / ⌘P |
-| Move to Trash / Delete from Photos | ⌘⌫ |
-| Undo (trash, rotate, flip, crop, strip metadata, bulk ops) | ⌘Z |
-| Context menu | Right-click (automatically adapts to format, writability, and selection) |
-| Drag into another app (disk files) | Drag a thumbnail from the sidebar |
+| Copy / Copy Path / Show in Finder / Print / Trash / Undo | ⌘C / ⌥⌘C / ⇧⌘R / ⌘P / ⌘⌫ / ⌘Z |
 
 ## Architecture and tests
 
 - `src/main.blood` manages per-window Blood `Viewer` handles (`redroom_new_viewer` / `redroom_drop_viewer`) and dispatches AppKit events.
 - `src/viewer.blood` handles opening, Photos library sources, filtering, session restoration, folder refreshes, slideshows, single and batch rotate/flip/Trash, rename, and undo.
 - `src/album.blood` decodes binary scan buffers, groups subfolders or Photos months, filters multi-term search queries, and runs natural and date sorting.
-- `src/mkv.blood` and `src/subtitles.blood` implement the zero-copy EBML/Matroska/WebM container demuxer (tracks, SeekHead, Cues, clusters, lacing) and SRT/WebVTT/ASS subtitle parser.
+- `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` implement the five zero-copy pure-Blood container demuxers (Matroska/WebM with chapters, MPEG-TS/BDAV, RIFF AVI, FLV, and Ogg Opus/Vorbis/FLAC), Annex-B to `avcC`/`hvcC` and ADTS conversion, and SRT/WebVTT/ASS subtitle parsing.
 - `src/loading.blood` manages selection tickets, adaptive full-decode timing, and directional neighbor prefetching.
 - `src/canvas.blood`, `src/menus.blood`, and `src/inspector.blood` handle zoom math, EXIF rotate/flip orientation algebra, menu/toolbar tables, HUD formatting, and metadata presentation.
-- `src/platform.blood` declares the C FFI interface. `macos/` implements the multi-window AppKit host (`App.m`), HDR/animated canvas (`Canvas.m`), hardware VideoToolbox/AudioToolbox MKV/WebM & AVPlayer engine (`Video.m`), Vision OCR/background removal, Crop, Compare, parallel Convert/Resize, and Batch Rename (`Tools.m`), contact-sheet grid (`Grid.m`), sidebar (`Sidebar.m`), histogram & overlays (`Window.m`), ImageIO decoders (`Images.m`), PhotoKit bridge (`Photos.m`), SVG/EXIF transforms & FSEvents watcher (`Platform.m`), and intelligent menus (`Menus.m`).
+- `src/platform.blood` declares the C FFI interface. `macos/` implements the multi-window AppKit host (`App.m`), HDR/animated canvas (`Canvas.m`), hardware VideoToolbox/AudioToolbox/AVPlayer engine with AirPlay, PiP, 200% boost tap, lossless MP4 remux, chapters, A-B loop, sleep assertion, and audio album-art card (`Video.m`), Vision OCR/background removal, Crop, Compare, parallel Convert/Resize, and Batch Rename (`Tools.m`), contact-sheet grid (`Grid.m`), sidebar (`Sidebar.m`), histogram & overlays (`Window.m`), ImageIO decoders (`Images.m`), PhotoKit bridge (`Photos.m`), SVG/EXIF transforms & FSEvents watcher (`Platform.m`), and intelligent menus (`Menus.m`).
 - `Support/make-icon.swift` regenerates `Support/AppIcon.icns` or PNGs. `Support/set-default-app.swift` registers Redroom as the default photo handler (including JPEG XL and SVG). `Support/Redroom.entitlements` configures Hardened Runtime Photos access.
 
 Run the test suite and linter:
 
 ```bash
-blood test        # 23 unit tests covering sorting, filtering, Photos grouping, MKV/WebM demuxing, subtitles, EXIF flip/rotate, zoom, loading, and metadata
+blood test        # 27 unit tests covering sorting, filtering, Photos grouping, MKV/WebM/FLV/Ogg/Annex-B demuxing, chapters, subtitles, EXIF flip/rotate, zoom, loading, and metadata
 blood lint        # static checks on Blood sources
-./Tests/smoke.sh  # exercises an isolated AppKit window across navigation, grid, search, multi-select, bulk actions, SVG rotate/flip, Compare, Strip EXIF, MKV/WebM hardware playback, and undo
+./Tests/smoke.sh  # exercises an isolated AppKit window across photos, grid, search, multi-select, bulk actions, SVG rotate/flip, Compare, Strip EXIF, MKV/WebM/HEVC+FLAC/TS/AVI/FLV/Opus/MP3 playback, Float-on-Top, lossless MP4 remux, and undo
 ```

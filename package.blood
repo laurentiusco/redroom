@@ -15,7 +15,7 @@ Package {
                 "AppKit", "Foundation", "ImageIO", "CoreGraphics", "CoreImage",
                 "CoreServices", "QuartzCore", "UniformTypeIdentifiers", "Vision",
                 "Photos", "CoreLocation", "AVFoundation", "AVKit", "CoreMedia",
-                "VideoToolbox", "AudioToolbox",
+                "VideoToolbox", "AudioToolbox", "MediaToolbox", "IOKit",
             ]
         }
     }

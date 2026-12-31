@@ -147,7 +147,7 @@
     }
     _videoHost.frame = self.bounds;
     _videoHost.hidden = NO;
-    LPZoomLabel(@"Video");
+    LPZoomLabel(LPIsAudioPath(path) ? @"Audio" : @"Video");
     [_videoHost openPath:path];
 }
 

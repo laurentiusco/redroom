@@ -157,7 +157,8 @@ static LPImage *DecodeVideoThumb(NSURL *url) {
 
 static LPImage *Decode(NSString *path, BOOL full) {
     if (LPIsPhotoURI(path)) return LPPhotoDecode(path, full);
-    if (LPIsMKVPath(path)) return LPDecodeMKVThumb(path);
+    if (LPIsDemuxedPath(path)) return LPDecodeMKVThumb(path);
+    if (LPIsAudioPath(path)) return LPDecodeAudioThumb(path);
     if (LPIsVideoPath(path)) return DecodeVideoThumb([NSURL fileURLWithPath:path]);
     NSURL *url = [NSURL fileURLWithPath:path];
     CGImageSourceRef src = Source(url);
@@ -413,13 +414,18 @@ static NSData *Metadata(NSString *path) {
     NSDictionary *file = [url resourceValuesForKeys:@[NSURLLocalizedTypeDescriptionKey,
         NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey] error:nil];
     NSString *kind = file[NSURLLocalizedTypeDescriptionKey] ?: url.pathExtension.uppercaseString;
-    if (LPIsMKVPath(path)) {
+    if (LPIsDemuxedPath(path)) {
         NSUInteger mw = 0, mh = 0;
         double mdur = 0;
         NSString *codec = nil;
         LPMKVProbeDimensions(path, &mw, &mh, &mdur, &codec);
         NSString *mKind = codec.length ? [NSString stringWithFormat:@"%@ (%@)", kind, codec] : kind;
         return PackMetadata(path, @"", mKind, nil, mw, mh,
+                            file[NSURLFileSizeKey], file[NSURLCreationDateKey], file[NSURLContentModificationDateKey],
+                            NO, 0.0, 0.0);
+    }
+    if (LPIsAudioPath(path)) {
+        return PackMetadata(path, @"", kind, nil, 0, 0,
                             file[NSURLFileSizeKey], file[NSURLCreationDateKey], file[NSURLContentModificationDateKey],
                             NO, 0.0, 0.0);
     }

@@ -259,6 +259,63 @@ static void CheckWindow(NSURL *folder) {
         CHECK(hevcThumb && hevcThumb.image.isValid && hevcThumb.pixels.width == 320 && hevcThumb.pixels.height == 180);
     }
 
+    // MPEG-TS (.ts), AVI (.avi), FLV (.flv), Ogg/Opus (.opus), MP3 (.mp3) + playback controls + lossless MP4 remux.
+    NSURL *tsURL = [mediaDir URLByAppendingPathComponent:@"clip.ts"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:tsURL.path]) {
+        NSUInteger tw = 0, th = 0; double tdur = 0; NSString *tcodec = nil;
+        CHECK(LPMKVProbeDimensions(tsURL.path, &tw, &th, &tdur, &tcodec));
+        CHECK([tcodec isEqualToString:@"V_MPEG4/ISO/AVC"]);
+        LPImage *tsThumb = LPDecodeMKVThumb(tsURL.path);
+        CHECK(tsThumb && tsThumb.image.isValid && tsThumb.pixels.width == 320 && tsThumb.pixels.height == 180);
+    }
+    NSURL *aviURL = [mediaDir URLByAppendingPathComponent:@"clip.avi"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:aviURL.path]) {
+        NSUInteger aw = 0, ah = 0; double adur = 0; NSString *acodec = nil;
+        CHECK(LPMKVProbeDimensions(aviURL.path, &aw, &ah, &adur, &acodec));
+        CHECK(aw == 320 && ah == 180 && [acodec isEqualToString:@"V_MJPEG"]);
+        LPImage *aviThumb = LPDecodeMKVThumb(aviURL.path);
+        CHECK(aviThumb && aviThumb.image.isValid && aviThumb.pixels.width == 320 && aviThumb.pixels.height == 180);
+    }
+    NSURL *flvURL = [mediaDir URLByAppendingPathComponent:@"clip.flv"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:flvURL.path]) {
+        NSUInteger fw = 0, fh = 0; double fdur = 0; NSString *fcodec = nil;
+        CHECK(LPMKVProbeDimensions(flvURL.path, &fw, &fh, &fdur, &fcodec));
+        CHECK([fcodec isEqualToString:@"V_MPEG4/ISO/AVC"]);
+        LPImage *flvThumb = LPDecodeMKVThumb(flvURL.path);
+        CHECK(flvThumb && flvThumb.image.isValid && flvThumb.pixels.width == 320 && flvThumb.pixels.height == 180);
+    }
+    NSURL *opusURL = [mediaDir URLByAppendingPathComponent:@"tone.opus"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:opusURL.path]) {
+        NSUInteger ow = 0, oh = 0; double odur = 0; NSString *ocodec = nil;
+        CHECK(LPMKVProbeDimensions(opusURL.path, &ow, &oh, &odur, &ocodec));
+        CHECK([ocodec isEqualToString:@"A_OPUS"] && odur > 0.5);
+        LPOpen(@[opusURL]);
+        WAIT_FOR(host.pane.canvas.videoHost.playingVideo && host.pane.canvas.videoHost.isAudioOnly);
+        [host.pane.canvas stopMedia];
+    }
+    NSURL *mp3URL = [mediaDir URLByAppendingPathComponent:@"tone.mp3"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:mp3URL.path]) {
+        LPImage *mp3Thumb = LPDecodeAudioThumb(mp3URL.path);
+        CHECK(mp3Thumb && mp3Thumb.image.isValid && mp3Thumb.duration > 0.5);
+        LPOpen(@[mp3URL]);
+        WAIT_FOR(host.pane.canvas.videoHost.playingVideo && host.pane.canvas.videoHost.isAudioOnly);
+        [host.pane.canvas stopMedia];
+    }
+
+    // Float on top & lossless MKV -> MP4 remux
+    CHECK(LPEvent(@"floatTop", @"", 0));
+    CHECK(host.window.level == NSFloatingWindowLevel);
+    CHECK(LPEvent(@"floatTop", @"", 0));
+    CHECK(host.window.level == NSNormalWindowLevel);
+
+    if ([NSFileManager.defaultManager fileExistsAtPath:mkvURL.path]) {
+        NSURL *remuxed = [mediaDir URLByAppendingPathComponent:@"clip.mp4"];
+        LPRemuxToMP4(host, mkvURL.path);
+        WAIT_FOR([NSFileManager.defaultManager fileExistsAtPath:remuxed.path]);
+        AVURLAsset *mp4Asset = [AVURLAsset URLAssetWithURL:remuxed options:nil];
+        CHECK(CMTimeGetSeconds(mp4Asset.duration) > 0.5 && [mp4Asset tracksWithMediaType:AVMediaTypeVideo].count == 1);
+    }
+
     // Non-rotatable format (GIF) omits Rotate from context menu and disables it in menu bar.
     NSURL *gifURL = [folder URLByAppendingPathComponent:@"tiny.gif"];
     const uint8_t gifBytes[] = {

@@ -110,8 +110,8 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
 
     NSUInteger count = host.table.photoCount;
     BOOL hasPhoto = count > 0;
-    BOOL isVideo = hasPhoto && LPIsVideoPath(host.current);
-    BOOL canZoom = hasPhoto && (!isVideo || grid);
+    BOOL isMedia = hasPhoto && LPIsMediaPlaybackPath(host.current);
+    BOOL canZoom = hasPhoto && (!isMedia || grid);
     for (NSString *command in @[@"zoomIn", @"zoomOut", @"zoom"])
         host.buttons[command].enabled = canZoom;
     for (NSString *command in @[@"share", @"grid"])
@@ -136,6 +136,8 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
     commands[@"hud"].title = hud ? @"Hide Exposure Overlay" : @"Show Exposure Overlay";
     commands[@"lockZoom"].state = lockZoom;
     commands[@"grid"].state = grid;
+    commands[@"floatTop"].state = (host.window.level == NSFloatingWindowLevel);
+    commands[@"autoPlayNext"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"];
     commands[@"play"].title = playing ? @"Pause Slideshow" : @"Play Slideshow";
     if (LPIsPhotoURI(host.current)) {
         commands[@"favorite"].state = LPPhotoIsFavorite(host.current);
@@ -239,12 +241,14 @@ NSMenu *LPContextMenu(NSString *path) {
     }
     BOOL isPhotos = LPIsPhotoURI(path);
     BOOL isVideo = LPIsVideoPath(path);
+    BOOL isAudio = LPIsAudioPath(path);
+    BOOL isMedia = isVideo || isAudio;
     BOOL isSVG = LPIsSVGPath(path);
     if (!isPhotos && !LPCanReadDiskFile(path)) return nil;
     NSMenu *menu = [NSMenu new];
     AddItem(menu, target, path, @"Copy", @"copy", @"doc.on.doc");
     if (!isPhotos) AddItem(menu, target, path, @"Copy Path", @"copyPath", @"link");
-    if (!isVideo) {
+    if (!isMedia) {
         AddItem(menu, target, path, @"Copy Text (OCR)", @"ocr", @"text.viewfinder");
         AddItem(menu, target, path, @"Copy Subject (No Background)", @"copySubject", @"person.crop.rectangle");
     }
@@ -254,7 +258,7 @@ NSMenu *LPContextMenu(NSString *path) {
             BOOL fav = LPPhotoIsFavorite(path);
             AddItem(menu, target, path, fav ? @"Unfavorite" : @"Favorite", @"favorite", fav ? @"heart.slash" : @"heart");
         }
-        if (!isVideo) {
+        if (!isMedia) {
             AddSeparator(menu);
             if (LPCanCropPath(path)) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
             AddItem(menu, target, path, @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
@@ -297,19 +301,24 @@ NSMenu *LPContextMenu(NSString *path) {
         AddItem(menu, target, path, @"Flip Vertical", @"flipV", @"arrow.up.and.down.righttriangle.up.righttriangle.down");
     }
     if (canCrop) AddItem(menu, target, path, @"Crop…", @"crop", @"crop");
-    if (!isVideo || !LPIsMKVPath(path))
+    if (!isAudio && (!isVideo || !LPIsDemuxedPath(path)))
         AddItem(menu, target, path, isVideo ? @"Export Video…" : @"Convert / Resize…", @"convert", @"arrow.triangle.2.circlepath");
+    if (isVideo && LPIsDemuxedPath(path))
+        AddItem(menu, target, path, @"Remux to MP4 (Lossless)", @"remuxMP4", @"film.stack");
     if (canStrip) AddItem(menu, target, path, @"Strip EXIF & GPS", @"stripMeta", @"location.slash");
     if (isVideo) {
         AddItem(menu, target, path, @"Save Video Frame…", @"grabFrame", @"camera.aperture");
-        if (!LPIsMKVPath(path)) AddItem(menu, target, path, @"Trim Video…", @"trimVideo", @"scissors");
+        if (!LPIsDemuxedPath(path)) AddItem(menu, target, path, @"Trim Video…", @"trimVideo", @"scissors");
+    }
+    if (isMedia) {
+        AddItem(menu, target, path, @"AirPlay / Cast…", @"airplayCast", @"airplayvideo");
     }
 
     AddSeparator(menu);
     if (canModify) AddItem(menu, target, path, @"Rename…", @"rename", @"pencil");
     AddItem(menu, target, path, @"Copy to Folder…", @"copyTo", @"folder.badge.plus");
     if (canModify) AddItem(menu, target, path, @"Move to Folder…", @"moveTo", @"folder.badge.gearshape");
-    if (!isVideo && !isSVG) AddItem(menu, target, path, @"Set as Wallpaper", @"wallpaper", @"desktopcomputer");
+    if (!isMedia && !isSVG) AddItem(menu, target, path, @"Set as Wallpaper", @"wallpaper", @"desktopcomputer");
 
     if (canModify) {
         AddSeparator(menu);
@@ -384,15 +393,49 @@ void redroom_action(TEXT(action), TEXT(file)) {
     } else if ([command isEqual:@"openPanel"]) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.canChooseFiles = panel.canChooseDirectories = panel.allowsMultipleSelection = YES;
-        NSMutableArray<UTType *> *types = [@[UTTypeImage, UTTypeMovie] mutableCopy];
-        UTType *mkv = [UTType typeWithFilenameExtension:@"mkv"];
-        UTType *webm = [UTType typeWithFilenameExtension:@"webm"];
-        if (mkv) [types addObject:mkv];
-        if (webm) [types addObject:webm];
+        NSMutableArray<UTType *> *types = [@[UTTypeImage, UTTypeMovie, UTTypeAudio] mutableCopy];
+        for (NSString *ext in @[@"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv", @"ogg", @"opus", @"oga", @"flac"]) {
+            UTType *t = [UTType typeWithFilenameExtension:ext];
+            if (t) [types addObject:t];
+        }
         panel.allowedContentTypes = types;
         [panel beginSheetModalForWindow:target.window completionHandler:^(NSModalResponse response) {
             if (response == NSModalResponseOK) [target openURLs:panel.URLs];
         }];
+    } else if ([command isEqual:@"openURL"]) {
+        LPPresentOpenURLSheet(target);
+    } else if ([command isEqual:@"floatTop"]) {
+        BOOL next = (target.window.level != NSFloatingWindowLevel);
+        target.window.level = next ? NSFloatingWindowLevel : NSNormalWindowLevel;
+        appDelegate.commands[@"floatTop"].state = next;
+        LPToast(next ? @"Window floating on top" : @"Float on top off");
+    } else if ([command isEqual:@"autoPlayNext"]) {
+        BOOL next = ![NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"];
+        [NSUserDefaults.standardUserDefaults setBool:next forKey:@"autoPlayNext"];
+        appDelegate.commands[@"autoPlayNext"].state = next;
+        LPToast(next ? @"Auto-play next on" : @"Auto-play next off");
+    } else if ([command isEqual:@"airplayCast"]) {
+        [target.pane.canvas.videoHost triggerAirPlayOrRemux];
+    } else if ([command isEqual:@"togglePiP"]) {
+        [target.pane.canvas.videoHost togglePictureInPicture];
+    } else if ([command isEqual:@"abLoop"]) {
+        [target.pane.canvas.videoHost cycleABLoop];
+    } else if ([command isEqual:@"videoAspect"]) {
+        [target.pane.canvas.videoHost cycleAspectRatio];
+    } else if ([command isEqual:@"videoRotate"]) {
+        [target.pane.canvas.videoHost rotatePreview90];
+    } else if ([command isEqual:@"prevChapter"]) {
+        [target.pane.canvas.videoHost jumpChapter:-1];
+    } else if ([command isEqual:@"nextChapter"]) {
+        [target.pane.canvas.videoHost jumpChapter:1];
+    } else if ([command isEqual:@"subDelayMinus"]) {
+        [target.pane.canvas.videoHost adjustSubtitleDelay:-0.25];
+    } else if ([command isEqual:@"subDelayPlus"]) {
+        [target.pane.canvas.videoHost adjustSubtitleDelay:0.25];
+    } else if ([command isEqual:@"subSize"]) {
+        [target.pane.canvas.videoHost cycleSubtitleSize];
+    } else if ([command isEqual:@"remuxMP4"]) {
+        LPRemuxToMP4(target, path);
     } else if ([command isEqual:@"sidebar"]) {
         [target.split toggleSidebar:nil];
         [NSUserDefaults.standardUserDefaults setBool:target.sidebar.collapsed forKey:@"sidebarCollapsed"];

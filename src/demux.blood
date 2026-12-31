@@ -1,0 +1,1264 @@
+namespace redroom
+
+// Pure-Blood unified container demuxer supporting:
+//   - Matroska / WebM (.mkv, .webm)  [delegates to MkvDemuxer in mkv.blood]
+//   - MPEG-TS / BDAV (.ts, .m2ts)    [PAT/PMT/PES + Annex-B->AVCC/HVCC + ADTS->AAC]
+//   - RIFF AVI (.avi)                [hdrl/strl/movi/idx1 + H.264/HEVC/MJPEG/MP3/AAC/AC3/PCM]
+//   - Flash Video (.flv)             [AVC/HEVC/AAC/MP3/PCM + keyframe index]
+//   - Ogg (.ogg, .opus, .oga)        [OpusHead / Vorbis 3-header Xiph / FLAC + granule seek]
+//
+// Exposes one unified C ABI (redroom_media_*) to macOS VideoToolbox & AudioToolbox.
+
+priv struct TrackDesc {
+    number: u64 = 0
+    kind: u8 = 0 // 1=video, 2=audio, 17=subtitle
+    is_default: bool = true
+    codec_id: str = ""
+    language: str = ""
+    name: str = ""
+    codec_private: Vec<u8> = []
+    default_duration_ns: u64 = 0
+    codec_delay_ns: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    display_width: u32 = 0
+    display_height: u32 = 0
+    sample_rate: f64 = 0.0
+    channels: u32 = 1
+    bit_depth: u32 = 0
+    color_primaries: u32 = 0
+    color_transfer: u32 = 0
+    color_matrix: u32 = 0
+    color_range: u32 = 0
+}
+
+// ---------- Shared Annex-B (H.264 / HEVC) -> AVCC / HVCC helpers ----------
+
+priv fn find_start_code(data: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    let n = data.len()
+    while i + 3 <= n {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 { return .Some((i, 3)) }
+            if i + 4 <= n && data[i + 2] == 0 && data[i + 3] == 1 { return .Some((i, 4)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_annexb_nals(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some((s0, l0)) = find_start_code(data, 0) else { return out }
+    let nal_start = s0 + l0
+    loop {
+        match find_start_code(data, nal_start) {
+            .Some((next_s, next_l)) => {
+                if next_s > nal_start { out.push((nal_start, next_s - nal_start)) }
+                nal_start = next_s + next_l
+            },
+            .None => {
+                if data.len() > nal_start { out.push((nal_start, data.len() - nal_start)) }
+                break
+            },
+        }
+    }
+    out
+}
+
+priv fn build_avcc(sps: [u8], pps: [u8]) -> Vec<u8> {
+    if sps.len() < 4 || pps.is_empty() { return [] }
+    let b = std.bytes.Bytes.with_capacity(sps.len() + pps.len() + 16)
+    b.push_byte(1)          // configurationVersion
+    b.push_byte(sps[1])     // AVCProfileIndication
+    b.push_byte(sps[2])     // profile_compatibility
+    b.push_byte(sps[3])     // AVCLevelIndication
+    b.push_byte(0xFF)       // lengthSizeMinusOne = 3 (4-byte length prefix)
+    b.push_byte(0xE1)       // numOfSequenceParameterSets = 1
+    b.push_byte(((sps.len() >> 8) & 0xFF).to_u8())
+    b.push_byte((sps.len() & 0xFF).to_u8())
+    b.push_bytes(sps)
+    b.push_byte(1)          // numOfPictureParameterSets = 1
+    b.push_byte(((pps.len() >> 8) & 0xFF).to_u8())
+    b.push_byte((pps.len() & 0xFF).to_u8())
+    b.push_bytes(pps)
+    let prof = sps[1]
+    if prof == 100 || prof == 110 || prof == 122 || prof == 144 {
+        b.push_byte(0xFD)   // chroma_format = 1 (4:2:0)
+        b.push_byte(0xF8)   // bit_depth_luma_minus8 = 0
+        b.push_byte(0xF8)   // bit_depth_chroma_minus8 = 0
+        b.push_byte(0)      // numOfSequenceParameterSetExt = 0
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_hvcc(vps: [u8], sps: [u8], pps: [u8]) -> Vec<u8> {
+    if vps.is_empty() || sps.len() < 4 || pps.is_empty() { return [] }
+    let b = std.bytes.Bytes.with_capacity(vps.len() + sps.len() + pps.len() + 40)
+    b.push_byte(1) // configurationVersion
+    // general_profile_space/tier/profile_idc + compat + constraint + level (12 bytes)
+    for _ in 0..12 { b.push_byte(0) }
+    b.push_byte(0xF0); b.push_byte(0) // min_spatial_segmentation_idc
+    b.push_byte(0xFC)                 // parallelismType
+    b.push_byte(0xFD)                 // chromaFormat = 1 (4:2:0)
+    b.push_byte(0xF8)                 // bitDepthLumaMinus8 = 0
+    b.push_byte(0xF8)                 // bitDepthChromaMinus8 = 0
+    b.push_byte(0); b.push_byte(0)    // avgFrameRate
+    b.push_byte(0x0F)                 // constantFrameRate=0, numTemporalLayers=1, lengthSizeMinusOne=3
+    b.push_byte(3)                    // numOfArrays = 3 (VPS, SPS, PPS)
+    // Array 1: VPS (32)
+    b.push_byte(0xA0)
+    b.push_byte(0); b.push_byte(1)
+    b.push_byte(((vps.len() >> 8) & 0xFF).to_u8()); b.push_byte((vps.len() & 0xFF).to_u8())
+    b.push_bytes(vps)
+    // Array 2: SPS (33)
+    b.push_byte(0xA1)
+    b.push_byte(0); b.push_byte(1)
+    b.push_byte(((sps.len() >> 8) & 0xFF).to_u8()); b.push_byte((sps.len() & 0xFF).to_u8())
+    b.push_bytes(sps)
+    // Array 3: PPS (34)
+    b.push_byte(0xA2)
+    b.push_byte(0); b.push_byte(1)
+    b.push_byte(((pps.len() >> 8) & 0xFF).to_u8()); b.push_byte((pps.len() & 0xFF).to_u8())
+    b.push_bytes(pps)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Converts Annex-B bitstream into 4-byte length-prefixed AVCC/HVCC (filtering AUD/param NALs).
+priv fn annexb_to_avcc(data: [u8], is_hevc: bool) -> (Vec<u8>, bool) {
+    let nals = split_annexb_nals(data)
+    if nals.is_empty() { return ([], false) }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 16)
+    let is_key = false
+    for pair in nals {
+        let off = pair.0
+        let len = pair.1
+        if len == 0 { continue }
+        if is_hevc {
+            let nt = (data[off] >> 1) & 0x3F
+            if nt == 35 || nt == 32 || nt == 33 || nt == 34 { continue } // AUD, VPS, SPS, PPS
+            if nt >= 16 && nt <= 21 { is_key = true }
+        } else {
+            let nt = data[off] & 0x1F
+            if nt == 9 || nt == 7 || nt == 8 { continue } // AUD, SPS, PPS
+            if nt == 5 { is_key = true }
+        }
+        out.push_byte(((len >> 24) & 0xFF).to_u8())
+        out.push_byte(((len >> 16) & 0xFF).to_u8())
+        out.push_byte(((len >> 8) & 0xFF).to_u8())
+        out.push_byte((len & 0xFF).to_u8())
+        out.push_bytes(data[off..(off + len)])
+    }
+    (std.bytes.Bytes.into_vec(move out), is_key)
+}
+
+priv fn adts_sample_rate(idx: u8) -> f64 {
+    match idx {
+        0 => 96000.0, 1 => 88200.0, 2 => 64000.0, 3 => 48000.0,
+        4 => 44100.0, 5 => 32000.0, 6 => 24000.0, 7 => 22050.0,
+        8 => 16000.0, 9 => 12000.0, 10 => 11025.0, 11 => 8000.0,
+        _ => 48000.0,
+    }
+}
+
+priv fn parse_adts_header(data: [u8], pos: u64) -> Option<(u64, u64, Vec<u8>, f64, u32)> {
+    if pos + 7 > data.len() { return .None }
+    if data[pos] != 0xFF || (data[pos + 1] & 0xF0) != 0xF0 { return .None }
+    let no_crc = (data[pos + 1] & 1) != 0
+    let hdr_len: u64 = if no_crc { 7 } else { 9 }
+    let profile = ((data[pos + 2] >> 6) & 3) + 1 // 2 = AAC-LC
+    let freq_idx = (data[pos + 2] >> 2) & 0x0F
+    let ch = ((data[pos + 2] & 1) << 2) | ((data[pos + 3] >> 6) & 3)
+    let frame_len = ((data[pos + 3] & 3).to_u64() << 11) |
+                    (data[pos + 4].to_u64() << 3) |
+                    ((data[pos + 5] >> 5).to_u64() & 7)
+    if frame_len <= hdr_len || pos + frame_len > data.len() { return .None }
+    let asc_u16 = (profile.to_u16() << 11) | (freq_idx.to_u16() << 7) | (ch.to_u16() << 3)
+    let asc: Vec<u8> = [((asc_u16 >> 8) & 0xFF).to_u8(), (asc_u16 & 0xFF).to_u8()]
+    .Some((hdr_len, frame_len, move asc, adts_sample_rate(freq_idx), if ch == 0 { 2 } else { ch.to_u32() }))
+}
+
+// ---------- MPEG-TS (.ts / .m2ts) Demuxer ----------
+
+priv struct TsStream {
+    pid: u16 = 0
+    track_num: u64 = 0
+    stream_type: u8 = 0
+    is_video: bool = false
+    is_hevc: bool = false
+    is_aac: bool = false
+    pes_buf: Vec<u8> = []
+    pes_pts_ns: i64 = -1
+}
+
+priv struct TsDemuxer {
+    stride: u64 = 188
+    sync_off: u64 = 0
+    pmt_pid: u16 = 0
+    streams: Vec<TsStream> = []
+    tracks: Vec<TrackDesc> = []
+    first_pts_ns: i64 = -1
+    duration_ns: i64 = 0
+    cursor: u64 = 0
+    queued: Vec<(MkvPacket, Vec<u8>)> = []
+    queued_idx: u64 = 0
+}
+
+priv fn detect_ts_stride(data: [u8]) -> Option<(u64, u64)> {
+    if data.len() < 188 * 3 { return .None }
+    if data[0] == 0x47 && data[188] == 0x47 && data[376] == 0x47 { return .Some((188, 0)) }
+    if data.len() >= 192 * 3 + 4 && data[4] == 0x47 && data[196] == 0x47 && data[388] == 0x47 {
+        return .Some((192, 4))
+    }
+    .None
+}
+
+priv fn parse_pes_pts_ns(data: [u8], pos: u64) -> Option<i64> {
+    if pos + 5 > data.len() { return .None }
+    let p0 = ((data[pos] >> 1) & 0x07).to_u64()
+    let p1 = data[pos + 1].to_u64()
+    let p2 = ((data[pos + 2] >> 1) & 0x7F).to_u64()
+    let p3 = data[pos + 3].to_u64()
+    let p4 = ((data[pos + 4] >> 1) & 0x7F).to_u64()
+    let pts90 = (p0 << 30) | (p1 << 22) | (p2 << 15) | (p3 << 7) | p4
+    .Some((pts90 * 100000 / 9).to_i64())
+}
+
+priv fn ts_payload(data: [u8], pkt_off: u64) -> Option<(u16, bool, u64, u64)> {
+    if pkt_off + 188 > data.len() || data[pkt_off] != 0x47 { return .None }
+    let pusi = (data[pkt_off + 1] & 0x40) != 0
+    let pid = (((data[pkt_off + 1] & 0x1F).to_u16() << 8) | data[pkt_off + 2].to_u16())
+    let afc = (data[pkt_off + 3] >> 4) & 3
+    if (afc & 1) == 0 { return .None }
+    let off = pkt_off + 4
+    if (afc & 2) != 0 {
+        if off >= pkt_off + 188 { return .None }
+        let alen = data[off].to_u64()
+        off += 1 + alen
+    }
+    if off >= pkt_off + 188 { return .None }
+    .Some((pid, pusi, off, pkt_off + 188))
+}
+
+priv fn ts_codec_for_type(st: u8) -> (u8, str) {
+    match st {
+        0x1B => (1, "V_MPEG4/ISO/AVC"),
+        0x24 => (1, "V_MPEGH/ISO/HEVC"),
+        0x01 | 0x02 => (1, "V_MPEG2"),
+        0x0F => (2, "A_AAC"),
+        0x03 | 0x04 => (2, "A_MPEG/L3"),
+        0x81 => (2, "A_AC3"),
+        0x87 => (2, "A_EAC3"),
+        _ => (0, ""),
+    }
+}
+
+priv fn ts_emit_pes(mut d: TsDemuxer, sidx: u64) {
+    let raw = std.mem.take(mut d.streams[sidx].pes_buf)
+    let pts = d.streams[sidx].pes_pts_ns
+    d.streams[sidx].pes_pts_ns = -1
+    if raw.len() < 9 || raw[0] != 0 || raw[1] != 0 || raw[2] != 1 { return }
+    let hdr_len = raw[8].to_u64()
+    let body_start = 9 + hdr_len
+    if body_start >= raw.len() { return }
+    let payload = raw.view_of()[body_start..raw.len()]
+    let rel_pts = if pts >= 0 {
+        if d.first_pts_ns < 0 { d.first_pts_ns = pts }
+        let diff = pts - d.first_pts_ns
+        if diff < 0 { 0 } else { diff }
+    } else { 0 }
+
+    let track_num = d.streams[sidx].track_num
+    let is_video = d.streams[sidx].is_video
+    let is_hevc = d.streams[sidx].is_hevc
+    let is_aac = d.streams[sidx].is_aac
+    let stype = d.streams[sidx].stream_type
+
+    if is_video && (stype == 0x1B || stype == 0x24) {
+        let (avcc, key) = annexb_to_avcc(payload, is_hevc)
+        if avcc.is_empty() { return }
+        let pkt = MkvPacket { track_num, pts_ns: rel_pts, duration_ns: 0, offset: 0, length: avcc.len(), flags: if key { 1 } else { 0 } }
+        d.queued.push((pkt, move avcc))
+    } else if is_aac {
+        // Split concatenated ADTS frames inside one PES packet
+        let pos: u64 = 0
+        let frame_i: i64 = 0
+        while pos + 7 <= payload.len() {
+            let .Some((hl, fl, _, sr, _)) = parse_adts_header(payload, pos) else { break }
+            let raw_aac = Vec.with_capacity<u8>(fl - hl)
+            for k in (pos + hl)..(pos + fl) { raw_aac.push(payload[k]) }
+            let fdur = if sr > 0.0 { std.f64.round(1024.0 * 1e9 / sr).to_i64() } else { 21333333 }
+            let pkt = MkvPacket {
+                track_num, pts_ns: rel_pts + frame_i * fdur, duration_ns: fdur,
+                offset: 0, length: raw_aac.len(), flags: 1,
+            }
+            d.queued.push((pkt, move raw_aac))
+            pos += fl
+            frame_i += 1
+        }
+    } else {
+        let copy = Vec.with_capacity<u8>(payload.len())
+        for k in 0..payload.len() { copy.push(payload[k]) }
+        let pkt = MkvPacket { track_num, pts_ns: rel_pts, duration_ns: 0, offset: 0, length: copy.len(), flags: 1 }
+        d.queued.push((pkt, move copy))
+    }
+}
+
+priv fn ts_open(data: [u8]) -> Option<TsDemuxer> {
+    let .Some((stride, sync_off)) = detect_ts_stride(data) else { return .None }
+    let d = TsDemuxer { stride, sync_off }
+
+    // Scan first 1.5 MB for PAT -> PMT -> first SPS/PPS/ADTS headers & initial PTS.
+    let scan_limit = std.num.min(data.len(), 1536 * 1024)
+    let pos: u64 = 0
+    while pos + sync_off + 188 <= scan_limit {
+        let .Some((pid, pusi, pstart, pend)) = ts_payload(data, pos + sync_off) else {
+            pos += stride
+            continue
+        }
+        if pid == 0 && pusi && d.pmt_pid == 0 {
+            let ptr = data[pstart].to_u64()
+            let sec = pstart + 1 + ptr
+            if sec + 12 <= pend && data[sec] == 0x00 {
+                let slen = (((data[sec + 1] & 0x0F).to_u64() << 8) | data[sec + 2].to_u64())
+                let end = std.num.min(pend, sec + 3 + slen)
+                let cur = sec + 8
+                while cur + 4 <= end - 4 {
+                    let prog = (data[cur].to_u16() << 8) | data[cur + 1].to_u16()
+                    let ppid = ((data[cur + 2] & 0x1F).to_u16() << 8) | data[cur + 3].to_u16()
+                    if prog != 0 { d.pmt_pid = ppid; break }
+                    cur += 4
+                }
+            }
+        } else if d.pmt_pid != 0 && pid == d.pmt_pid && pusi && d.streams.is_empty() {
+            let ptr = data[pstart].to_u64()
+            let sec = pstart + 1 + ptr
+            if sec + 12 <= pend && data[sec] == 0x02 {
+                let slen = (((data[sec + 1] & 0x0F).to_u64() << 8) | data[sec + 2].to_u64())
+                let end = std.num.min(pend, sec + 3 + slen)
+                let pilen = (((data[sec + 10] & 0x0F).to_u64() << 8) | data[sec + 11].to_u64())
+                let cur = sec + 12 + pilen
+                let tnum: u64 = 1
+                while cur + 5 <= end - 4 {
+                    let stype = data[cur]
+                    let epid = ((data[cur + 1] & 0x1F).to_u16() << 8) | data[cur + 2].to_u16()
+                    let eslen = (((data[cur + 3] & 0x0F).to_u64() << 8) | data[cur + 4].to_u64())
+                    let (kind, codec) = ts_codec_for_type(stype)
+                    if kind != 0 {
+                        d.streams.push(TsStream {
+                            pid: epid, track_num: tnum, stream_type: stype,
+                            is_video: kind == 1, is_hevc: stype == 0x24, is_aac: stype == 0x0F,
+                        })
+                        d.tracks.push(TrackDesc {
+                            number: tnum, kind, is_default: true, codec_id: codec,
+                            width: 0, height: 0,
+                            sample_rate: if kind == 2 { 48000.0 } else { 0.0 },
+                            channels: if kind == 2 { 2 } else { 0 },
+                        })
+                        tnum += 1
+                    }
+                    cur += 5 + eslen
+                }
+            }
+        } else if !d.streams.is_empty() {
+            // Probe first PES headers to extract CodecPrivate (avcC/hvcC/ASC) and first_pts_ns.
+            for si in 0..d.streams.len() {
+                if d.streams[si].pid != pid { continue }
+                if pusi && pstart + 9 <= pend && data[pstart] == 0 && data[pstart + 1] == 0 && data[pstart + 2] == 1 {
+                    if (data[pstart + 7] & 0x80) != 0 && pstart + 14 <= pend {
+                        if parse_pes_pts_ns(data, pstart + 9) is .Some(pts) {
+                            if d.first_pts_ns < 0 || pts < d.first_pts_ns { d.first_pts_ns = pts }
+                        }
+                    }
+                }
+                if d.tracks[si].codec_private.is_empty() && d.streams[si].pes_buf.len() < 131072 {
+                    let s = pstart
+                    if pusi && pstart + 9 <= pend && data[pstart] == 0 && data[pstart + 1] == 0 && data[pstart + 2] == 1 {
+                        s = pstart + 9 + data[pstart + 8].to_u64()
+                    }
+                    if s < pend {
+                        for b in s..pend { d.streams[si].pes_buf.push(data[b]) }
+                    }
+                }
+            }
+        }
+        pos += stride
+    }
+
+    if d.tracks.is_empty() { return .None }
+
+    // Extract avcC / hvcC / AAC AudioSpecificConfig from collected probe buffers.
+    for si in 0..d.streams.len() {
+        let buf = std.mem.take(mut d.streams[si].pes_buf)
+        let stype = d.streams[si].stream_type
+        if stype == 0x1B {
+            let nals = split_annexb_nals(buf.view_of())
+            let sps: Vec<u8> = []
+            let pps: Vec<u8> = []
+            for pair in nals {
+                if pair.1 == 0 { continue }
+                let nt = buf[pair.0] & 0x1F
+                if nt == 7 && sps.is_empty() {
+                    for k in pair.0..(pair.0 + pair.1) { sps.push(buf[k]) }
+                } else if nt == 8 && pps.is_empty() {
+                    for k in pair.0..(pair.0 + pair.1) { pps.push(buf[k]) }
+                }
+            }
+            if !sps.is_empty() && !pps.is_empty() {
+                d.tracks[si].codec_private = build_avcc(sps.view_of(), pps.view_of())
+            }
+        } else if stype == 0x24 {
+            let nals = split_annexb_nals(buf.view_of())
+            let vps: Vec<u8> = []
+            let sps: Vec<u8> = []
+            let pps: Vec<u8> = []
+            for pair in nals {
+                if pair.1 == 0 { continue }
+                let nt = (buf[pair.0] >> 1) & 0x3F
+                if nt == 32 && vps.is_empty() { for k in pair.0..(pair.0 + pair.1) { vps.push(buf[k]) } }
+                else if nt == 33 && sps.is_empty() { for k in pair.0..(pair.0 + pair.1) { sps.push(buf[k]) } }
+                else if nt == 34 && pps.is_empty() { for k in pair.0..(pair.0 + pair.1) { pps.push(buf[k]) } }
+            }
+            if !vps.is_empty() && !sps.is_empty() && !pps.is_empty() {
+                d.tracks[si].codec_private = build_hvcc(vps.view_of(), sps.view_of(), pps.view_of())
+            }
+        } else if stype == 0x0F {
+            let view = buf.view_of()
+            let k: u64 = 0
+            while k + 7 <= view.len() {
+                if parse_adts_header(view, k) is .Some((_, _, asc, sr, ch)) {
+                    d.tracks[si].codec_private = move asc
+                    d.tracks[si].sample_rate = sr
+                    d.tracks[si].channels = ch
+                    break
+                }
+                k += 1
+            }
+        }
+    }
+
+    // Estimate duration from last PTS in tail 512 KB.
+    let tail_start = if data.len() > 512 * 1024 { ((data.len() - 512 * 1024) / stride) * stride } else { 0 }
+    let last_pts: i64 = -1
+    let tp = tail_start
+    while tp + sync_off + 188 <= data.len() {
+        if ts_payload(data, tp + sync_off) is .Some((_, pusi, pstart, pend)) {
+            if pusi && pstart + 14 <= pend && data[pstart] == 0 && data[pstart + 1] == 0 && data[pstart + 2] == 1 && (data[pstart + 7] & 0x80) != 0 {
+                if parse_pes_pts_ns(data, pstart + 9) is .Some(pts) {
+                    if pts > last_pts { last_pts = pts }
+                }
+            }
+        }
+        tp += stride
+    }
+    if d.first_pts_ns >= 0 && last_pts > d.first_pts_ns {
+        d.duration_ns = last_pts - d.first_pts_ns
+    }
+    .Some(move d)
+}
+
+priv fn ts_next(mut d: TsDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u8>) -> bool {
+    loop {
+        if d.queued_idx < d.queued.len() {
+            let p = d.queued[d.queued_idx].0
+            let owned = std.mem.take(mut d.queued[d.queued_idx].1)
+            d.queued_idx += 1
+            if d.queued_idx >= d.queued.len() { d.queued.clear(); d.queued_idx = 0 }
+            pkt.track_num = p.track_num
+            pkt.pts_ns = p.pts_ns
+            pkt.duration_ns = p.duration_ns
+            pkt.offset = 0
+            pkt.length = owned.len()
+            pkt.flags = p.flags
+            buf = move owned
+            return true
+        }
+        if d.cursor + d.sync_off + 188 > data.len() {
+            // Flush remaining PES buffers at EOF.
+            let flushed = false
+            for si in 0..d.streams.len() {
+                if !d.streams[si].pes_buf.is_empty() {
+                    ts_emit_pes(mut d, si)
+                    flushed = true
+                }
+            }
+            if flushed { continue }
+            return false
+        }
+        let pkt_off = d.cursor + d.sync_off
+        d.cursor += d.stride
+        let .Some((pid, pusi, pstart, pend)) = ts_payload(data, pkt_off) else { continue }
+        for si in 0..d.streams.len() {
+            if d.streams[si].pid != pid { continue }
+            if pusi {
+                if !d.streams[si].pes_buf.is_empty() { ts_emit_pes(mut d, si) }
+                if pstart + 14 <= pend && data[pstart] == 0 && data[pstart + 1] == 0 && data[pstart + 2] == 1 && (data[pstart + 7] & 0x80) != 0 {
+                    if parse_pes_pts_ns(data, pstart + 9) is .Some(pts) { d.streams[si].pes_pts_ns = pts }
+                }
+            }
+            if !d.streams[si].pes_buf.is_empty() || pusi {
+                for b in pstart..pend { d.streams[si].pes_buf.push(data[b]) }
+            }
+            break
+        }
+    }
+}
+
+priv fn ts_seek(mut d: TsDemuxer, data: [u8], target_ns: i64) -> i64 {
+    d.queued.clear(); d.queued_idx = 0
+    for si in 0..d.streams.len() { d.streams[si].pes_buf.clear(); d.streams[si].pes_pts_ns = -1 }
+    if target_ns <= 0 || d.duration_ns <= 0 { d.cursor = 0; return 0 }
+    let frac = std.num.clamp(target_ns.to_f64() / d.duration_ns.to_f64(), 0.0, 0.99)
+    let approx = ((frac * data.len().to_f64()).to_u64() / d.stride) * d.stride
+    d.cursor = approx
+    target_ns
+}
+
+// ---------- RIFF AVI (.avi) Demuxer ----------
+
+@derive(Copy)
+priv struct AviChunk {
+    stream_idx: u32 = 0
+    offset: u64 = 0
+    length: u64 = 0
+    pts_ns: i64 = 0
+    keyframe: bool = false
+}
+
+priv struct AviDemuxer {
+    tracks: Vec<TrackDesc> = []
+    chunks: Vec<AviChunk> = []
+    duration_ns: i64 = 0
+    cursor: u64 = 0
+}
+
+priv fn eq4(data: [u8], off: u64, tag: [u8]) -> bool {
+    off + 4 <= data.len() && data[off] == tag[0] && data[off + 1] == tag[1] &&
+    data[off + 2] == tag[2] && data[off + 3] == tag[3]
+}
+
+priv fn avi_open(data: [u8]) -> Option<AviDemuxer> {
+    if data.len() < 64 || !eq4(data, 0, b"RIFF") || !eq4(data, 8, b"AVI ") { return .None }
+    let d = AviDemuxer {}
+    let scales: Vec<u64> = []
+    let rates: Vec<u64> = []
+    let sample_sizes: Vec<u64> = []
+    let movi_off: u64 = 0
+    let movi_end: u64 = 0
+    let idx1_off: u64 = 0
+    let idx1_len: u64 = 0
+
+    let pos: u64 = 12
+    while pos + 8 <= data.len() {
+        let csz = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let body = pos + 8
+        let next = body + csz + (csz & 1)
+        if body + csz > data.len() { break }
+        if eq4(data, pos, b"LIST") && csz >= 4 {
+            if eq4(data, body, b"hdrl") {
+                let p = body + 4
+                let hend = body + csz
+                while p + 8 <= hend {
+                    let hsz = std.bytes.load_u32_le(data, p + 4).to_u64()
+                    let hbody = p + 8
+                    if hbody + hsz > hend { break }
+                    if eq4(data, p, b"LIST") && hsz >= 4 && eq4(data, hbody, b"strl") {
+                        let q = hbody + 4
+                        let send = hbody + hsz
+                        let tr = TrackDesc { number: d.tracks.len() + 1 }
+                        let sc: u64 = 1
+                        let rt: u64 = 25
+                        let ssz: u64 = 0
+                        while q + 8 <= send {
+                            let ssz_c = std.bytes.load_u32_le(data, q + 4).to_u64()
+                            let sbody = q + 8
+                            if sbody + ssz_c > send { break }
+                            if eq4(data, q, b"strh") && ssz_c >= 48 {
+                                if eq4(data, sbody, b"vids") { tr.kind = 1 }
+                                else if eq4(data, sbody, b"auds") { tr.kind = 2 }
+                                sc = std.bytes.load_u32_le(data, sbody + 20).to_u64()
+                                rt = std.bytes.load_u32_le(data, sbody + 24).to_u64()
+                                ssz = std.bytes.load_u32_le(data, sbody + 44).to_u64()
+                                if tr.kind == 1 && rt > 0 && sc > 0 {
+                                    tr.default_duration_ns = sc * 1000000000 / rt
+                                }
+                            } else if eq4(data, q, b"strf") {
+                                if tr.kind == 1 && ssz_c >= 40 {
+                                    tr.width = std.bytes.load_u32_le(data, sbody + 4)
+                                    tr.height = std.bytes.load_u32_le(data, sbody + 8)
+                                    if eq4(data, sbody + 16, b"H264") || eq4(data, sbody + 16, b"h264") ||
+                                       eq4(data, sbody + 16, b"AVC1") || eq4(data, sbody + 16, b"X264") {
+                                        tr.codec_id = "V_MPEG4/ISO/AVC"
+                                    } else if eq4(data, sbody + 16, b"HEVC") || eq4(data, sbody + 16, b"HVC1") {
+                                        tr.codec_id = "V_MPEGH/ISO/HEVC"
+                                    } else if eq4(data, sbody + 16, b"MJPG") || eq4(data, sbody + 16, b"mjpg") {
+                                        tr.codec_id = "V_MJPEG"
+                                    }
+                                } else if tr.kind == 2 && ssz_c >= 16 {
+                                    let tag = std.bytes.load_u16_le(data, sbody)
+                                    tr.channels = std.bytes.load_u16_le(data, sbody + 2).to_u32()
+                                    tr.sample_rate = std.bytes.load_u32_le(data, sbody + 4).to_f64()
+                                    tr.bit_depth = std.bytes.load_u16_le(data, sbody + 14).to_u32()
+                                    tr.codec_id = match tag {
+                                        0x0001 => "A_PCM/INT/LIT",
+                                        0x0003 => "A_PCM/FLOAT/IEEE",
+                                        0x0055 => "A_MPEG/L3",
+                                        0x00FF => "A_AAC",
+                                        0x2000 => "A_AC3",
+                                        _ => "",
+                                    }
+                                    if tag == 0x00FF && ssz_c > 18 {
+                                        let ex = std.bytes.load_u16_le(data, sbody + 16).to_u64()
+                                        if 18 + ex <= ssz_c {
+                                            for k in (sbody + 18)..(sbody + 18 + ex) { tr.codec_private.push(data[k]) }
+                                        }
+                                    }
+                                }
+                            }
+                            q = sbody + ssz_c + (ssz_c & 1)
+                        }
+                        if tr.kind != 0 {
+                            d.tracks.push(move tr)
+                            scales.push(if sc > 0 { sc } else { 1 })
+                            rates.push(if rt > 0 { rt } else { 25 })
+                            sample_sizes.push(ssz)
+                        }
+                    }
+                    p = hbody + hsz + (hsz & 1)
+                }
+            } else if eq4(data, body, b"movi") {
+                movi_off = body
+                movi_end = body + csz
+            }
+        } else if eq4(data, pos, b"idx1") {
+            idx1_off = body
+            idx1_len = csz
+        }
+        pos = next
+    }
+
+    if d.tracks.is_empty() || movi_off == 0 { return .None }
+    let stream_pos = Vec.filled<u64>(d.tracks.len(), 0)
+
+    if idx1_len >= 16 {
+        let p = idx1_off
+        let iend = idx1_off + idx1_len
+        // Check if offsets are relative to movi_off or absolute file offsets.
+        let rel_base = movi_off
+        let first_off = std.bytes.load_u32_le(data, p + 8).to_u64()
+        if first_off > movi_off && first_off + 8 <= data.len() && eq4(data, first_off, data[p..(p + 4)]) {
+            rel_base = 0
+        }
+        while p + 16 <= iend {
+            let b0 = data[p]
+            let b1 = data[p + 1]
+            if b0 >= '0' && b0 <= '9' && b1 >= '0' && b1 <= '9' {
+                let sidx = ((b0 - '0') * 10 + (b1 - '0')).to_u64()
+                let flags = std.bytes.load_u32_le(data, p + 4)
+                let coff = rel_base + std.bytes.load_u32_le(data, p + 8).to_u64() + 8
+                let clen = std.bytes.load_u32_le(data, p + 12).to_u64()
+                if sidx < d.tracks.len() && coff + clen <= data.len() && clen > 0 {
+                    let cur = stream_pos[sidx]
+                    let pts_ns = (cur * scales[sidx] * 1000000000 / rates[sidx]).to_i64()
+                    let adv = if sample_sizes[sidx] > 0 { clen / sample_sizes[sidx] } else { 1 }
+                    stream_pos[sidx] = cur + (if adv > 0 { adv } else { 1 })
+                    if pts_ns > d.duration_ns { d.duration_ns = pts_ns }
+                    d.chunks.push(AviChunk {
+                        stream_idx: sidx.to_u32(), offset: coff, length: clen,
+                        pts_ns, keyframe: (flags & 0x10) != 0,
+                    })
+                }
+            }
+            p += 16
+        }
+    } else {
+        // Fallback: walk movi chunks directly.
+        let p = movi_off + 4
+        while p + 8 <= movi_end {
+            let clen = std.bytes.load_u32_le(data, p + 4).to_u64()
+            let cbody = p + 8
+            if cbody + clen > movi_end { break }
+            let b0 = data[p]
+            let b1 = data[p + 1]
+            if b0 >= '0' && b0 <= '9' && b1 >= '0' && b1 <= '9' && clen > 0 {
+                let sidx = ((b0 - '0') * 10 + (b1 - '0')).to_u64()
+                if sidx < d.tracks.len() {
+                    let cur = stream_pos[sidx]
+                    let pts_ns = (cur * scales[sidx] * 1000000000 / rates[sidx]).to_i64()
+                    let adv = if sample_sizes[sidx] > 0 { clen / sample_sizes[sidx] } else { 1 }
+                    stream_pos[sidx] = cur + (if adv > 0 { adv } else { 1 })
+                    if pts_ns > d.duration_ns { d.duration_ns = pts_ns }
+                    d.chunks.push(AviChunk {
+                        stream_idx: sidx.to_u32(), offset: cbody, length: clen,
+                        pts_ns, keyframe: true,
+                    })
+                }
+            }
+            p = cbody + clen + (clen & 1)
+        }
+    }
+
+    // Extract avcC/hvcC from first H.264/HEVC video chunk if Annex-B.
+    for si in 0..d.tracks.len() {
+        if d.tracks[si].codec_id == "V_MPEG4/ISO/AVC" && d.tracks[si].codec_private.is_empty() {
+            for ch in d.chunks {
+                if ch.stream_idx.to_u64() != si { continue }
+                let slice = data[ch.offset..(ch.offset + ch.length)]
+                let nals = split_annexb_nals(slice)
+                let sps: Vec<u8> = []
+                let pps: Vec<u8> = []
+                for pair in nals {
+                    if pair.1 == 0 { continue }
+                    let nt = slice[pair.0] & 0x1F
+                    if nt == 7 && sps.is_empty() { for k in pair.0..(pair.0 + pair.1) { sps.push(slice[k]) } }
+                    else if nt == 8 && pps.is_empty() { for k in pair.0..(pair.0 + pair.1) { pps.push(slice[k]) } }
+                }
+                if !sps.is_empty() && !pps.is_empty() {
+                    d.tracks[si].codec_private = build_avcc(sps.view_of(), pps.view_of())
+                    break
+                }
+            }
+        }
+    }
+    if d.chunks.is_empty() { return .None }
+    .Some(move d)
+}
+
+priv fn avi_next(mut d: AviDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u8>) -> bool {
+    if d.cursor >= d.chunks.len() { return false }
+    let ch = d.chunks[d.cursor]
+    d.cursor += 1
+    let si = ch.stream_idx.to_u64()
+    pkt.track_num = d.tracks[si].number
+    pkt.pts_ns = ch.pts_ns
+    pkt.duration_ns = d.tracks[si].default_duration_ns.to_i64()
+    pkt.flags = if ch.keyframe { 1 } else { 0 }
+    if d.tracks[si].codec_id == "V_MPEG4/ISO/AVC" || d.tracks[si].codec_id == "V_MPEGH/ISO/HEVC" {
+        let slice = data[ch.offset..(ch.offset + ch.length)]
+        if find_start_code(slice, 0).is_some() {
+            let (avcc, key) = annexb_to_avcc(slice, d.tracks[si].codec_id == "V_MPEGH/ISO/HEVC")
+            pkt.offset = 0
+            pkt.length = avcc.len()
+            if key { pkt.flags = 1 }
+            buf = move avcc
+            return true
+        }
+    }
+    pkt.offset = ch.offset
+    pkt.length = ch.length
+    true
+}
+
+priv fn avi_seek(mut d: AviDemuxer, target_ns: i64) -> i64 {
+    if target_ns <= 0 || d.chunks.is_empty() { d.cursor = 0; return 0 }
+    let best: u64 = 0
+    for i in 0..d.chunks.len() {
+        let ch = d.chunks[i]
+        if ch.pts_ns > target_ns { break }
+        if ch.keyframe && d.tracks[ch.stream_idx.to_u64()].kind == 1 { best = i }
+    }
+    d.cursor = best
+    d.chunks[best].pts_ns
+}
+
+// ---------- FLV (.flv) Demuxer ----------
+
+@derive(Copy)
+priv struct FlvPacketRec {
+    track_num: u64 = 0
+    offset: u64 = 0
+    length: u64 = 0
+    pts_ns: i64 = 0
+    keyframe: bool = false
+}
+
+priv struct FlvDemuxer {
+    tracks: Vec<TrackDesc> = []
+    packets: Vec<FlvPacketRec> = []
+    duration_ns: i64 = 0
+    cursor: u64 = 0
+}
+
+priv fn flv_open(data: [u8]) -> Option<FlvDemuxer> {
+    if data.len() < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V' || data[3] != 1 { return .None }
+    let data_off = read_be_u64(data, 5, 4)
+    if data_off + 4 > data.len() { return .None }
+
+    let d = FlvDemuxer {}
+    let v_track = TrackDesc { number: 1, kind: 1, width: 0, height: 0 }
+    let a_track = TrackDesc { number: 2, kind: 2, sample_rate: 44100.0, channels: 2 }
+    let has_v = false
+    let has_a = false
+
+    let pos = data_off + 4 // skip PreviousTagSize0
+    while pos + 11 <= data.len() {
+        let tag_type = data[pos]
+        let dsz = read_be_u64(data, pos + 1, 3)
+        let ts_lo = read_be_u64(data, pos + 4, 3)
+        let ts_hi = data[pos + 7].to_u64()
+        let ts_ms = ((ts_hi << 24) | ts_lo).to_i64()
+        let body = pos + 11
+        if body + dsz > data.len() { break }
+
+        if tag_type == 9 && dsz >= 5 {
+            let b0 = data[body]
+            let frame_type = (b0 >> 4) & 0x0F
+            let codec_id = b0 & 0x0F
+            if codec_id == 7 { // AVC
+                has_v = true
+                v_track.codec_id = "V_MPEG4/ISO/AVC"
+                let ptype = data[body + 1]
+                let cts_u = read_be_u64(data, body + 2, 3)
+                let cts = if cts_u >= 0x800000 { cts_u.to_i64() - 0x1000000 } else { cts_u.to_i64() }
+                if ptype == 0 && v_track.codec_private.is_empty() {
+                    for k in (body + 5)..(body + dsz) { v_track.codec_private.push(data[k]) }
+                } else if ptype == 1 && dsz > 5 {
+                    let pts = (ts_ms + cts) * 1000000
+                    if pts > d.duration_ns { d.duration_ns = pts }
+                    d.packets.push(FlvPacketRec {
+                        track_num: 1, offset: body + 5, length: dsz - 5, pts_ns: pts, keyframe: frame_type == 1,
+                    })
+                }
+            }
+        } else if tag_type == 8 && dsz >= 2 {
+            let b0 = data[body]
+            let fmt = (b0 >> 4) & 0x0F
+            let sr_code = (b0 >> 2) & 3
+            let sr = match sr_code { 0 => 5512.0, 1 => 11025.0, 2 => 22050.0, _ => 44100.0 }
+            let ch: u32 = if (b0 & 1) != 0 { 2 } else { 1 }
+            if fmt == 10 { // AAC
+                has_a = true
+                a_track.codec_id = "A_AAC"
+                a_track.channels = ch
+                let ptype = data[body + 1]
+                if ptype == 0 && a_track.codec_private.is_empty() {
+                    for k in (body + 2)..(body + dsz) { a_track.codec_private.push(data[k]) }
+                    if a_track.codec_private.len() >= 2 {
+                        let fidx = ((a_track.codec_private[0] & 7) << 1) | ((a_track.codec_private[1] >> 7) & 1)
+                        let ach = (a_track.codec_private[1] >> 3) & 0x0F
+                        a_track.sample_rate = adts_sample_rate(fidx)
+                        if ach > 0 { a_track.channels = ach.to_u32() }
+                    }
+                } else if ptype == 1 && dsz > 2 {
+                    let pts = ts_ms * 1000000
+                    if pts > d.duration_ns { d.duration_ns = pts }
+                    d.packets.push(FlvPacketRec {
+                        track_num: 2, offset: body + 2, length: dsz - 2, pts_ns: pts, keyframe: true,
+                    })
+                }
+            } else if fmt == 2 { // MP3
+                has_a = true
+                a_track.codec_id = "A_MPEG/L3"
+                a_track.sample_rate = sr
+                a_track.channels = ch
+                let pts = ts_ms * 1000000
+                if pts > d.duration_ns { d.duration_ns = pts }
+                d.packets.push(FlvPacketRec {
+                    track_num: 2, offset: body + 1, length: dsz - 1, pts_ns: pts, keyframe: true,
+                })
+            }
+        }
+        pos = body + dsz + 4 // skip PreviousTagSize
+    }
+    if has_v { d.tracks.push(move v_track) }
+    if has_a { d.tracks.push(move a_track) }
+    if d.tracks.is_empty() || d.packets.is_empty() { return .None }
+    .Some(move d)
+}
+
+priv fn flv_next(mut d: FlvDemuxer, mut pkt: MkvPacket) -> bool {
+    if d.cursor >= d.packets.len() { return false }
+    let r = d.packets[d.cursor]
+    d.cursor += 1
+    pkt.track_num = r.track_num
+    pkt.pts_ns = r.pts_ns
+    pkt.duration_ns = 0
+    pkt.offset = r.offset
+    pkt.length = r.length
+    pkt.flags = if r.keyframe { 1 } else { 0 }
+    true
+}
+
+priv fn flv_seek(mut d: FlvDemuxer, target_ns: i64) -> i64 {
+    if target_ns <= 0 || d.packets.is_empty() { d.cursor = 0; return 0 }
+    let best: u64 = 0
+    for i in 0..d.packets.len() {
+        let r = d.packets[i]
+        if r.pts_ns > target_ns { break }
+        if r.keyframe && r.track_num == 1 { best = i }
+    }
+    d.cursor = best
+    d.packets[best].pts_ns
+}
+
+// ---------- Ogg (.ogg / .opus / .oga) Demuxer ----------
+
+@derive(Copy)
+priv struct OggPage {
+    offset: u64 = 0
+    granule: i64 = 0
+    page_end: u64 = 0
+}
+
+priv struct OggDemuxer {
+    tracks: Vec<TrackDesc> = []
+    pages: Vec<OggPage> = []
+    sample_rate: f64 = 48000.0
+    pre_skip: u64 = 0
+    duration_ns: i64 = 0
+    page_idx: u64 = 0
+    seg_idx: u64 = 0
+    seg_off: u64 = 0
+    cur_pkt: Vec<u8> = []
+    cur_granule: i64 = 0
+}
+
+priv fn ogg_read_page_packets(data: [u8], page_off: u64, mut accum: Vec<u8>, mut out: Vec<Vec<u8>>) -> Option<(u64, i64)> {
+    if page_off + 27 > data.len() || !eq4(data, page_off, b"OggS") { return .None }
+    let gran = std.bytes.load_u64_le(data, page_off + 6).to_i64()
+    let nseg = data[page_off + 26].to_u64()
+    let body = page_off + 27 + nseg
+    if body > data.len() { return .None }
+    let off = body
+    for s in 0..nseg {
+        let l = data[page_off + 27 + s].to_u64()
+        if off + l > data.len() { return .None }
+        for k in off..(off + l) { accum.push(data[k]) }
+        off += l
+        if l < 255 {
+            out.push(std.mem.take(mut accum))
+        }
+    }
+    .Some((off, gran))
+}
+
+priv fn ogg_open(data: [u8]) -> Option<OggDemuxer> {
+    if data.len() < 32 || !eq4(data, 0, b"OggS") { return .None }
+    let d = OggDemuxer {}
+    let pos: u64 = 0
+    let last_gran: i64 = 0
+    while pos + 27 <= data.len() && eq4(data, pos, b"OggS") {
+        let gran = std.bytes.load_u64_le(data, pos + 6).to_i64()
+        let nseg = data[pos + 26].to_u64()
+        if pos + 27 + nseg > data.len() { break }
+        let body_len: u64 = 0
+        for s in 0..nseg { body_len += data[pos + 27 + s].to_u64() }
+        let end = pos + 27 + nseg + body_len
+        if end > data.len() { break }
+        d.pages.push(OggPage { offset: pos, granule: gran, page_end: end })
+        if gran > last_gran { last_gran = gran }
+        pos = end
+    }
+    if d.pages.is_empty() { return .None }
+
+    // Parse BOS header packets from first pages.
+    let hdr_pkts: Vec<Vec<u8>> = []
+    let acc: Vec<u8> = []
+    let audio_page_start: u64 = 0
+    for pi in 0..std.num.min(d.pages.len(), 6) {
+        let _ = ogg_read_page_packets(data, d.pages[pi].offset, mut acc, mut hdr_pkts)
+        if !hdr_pkts.is_empty() {
+            let first = hdr_pkts[0].view_of()
+            if first.len() >= 19 && eq4(first, 0, b"Opus") && eq4(first, 4, b"Head") {
+                if hdr_pkts.len() >= 2 { audio_page_start = pi + 1; break }
+            } else if first.len() >= 28 && first[0] == 1 && eq4(first, 1, b"vorb") {
+                if hdr_pkts.len() >= 3 { audio_page_start = pi + 1; break }
+            } else if first.len() >= 42 && first[0] == 0x7F && eq4(first, 1, b"FLAC") {
+                audio_page_start = pi + 1
+                break
+            } else {
+                return .None
+            }
+        }
+    }
+    if hdr_pkts.is_empty() { return .None }
+    let bos = hdr_pkts[0].view_of()
+    let tr = TrackDesc { number: 1, kind: 2, is_default: true }
+    if bos.len() >= 19 && eq4(bos, 0, b"Opus") && eq4(bos, 4, b"Head") {
+        tr.codec_id = "A_OPUS"
+        tr.channels = if bos[9] > 0 { bos[9].to_u32() } else { 2 }
+        tr.sample_rate = 48000.0
+        d.sample_rate = 48000.0
+        d.pre_skip = std.bytes.load_u16_le(bos, 10).to_u64()
+        tr.codec_delay_ns = d.pre_skip * 1000000000 / 48000
+        for k in 0..bos.len() { tr.codec_private.push(bos[k]) }
+    } else if bos.len() >= 28 && bos[0] == 1 && eq4(bos, 1, b"vorb") && hdr_pkts.len() >= 3 {
+        tr.codec_id = "A_VORBIS"
+        tr.channels = if bos[11] > 0 { bos[11].to_u32() } else { 2 }
+        let sr = std.bytes.load_u32_le(bos, 12).to_f64()
+        tr.sample_rate = if sr > 0.0 { sr } else { 44100.0 }
+        d.sample_rate = tr.sample_rate
+        // Pack 3 Vorbis headers in Xiph-lacing CodecPrivate format (matching Matroska A_VORBIS).
+        let xiph = std.bytes.Bytes.new()
+        xiph.push_byte(2)
+        for hi in 0..2 {
+            let rem = hdr_pkts[hi].len()
+            while rem >= 255 { xiph.push_byte(255); rem -= 255 }
+            xiph.push_byte(rem.to_u8())
+        }
+        for hi in 0..3 { xiph.push_bytes(hdr_pkts[hi].view_of()) }
+        tr.codec_private = std.bytes.Bytes.into_vec(move xiph)
+    } else if bos.len() >= 51 && bos[0] == 0x7F && eq4(bos, 1, b"FLAC") {
+        tr.codec_id = "A_FLAC"
+        // Metadata block starts after 9-byte OggFLAC mapping header + 4-byte "fLaC"
+        for k in 13..bos.len() { tr.codec_private.push(bos[k]) }
+        if bos.len() >= 31 {
+            let sr = (bos[27].to_u32() << 12) | (bos[28].to_u32() << 4) | ((bos[29] >> 4).to_u32())
+            let ch = ((bos[29] >> 1) & 7).to_u32() + 1
+            tr.sample_rate = if sr > 0 { sr.to_f64() } else { 44100.0 }
+            tr.channels = ch
+            d.sample_rate = tr.sample_rate
+        }
+    } else {
+        return .None
+    }
+
+    if last_gran > d.pre_skip.to_i64() && d.sample_rate > 0.0 {
+        d.duration_ns = std.f64.round((last_gran - d.pre_skip.to_i64()).to_f64() * 1e9 / d.sample_rate).to_i64()
+    }
+    d.tracks.push(move tr)
+    d.page_idx = audio_page_start
+    if d.page_idx < d.pages.len() {
+        let p = d.pages[d.page_idx].offset
+        d.seg_off = p + 27 + data[p + 26].to_u64()
+    }
+    .Some(move d)
+}
+
+priv fn ogg_next(mut d: OggDemuxer, data: [u8], mut pkt: MkvPacket, mut buf: Vec<u8>) -> bool {
+    while d.page_idx < d.pages.len() {
+        let pg = d.pages[d.page_idx]
+        let nseg = data[pg.offset + 26].to_u64()
+        while d.seg_idx < nseg {
+            let l = data[pg.offset + 27 + d.seg_idx].to_u64()
+            d.seg_idx += 1
+            for k in d.seg_off..(d.seg_off + l) { d.cur_pkt.push(data[k]) }
+            d.seg_off += l
+            if l < 255 {
+                let out = std.mem.take(mut d.cur_pkt)
+                let pts_ns = if d.sample_rate > 0.0 {
+                    let g = if d.cur_granule > d.pre_skip.to_i64() { d.cur_granule - d.pre_skip.to_i64() } else { 0 }
+                    std.f64.round(g.to_f64() * 1e9 / d.sample_rate).to_i64()
+                } else { 0 }
+                // Advance granule estimate for Opus (960 samples = 20ms) or FLAC/Vorbis
+                let step: i64 = if d.tracks[0].codec_id == "A_OPUS" { 960 } else { 1024 }
+                d.cur_granule += step
+                pkt.track_num = 1
+                pkt.pts_ns = pts_ns
+                pkt.duration_ns = if d.sample_rate > 0.0 { std.f64.round(step.to_f64() * 1e9 / d.sample_rate).to_i64() } else { 0 }
+                pkt.offset = 0
+                pkt.length = out.len()
+                pkt.flags = 1
+                buf = move out
+                return true
+            }
+        }
+        if pg.granule > d.cur_granule { d.cur_granule = pg.granule }
+        d.page_idx += 1
+        d.seg_idx = 0
+        if d.page_idx < d.pages.len() {
+            let np = d.pages[d.page_idx].offset
+            d.seg_off = np + 27 + data[np + 26].to_u64()
+        }
+    }
+    false
+}
+
+priv fn ogg_seek(mut d: OggDemuxer, data: [u8], target_ns: i64) -> i64 {
+    d.cur_pkt.clear()
+    d.seg_idx = 0
+    let target_gran = if d.sample_rate > 0.0 && target_ns > 0 {
+        std.f64.round(target_ns.to_f64() * d.sample_rate / 1e9).to_i64() + d.pre_skip.to_i64()
+    } else { 0 }
+    let best: u64 = if d.pages.len() > 2 { 2 } else { 0 }
+    for i in best..d.pages.len() {
+        if d.pages[i].granule > target_gran { break }
+        best = i
+    }
+    d.page_idx = best
+    d.cur_granule = if best > 0 { d.pages[best - 1].granule } else { 0 }
+    if best < d.pages.len() {
+        let np = d.pages[best].offset
+        d.seg_off = np + 27 + data[np + 26].to_u64()
+    }
+    if d.sample_rate > 0.0 && d.cur_granule > d.pre_skip.to_i64() {
+        std.f64.round((d.cur_granule - d.pre_skip.to_i64()).to_f64() * 1e9 / d.sample_rate).to_i64()
+    } else { 0 }
+}
+
+// ---------- Unified MediaDemuxer Facade ----------
+
+priv enum MediaDemuxer {
+    Mkv(MkvDemuxer)
+    Ts(TsDemuxer)
+    Avi(AviDemuxer)
+    Flv(FlvDemuxer)
+    Ogg(OggDemuxer)
+}
+
+priv fn media_open(data: [u8]) -> Option<MediaDemuxer> {
+    if data.len() >= 4 && data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
+        let .Some(m) = mkv_open(data) else { return .None }
+        return .Some(.Mkv(move m))
+    }
+    if data.len() >= 12 && eq4(data, 0, b"RIFF") && eq4(data, 8, b"AVI ") {
+        let .Some(a) = avi_open(data) else { return .None }
+        return .Some(.Avi(move a))
+    }
+    if data.len() >= 13 && data[0] == 'F' && data[1] == 'L' && data[2] == 'V' && data[3] == 1 {
+        let .Some(f) = flv_open(data) else { return .None }
+        return .Some(.Flv(move f))
+    }
+    if data.len() >= 32 && eq4(data, 0, b"OggS") {
+        let .Some(o) = ogg_open(data) else { return .None }
+        return .Some(.Ogg(move o))
+    }
+    if detect_ts_stride(data).is_some() {
+        let .Some(t) = ts_open(data) else { return .None }
+        return .Some(.Ts(move t))
+    }
+    .None
+}
+
+priv fn encode_track_desc(mut out: std.bytes.Bytes, t: TrackDesc) {
+    out.push_u64_le(t.number)
+    out.push_byte(t.kind)
+    out.push_byte(if t.is_default { 1 } else { 0 })
+    out.push_u16_le(0)
+    out.push_u32_le(t.width)
+    out.push_u32_le(t.height)
+    out.push_u32_le(t.display_width)
+    out.push_u32_le(t.display_height)
+    out.push_u32_le(t.channels)
+    out.push_u32_le(t.bit_depth)
+    out.push_u64_le(t.sample_rate.to_bits())
+    out.push_u64_le(t.codec_delay_ns)
+    out.push_u64_le(t.default_duration_ns)
+    out.push_u32_le(t.color_primaries)
+    out.push_u32_le(t.color_transfer)
+    out.push_u32_le(t.color_matrix)
+    out.push_u32_le(t.color_range)
+    out.push_u32_le(t.codec_private.len().to_u32())
+    out.push_bytes(t.codec_private.view_of())
+    push_lp_str(mut out, t.codec_id)
+    push_lp_str(mut out, t.language)
+    push_lp_str(mut out, t.name)
+}
+
+priv fn encode_media_info(m: MediaDemuxer, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    match m {
+        .Mkv(d) => {
+            out.push_u64_le(d.duration_ns.to_u64())
+            out.push_u32_le(d.tracks.len().to_u32())
+            out.push_u32_le(d.chapters.len().to_u32())
+            for t in d.tracks {
+                let cp: Vec<u8> = []
+                if t.codec_private_len > 0 && t.codec_private_off + t.codec_private_len <= data.len() {
+                    for k in t.codec_private_off..(t.codec_private_off + t.codec_private_len) { cp.push(data[k]) }
+                }
+                encode_track_desc(mut out, TrackDesc {
+                    number: t.number, kind: t.kind, is_default: t.is_default,
+                    codec_id: t.codec_id.clone(), language: t.language.clone(), name: t.name.clone(),
+                    codec_private: move cp, default_duration_ns: t.default_duration_ns,
+                    codec_delay_ns: t.codec_delay_ns, width: t.width, height: t.height,
+                    display_width: t.display_width, display_height: t.display_height,
+                    sample_rate: t.sample_rate, channels: t.channels, bit_depth: t.bit_depth,
+                    color_primaries: t.color_primaries, color_transfer: t.color_transfer,
+                    color_matrix: t.color_matrix, color_range: t.color_range,
+                })
+            }
+            for ch in d.chapters {
+                out.push_u64_le(ch.start_ns.to_u64())
+                push_lp_str(mut out, ch.title)
+            }
+        },
+        .Ts(d) => {
+            out.push_u64_le(d.duration_ns.to_u64())
+            out.push_u32_le(d.tracks.len().to_u32())
+            out.push_u32_le(0)
+            for t in d.tracks { encode_track_desc(mut out, t) }
+        },
+        .Avi(d) => {
+            out.push_u64_le(d.duration_ns.to_u64())
+            out.push_u32_le(d.tracks.len().to_u32())
+            out.push_u32_le(0)
+            for t in d.tracks { encode_track_desc(mut out, t) }
+        },
+        .Flv(d) => {
+            out.push_u64_le(d.duration_ns.to_u64())
+            out.push_u32_le(d.tracks.len().to_u32())
+            out.push_u32_le(0)
+            for t in d.tracks { encode_track_desc(mut out, t) }
+        },
+        .Ogg(d) => {
+            out.push_u64_le(d.duration_ns.to_u64())
+            out.push_u32_le(d.tracks.len().to_u32())
+            out.push_u32_le(0)
+            for t in d.tracks { encode_track_desc(mut out, t) }
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@export("redroom_media_open")
+pub fn media_open_ffi(data: [u8]) -> u64 {
+    let .Some(m) = media_open(data) else { return 0 }
+    let .Ok(handle) = std.hot.try_box_new(move m) else { return 0 }
+    handle
+}
+
+@export("redroom_media_info")
+pub fn media_info_ffi(handle: u64, data: [u8], mut out: [u8]) -> u64 {
+    let .Some(m) = std.hot.try_box_take<MediaDemuxer>(handle) else { return 0 }
+    let packed = encode_media_info(m, data)
+    let _ = std.hot.try_box_put(handle, move m)
+    if packed.len() <= out.len() {
+        for i in 0..packed.len() { out[i] = packed[i] }
+    }
+    packed.len()
+}
+
+// Reads next packet. If pkt.offset == 0 and pkt.length > 0, payload bytes were copied into `scratch`
+// (up to scratch.len(), or re-read if needed). Otherwise payload is zero-copy at data[pkt.offset..+length].
+@export("redroom_media_next")
+pub fn media_next_ffi(handle: u64, data: [u8], mut pkt: MkvPacket, mut scratch: [u8]) -> bool {
+    let .Some(m) = std.hot.try_box_take<MediaDemuxer>(handle) else { return false }
+    let buf: Vec<u8> = []
+    let ok = false
+    let next_m = match move m {
+        .Mkv(d) => { ok = mkv_next(mut d, data, mut pkt); MediaDemuxer.Mkv(move d) },
+        .Ts(d) => { ok = ts_next(mut d, data, mut pkt, mut buf); MediaDemuxer.Ts(move d) },
+        .Avi(d) => { ok = avi_next(mut d, data, mut pkt, mut buf); MediaDemuxer.Avi(move d) },
+        .Flv(d) => { ok = flv_next(mut d, mut pkt); MediaDemuxer.Flv(move d) },
+        .Ogg(d) => { ok = ogg_next(mut d, data, mut pkt, mut buf); MediaDemuxer.Ogg(move d) },
+    }
+    let _ = std.hot.try_box_put(handle, move next_m)
+    if ok && !buf.is_empty() {
+        let n = std.num.min(buf.len(), scratch.len())
+        for i in 0..n { scratch[i] = buf[i] }
+        pkt.offset = 0
+        pkt.length = n
+    }
+    ok
+}
+
+@export("redroom_media_seek")
+pub fn media_seek_ffi(handle: u64, data: [u8], target_ns: i64) -> i64 {
+    let .Some(m) = std.hot.try_box_take<MediaDemuxer>(handle) else { return 0 }
+    let landed: i64 = 0
+    let next_m = match move m {
+        .Mkv(d) => { landed = mkv_seek(mut d, data, target_ns); MediaDemuxer.Mkv(move d) },
+        .Ts(d) => { landed = ts_seek(mut d, data, target_ns); MediaDemuxer.Ts(move d) },
+        .Avi(d) => { landed = avi_seek(mut d, target_ns); MediaDemuxer.Avi(move d) },
+        .Flv(d) => { landed = flv_seek(mut d, target_ns); MediaDemuxer.Flv(move d) },
+        .Ogg(d) => { landed = ogg_seek(mut d, data, target_ns); MediaDemuxer.Ogg(move d) },
+    }
+    let _ = std.hot.try_box_put(handle, move next_m)
+    landed
+}
+
+@export("redroom_media_drop")
+pub fn media_drop_ffi(handle: u64) {
+    let _ = std.hot.try_box_drop<MediaDemuxer>(handle)
+}

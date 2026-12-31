@@ -48,6 +48,11 @@ priv struct MkvCue {
     track_num: u64 = 0
 }
 
+priv struct MediaChapter {
+    start_ns: i64 = 0
+    title: str = ""
+}
+
 priv struct MkvDemuxer {
     segment_data_off: u64 = 0
     segment_end: u64 = 0
@@ -56,6 +61,7 @@ priv struct MkvDemuxer {
     duration_ns: i64 = 0
     tracks: Vec<MkvTrack> = []
     cues: Vec<MkvCue> = []
+    chapters: Vec<MediaChapter> = []
     // Streaming cursor inside Segment / current Cluster
     cursor: u64 = 0
     cluster_end: u64 = 0
@@ -116,6 +122,11 @@ priv const ID_BLOCK: u64       = 0xA1
 priv const ID_BLK_DUR: u64     = 0x9B
 priv const ID_REF_BLK: u64     = 0xFB
 priv const ID_CHAPTERS: u64    = 0x1043A770
+priv const ID_EDITION: u64     = 0x45B9
+priv const ID_CHAP_ATOM: u64   = 0xB6
+priv const ID_CHAP_START: u64  = 0x91
+priv const ID_CHAP_DISP: u64   = 0x80
+priv const ID_CHAP_STR: u64    = 0x85
 priv const ID_ATTACHMENTS: u64 = 0x1941A469
 priv const ID_TAGS: u64        = 0x1254C367
 
@@ -358,6 +369,55 @@ priv fn parse_cues(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
     }
 }
 
+priv fn parse_chapters(mut d: MkvDemuxer, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while pos < end {
+        let .Some(id) = read_id(data, mut pos, end) else { break }
+        let .Some((sz, unk)) = read_size(data, mut pos, end) else { break }
+        let elem_end = if unk || pos + sz > end { end } else { pos + sz }
+        if id == ID_EDITION {
+            let p = pos
+            while p < elem_end {
+                let .Some(eid) = read_id(data, mut p, elem_end) else { break }
+                let .Some((esz, eunk)) = read_size(data, mut p, elem_end) else { break }
+                let aend = if eunk || p + esz > elem_end { elem_end } else { p + esz }
+                if eid == ID_CHAP_ATOM {
+                    let q = p
+                    let cstart: i64 = 0
+                    let has_start = false
+                    let title = ""
+                    while q < aend {
+                        let .Some(aid) = read_id(data, mut q, aend) else { break }
+                        let .Some((asz, aunk)) = read_size(data, mut q, aend) else { break }
+                        let fend = if aunk || q + asz > aend { aend } else { q + asz }
+                        if aid == ID_CHAP_START {
+                            cstart = read_be_u64(data, q, fend - q).to_i64()
+                            has_start = true
+                        } else if aid == ID_CHAP_DISP && title.is_empty() {
+                            let r = q
+                            while r < fend {
+                                let .Some(did) = read_id(data, mut r, fend) else { break }
+                                let .Some((dsz, dunk)) = read_size(data, mut r, fend) else { break }
+                                let dend = if dunk || r + dsz > fend { fend } else { r + dsz }
+                                if did == ID_CHAP_STR { title = read_utf8_trim(data, r, dend - r); break }
+                                r = dend
+                            }
+                        }
+                        q = fend
+                    }
+                    if has_start {
+                        if title.is_empty() { title = "Chapter ${d.chapters.len() + 1}" }
+                        d.chapters.push(MediaChapter { start_ns: cstart, title })
+                    }
+                }
+                p = aend
+            }
+            break // use first edition
+        }
+        pos = elem_end
+    }
+}
+
 priv fn parse_seek_head(data: [u8], start: u64, end: u64, mut targets: Vec<(u64, u64)>) {
     let pos = start
     while pos < end {
@@ -415,6 +475,7 @@ priv fn mkv_open(data: [u8]) -> Option<MkvDemuxer> {
     let saw_info = false
     let saw_tracks = false
     let saw_cues = false
+    let saw_chapters = false
 
     let scan = seg_data
     while scan < seg_end {
@@ -430,17 +491,19 @@ priv fn mkv_open(data: [u8]) -> Option<MkvDemuxer> {
         else if id == ID_INFO { parse_info(mut d, data, scan, elem_end); saw_info = true }
         else if id == ID_TRACKS { parse_tracks(mut d, data, scan, elem_end); saw_tracks = true }
         else if id == ID_CUES { parse_cues(mut d, data, scan, elem_end); saw_cues = true }
+        else if id == ID_CHAPTERS { parse_chapters(mut d, data, scan, elem_end); saw_chapters = true }
         scan = elem_end
     }
 
-    // Follow SeekHead entries to jump directly to Info, Tracks, or Cues at EOF.
+    // Follow SeekHead entries to jump directly to Info, Tracks, Cues, or Chapters at EOF.
     for entry in seek_targets {
         let target_id = entry.0
         let abs_off = seg_data + entry.1
         if abs_off >= seg_end { continue }
         let need = (target_id == ID_INFO && !saw_info) ||
                    (target_id == ID_TRACKS && !saw_tracks) ||
-                   (target_id == ID_CUES && !saw_cues)
+                   (target_id == ID_CUES && !saw_cues) ||
+                   (target_id == ID_CHAPTERS && !saw_chapters)
         if !need { continue }
         let p = abs_off
         let .Some(id) = read_id(data, mut p, seg_end) else { continue }
@@ -450,6 +513,7 @@ priv fn mkv_open(data: [u8]) -> Option<MkvDemuxer> {
         if id == ID_INFO { parse_info(mut d, data, p, eend); saw_info = true }
         else if id == ID_TRACKS { parse_tracks(mut d, data, p, eend); saw_tracks = true }
         else if id == ID_CUES { parse_cues(mut d, data, p, eend); saw_cues = true }
+        else if id == ID_CHAPTERS { parse_chapters(mut d, data, p, eend); saw_chapters = true }
     }
 
     if d.tracks.is_empty() || d.first_cluster_off == 0 { return .None }

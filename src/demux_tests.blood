@@ -1,0 +1,92 @@
+namespace redroom
+
+test "annexb to avcc converts start codes and extracts sps/pps" {
+    let annexb = b"\x00\x00\x00\x01\x67\x42\x00\x1E\x00\x00\x00\x01\x68\xCE\x06\xE2\x00\x00\x01\x65\x88\x84"
+    let nals = split_annexb_nals(annexb)
+    assert nals.len() == 3
+    let avcc = build_avcc(annexb[nals[0].0..(nals[0].0 + nals[0].1)], annexb[nals[1].0..(nals[1].0 + nals[1].1)])
+    assert avcc.len() > 10 && avcc[0] == 1 && avcc[1] == 0x42
+    let (frame, key) = annexb_to_avcc(annexb, false)
+    assert key && frame.len() == 7 // 4-byte len + 3-byte IDR NALU
+    assert frame[3] == 3 && frame[4] == 0x65
+}
+
+test "flv demuxer parses AVC and AAC tags and seeks cleanly" {
+    let b = std.bytes.Bytes.new()
+    // Header: FLV, v1, flags=5 (video+audio), headerLen=9, prevTagSize0=0
+    b.push_bytes(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00")
+    // Video tag 0: AVC sequence header (avcC = 01 42 00 1E)
+    b.push_byte(9); b.push_bytes(b"\x00\x00\x09"); b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+    b.push_bytes(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1E")
+    b.push_bytes(b"\x00\x00\x00\x14")
+    // Video tag 1: keyframe at t=0ms ("DATA")
+    b.push_byte(9); b.push_bytes(b"\x00\x00\x09"); b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+    b.push_bytes(b"\x17\x01\x00\x00\x00DATA")
+    b.push_bytes(b"\x00\x00\x00\x14")
+    // Audio tag: AAC config (48kHz stereo = 0x11 0x90)
+    b.push_byte(8); b.push_bytes(b"\x00\x00\x04"); b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+    b.push_bytes(b"\xAF\x00\x11\x90")
+    b.push_bytes(b"\x00\x00\x00\x0F")
+    // Audio tag: raw frame at t=500ms ("AU")
+    b.push_byte(8); b.push_bytes(b"\x00\x00\x04"); b.push_bytes(b"\x00\x01\xF4\x00\x00\x00\x00")
+    b.push_bytes(b"\xAF\x01AU")
+    b.push_bytes(b"\x00\x00\x00\x0F")
+
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let .Some(d) = flv_open(raw.view_of()) else { assert false; return }
+    assert d.tracks.len() == 2
+    assert d.tracks[0].codec_id == "V_MPEG4/ISO/AVC" && d.tracks[0].codec_private.len() == 4
+    assert d.tracks[1].codec_id == "A_AAC" && d.tracks[1].sample_rate == 48000.0
+    assert d.duration_ns == 500000000
+    let pkt = MkvPacket {}
+    assert flv_next(mut d, mut pkt)
+    assert pkt.track_num == 1 && (pkt.flags & 1) == 1 && raw.view_of()[pkt.offset..(pkt.offset + pkt.length)] == b"DATA"
+    assert flv_next(mut d, mut pkt)
+    assert pkt.track_num == 2 && pkt.pts_ns == 500000000 && raw.view_of()[pkt.offset..(pkt.offset + pkt.length)] == b"AU"
+}
+
+test "ogg demuxer parses OpusHead, computes duration and streams packets" {
+    let b = std.bytes.Bytes.new()
+    // Page 0: BOS OpusHead (19 bytes: "OpusHead", v1, 2ch, pre_skip=312, 48000Hz)
+    b.push_bytes(b"OggS\x00\x02")
+    b.push_u64_le(0); b.push_u32_le(1); b.push_u32_le(0); b.push_u32_le(0)
+    b.push_byte(1); b.push_byte(19)
+    b.push_bytes(b"OpusHead\x01\x02")
+    b.push_u16_le(312); b.push_u32_le(48000); b.push_u16_le(0); b.push_byte(0)
+    // Page 1: OpusTags (16 bytes)
+    b.push_bytes(b"OggS\x00\x00")
+    b.push_u64_le(0); b.push_u32_le(1); b.push_u32_le(1); b.push_u32_le(0)
+    b.push_byte(1); b.push_byte(16)
+    b.push_bytes(b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00")
+    // Page 2: Audio packet ("OPUS", granule=48312 -> 1.0s after pre_skip 312)
+    b.push_bytes(b"OggS\x00\x04")
+    b.push_u64_le(48312); b.push_u32_le(1); b.push_u32_le(2); b.push_u32_le(0)
+    b.push_byte(1); b.push_byte(4)
+    b.push_bytes(b"OPUS")
+
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let .Some(d) = ogg_open(raw.view_of()) else { assert false; return }
+    assert d.tracks.len() == 1 && d.tracks[0].codec_id == "A_OPUS" && d.tracks[0].channels == 2
+    assert d.duration_ns == 1000000000
+    let pkt = MkvPacket {}
+    let buf: Vec<u8> = []
+    assert ogg_next(mut d, raw.view_of(), mut pkt, mut buf)
+    assert buf.view_of() == b"OPUS"
+}
+
+test "mkv parser reads embedded chapters" {
+    let chap = std.bytes.Bytes.new()
+    let disp = std.bytes.Bytes.new()
+    push_elem(mut disp, ID_CHAP_STR, b"Intro")
+    let atom = std.bytes.Bytes.new()
+    push_u8_elem(mut atom, ID_CHAP_START, 0)
+    push_elem(mut atom, ID_CHAP_DISP, disp.view_of())
+    let ed = std.bytes.Bytes.new()
+    push_elem(mut ed, ID_CHAP_ATOM, atom.view_of())
+    push_elem(mut chap, ID_EDITION, ed.view_of())
+
+    let raw = std.bytes.Bytes.into_vec(move chap)
+    let d = MkvDemuxer {}
+    parse_chapters(mut d, raw.view_of(), 0, raw.len())
+    assert d.chapters.len() == 1 && d.chapters[0].title == "Intro" && d.chapters[0].start_ns == 0
+}

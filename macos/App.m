@@ -319,6 +319,8 @@ static NSArray *Files(NSPasteboard *board) {
     NSString *cur = hasPhoto ? target.current : nil;
     BOOL isPhotos = LPIsPhotoURI(cur);
     BOOL isVideo = hasPhoto && LPIsVideoPath(cur);
+    BOOL isAudio = hasPhoto && LPIsAudioPath(cur);
+    BOOL isMedia = isVideo || isAudio || target.pane.canvas.videoHost.playingVideo;
     BOOL inGrid = target.pane.gridVisible;
     BOOL inCompare = target.pane.compareVisible;
 
@@ -329,7 +331,7 @@ static NSArray *Files(NSPasteboard *board) {
         [command isEqual:@"first"] || [command isEqual:@"last"]) return count > 1 && !inCompare;
     if ([command isEqual:@"compare"]) {
         NSUInteger imgs = 0;
-        for (NSString *p in sel) if (!LPIsVideoPath(p)) imgs++;
+        for (NSString *p in sel) if (!LPIsMediaPlaybackPath(p)) imgs++;
         return imgs >= 2 && imgs <= 4;
     }
     if ([command isEqual:@"favorite"]) {
@@ -352,13 +354,20 @@ static NSArray *Files(NSPasteboard *board) {
     }
     if ([command isEqual:@"convert"]) {
         if (!hasPhoto) return NO;
-        if (bulk) { for (NSString *p in sel) if (!LPIsVideoPath(p)) return YES; return NO; }
-        return !isVideo || !LPIsMKVPath(cur);
+        if (bulk) { for (NSString *p in sel) if (!LPIsMediaPlaybackPath(p)) return YES; return NO; }
+        return !isAudio && (!isVideo || !LPIsDemuxedPath(cur));
     }
-    if ([command isEqual:@"ocr"] || [command isEqual:@"copySubject"]) return hasPhoto && !bulk && !isVideo;
-    if ([command isEqual:@"wallpaper"]) return !bulk && LPCanReadDiskFile(cur) && !isVideo && !LPIsSVGPath(cur);
-    if ([command isEqual:@"grabFrame"]) return hasPhoto && !bulk && isVideo && !inGrid;
-    if ([command isEqual:@"trimVideo"]) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsMKVPath(cur) && !inGrid;
+    if ([command isEqual:@"remuxMP4"]) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
+    if ([command isEqual:@"airplayCast"] || [command isEqual:@"abLoop"] ||
+        [command isEqual:@"prevChapter"] || [command isEqual:@"nextChapter"] ||
+        [command isEqual:@"subDelayMinus"] || [command isEqual:@"subDelayPlus"] || [command isEqual:@"subSize"])
+        return target.pane.canvas.videoHost.playingVideo && !inGrid;
+    if ([command isEqual:@"togglePiP"] || [command isEqual:@"videoAspect"] || [command isEqual:@"videoRotate"])
+        return target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly && !inGrid;
+    if ([command isEqual:@"ocr"] || [command isEqual:@"copySubject"]) return hasPhoto && !bulk && !isMedia;
+    if ([command isEqual:@"wallpaper"]) return !bulk && LPCanReadDiskFile(cur) && !isMedia && !LPIsSVGPath(cur);
+    if ([command isEqual:@"grabFrame"]) return !bulk && target.pane.canvas.videoHost.playingVideo && !target.pane.canvas.videoHost.isAudioOnly && !inGrid;
+    if ([command isEqual:@"trimVideo"]) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsDemuxedPath(cur) && !inGrid;
     if ([command isEqual:@"rename"]) {
         if (!bulk) return LPCanModifyDiskFile(cur);
         NSUInteger mod = 0;
@@ -384,11 +393,11 @@ static NSArray *Files(NSPasteboard *board) {
         return NO;
     }
     if ([command isEqual:@"copy"]) return hasPhoto && (isPhotos || LPCanReadDiskFile(cur));
-    if ([command isEqual:@"print"]) return hasPhoto && !bulk && !isVideo;
+    if ([command isEqual:@"print"]) return hasPhoto && !bulk && !isMedia;
     if ([command isEqual:@"zoomIn"] || [command isEqual:@"zoomOut"] || [command isEqual:@"fit"])
-        return hasPhoto && (!isVideo || inGrid || inCompare);
-    if ([command isEqual:@"100"]) return hasPhoto && !isVideo && (!inGrid || inCompare);
-    if ([command isEqual:@"lockZoom"]) return hasPhoto && !isVideo && !inGrid && !inCompare;
+        return hasPhoto && (!isMedia || inGrid || inCompare);
+    if ([command isEqual:@"100"]) return hasPhoto && !isMedia && (!inGrid || inCompare);
+    if ([command isEqual:@"lockZoom"]) return hasPhoto && !isMedia && !inGrid && !inCompare;
     if ([command isEqual:@"grid"]) return hasPhoto;
     if ([command isEqual:@"search"]) return hasPhoto || target.pane.searchVisible;
     return YES;
@@ -430,7 +439,7 @@ void redroom_keep(TEXT(file), TEXT(previous), TEXT(next)) {
 bool redroom_present(TEXT(file), bool full, bool fade) {
     LPHost *target = host;
     NSString *path = STRING(file);
-    if (full && LPIsVideoPath(path)) {
+    if (full && LPIsMediaPlaybackPath(path)) {
         [target.pane.canvas showVideo:path];
         LPImage *thumb = [target.images cached:path full:NO];
         if (thumb && thumb.duration > 0) {

@@ -181,7 +181,7 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         },
         "undo" => undo(mut v),
         "left" | "right" | "flipH" | "flipV" | "trash" | "copy" | "copyPath" | "ocr" | "copySubject" |
-        "stripMeta" | "crop" | "wallpaper" | "convert" | "compare" | "grabFrame" | "trimVideo" |
+        "stripMeta" | "crop" | "wallpaper" | "convert" | "remuxMP4" | "compare" | "grabFrame" | "trimVideo" |
         "reveal" | "share" | "favorite" | "rename" | "copyTo" | "moveTo" | "print" => {
             let paths = decode_paths(data)
             if paths.len() > 1 {
@@ -204,7 +204,10 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
             }
         },
         "zoomIn" | "zoomOut" | "fit" | "25" | "50" | "100" | "200" | "400" |
-        "sidebar" | "fullscreen" | "openPanel" | "newWindow" | "search" | "selectAll" => Mac.action(cmd, ""),
+        "sidebar" | "fullscreen" | "floatTop" | "openPanel" | "openURL" | "newWindow" |
+        "search" | "selectAll" | "airplayCast" | "togglePiP" | "autoPlayNext" |
+        "abLoop" | "videoAspect" | "videoRotate" | "prevChapter" | "nextChapter" |
+        "subDelayMinus" | "subDelayPlus" | "subSize" => Mac.action(cmd, ""),
         _ => {
             if !cmd.starts_with("recent") || cmd.len() != 7 { return false }
             let digit = cmd.byte(6)

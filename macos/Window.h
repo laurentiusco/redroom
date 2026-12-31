@@ -160,3 +160,5 @@ void LPPresentBatchRenameSheet(LPHost *target, NSArray<NSString *> *paths);
 void LPTransferPathsToFolder(LPHost *target, NSArray<NSString *> *paths, BOOL move);
 void LPGrabVideoFrame(LPHost *target, NSString *path);
 void LPPresentTrimVideoSheet(LPHost *target, NSString *path);
+void LPRemuxToMP4(LPHost *target, NSString *path);
+void LPPresentOpenURLSheet(LPHost *target);

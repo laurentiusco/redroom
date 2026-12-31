@@ -22,23 +22,53 @@ int64_t LPCurrentScanGen(LPHost *target) {
     return n ? n.longLongValue : 0;
 }
 
+BOOL LPIsStreamURL(NSString *path) {
+    return [path hasPrefix:@"http://"] || [path hasPrefix:@"https://"];
+}
+
 BOOL LPIsVideoPath(NSString *path) {
     if (!path.length) return NO;
+    if (LPIsStreamURL(path)) return YES;
     if (LPIsPhotoURI(path)) return LPPhotoIsVideo(path);
     NSString *ext = path.pathExtension.lowercaseString;
     if (!ext.length) return NO;
     static NSSet<NSString *> *videoExts;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        videoExts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"mkv", @"webm", @"avi", @"mts", @"m2ts"]];
+        videoExts = [NSSet setWithArray:@[@"mov", @"mp4", @"m4v", @"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv"]];
     });
     return [videoExts containsObject:ext];
 }
 
-BOOL LPIsMKVPath(NSString *path) {
-    if (!path.length || LPIsPhotoURI(path)) return NO;
+BOOL LPIsAudioPath(NSString *path) {
+    if (!path.length || LPIsPhotoURI(path) || LPIsStreamURL(path)) return NO;
     NSString *ext = path.pathExtension.lowercaseString;
-    return [ext isEqualToString:@"mkv"] || [ext isEqualToString:@"webm"];
+    if (!ext.length) return NO;
+    static NSSet<NSString *> *audioExts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        audioExts = [NSSet setWithArray:@[@"mp3", @"m4a", @"flac", @"wav", @"aiff", @"aif", @"aac", @"ogg", @"opus", @"oga", @"caf", @"alac"]];
+    });
+    return [audioExts containsObject:ext];
+}
+
+BOOL LPIsMediaPlaybackPath(NSString *path) {
+    return LPIsVideoPath(path) || LPIsAudioPath(path);
+}
+
+BOOL LPIsDemuxedPath(NSString *path) {
+    if (!path.length || LPIsPhotoURI(path) || LPIsStreamURL(path)) return NO;
+    NSString *ext = path.pathExtension.lowercaseString;
+    static NSSet<NSString *> *demuxExts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        demuxExts = [NSSet setWithArray:@[@"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv", @"ogg", @"opus", @"oga"]];
+    });
+    return [demuxExts containsObject:ext];
+}
+
+BOOL LPIsMKVPath(NSString *path) {
+    return LPIsDemuxedPath(path);
 }
 
 BOOL LPIsSVGPath(NSString *path) {
@@ -141,19 +171,29 @@ static BOOL IsMedia(NSURL *url, NSMutableDictionary<NSString *, NSNumber *> *ext
     NSString *ext = url.pathExtension;
     if (ext.length) {
         NSString *lower = ext.lowercaseString;
-        if ([lower isEqualToString:@"mkv"] || [lower isEqualToString:@"webm"]) return YES;
         NSNumber *cached = extCache[lower];
         if (cached) return cached.boolValue;
+        static NSSet<NSString *> *extraExts;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            extraExts = [NSSet setWithArray:@[@"mkv", @"webm", @"ts", @"m2ts", @"avi", @"flv", @"ogg", @"opus", @"oga", @"flac"]];
+        });
+        if ([extraExts containsObject:lower]) {
+            extCache[lower] = @YES;
+            return YES;
+        }
         UTType *extType = [UTType typeWithFilenameExtension:lower];
         if (extType && !extType.isDynamic) {
-            BOOL ok = [extType conformsToType:UTTypeImage] || [extType conformsToType:UTTypeMovie];
+            BOOL ok = [extType conformsToType:UTTypeImage] || [extType conformsToType:UTTypeMovie] ||
+                      [extType conformsToType:UTTypeAudio];
             extCache[lower] = @(ok);
             return ok;
         }
     }
     UTType *type = nil;
     [url getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
-    if (type) return [type conformsToType:UTTypeImage] || [type conformsToType:UTTypeMovie];
+    if (type) return [type conformsToType:UTTypeImage] || [type conformsToType:UTTypeMovie] ||
+                     [type conformsToType:UTTypeAudio];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
     if (!src) return NO;
     BOOL recognized = CGImageSourceGetType(src) != NULL;
@@ -518,7 +558,7 @@ static bool TransformSVG(NSURL *url, int op) {
 }
 
 BOOL LPCanRotatePath(NSString *path) {
-    if (!LPCanModifyDiskFile(path) || LPIsVideoPath(path)) return NO;
+    if (!LPCanModifyDiskFile(path) || LPIsMediaPlaybackPath(path)) return NO;
     if (![NSFileManager.defaultManager isWritableFileAtPath:path]) return NO;
     NSURL *url = [NSURL fileURLWithPath:path];
     if (LPIsSVGPath(path)) return CanRotateSVG(url);
@@ -538,12 +578,12 @@ BOOL LPCanRotatePath(NSString *path) {
 }
 
 BOOL LPCanCropPath(NSString *path) {
-    if (!path.length || LPIsVideoPath(path) || LPIsSVGPath(path)) return NO;
+    if (!path.length || LPIsMediaPlaybackPath(path) || LPIsSVGPath(path)) return NO;
     return LPIsPhotoURI(path) ? YES : LPCanReadDiskFile(path);
 }
 
 BOOL LPCanStripPath(NSString *path) {
-    if (!LPCanModifyDiskFile(path) || LPIsVideoPath(path) || LPIsSVGPath(path)) return NO;
+    if (!LPCanModifyDiskFile(path) || LPIsMediaPlaybackPath(path) || LPIsSVGPath(path)) return NO;
     if (![NSFileManager.defaultManager isWritableFileAtPath:path]) return NO;
     static CFDictionaryRef opts;
     static NSSet<NSString *> *writableUTIs;

@@ -23,6 +23,14 @@ if command -v ffmpeg >/dev/null 2>&1; then
     -c:v libvpx-vp9 -pix_fmt yuv420p -b:v 200k -c:a libopus "$temp/media/clip.webm"
   ffmpeg -v error -y -f lavfi -i testsrc=duration=1.0:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.0 \
     -c:v hevc_videotoolbox -pix_fmt yuv420p -c:a flac "$temp/media/hevc.mkv" 2>/dev/null || true
+  ffmpeg -v error -y -f lavfi -i testsrc=duration=1.0:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.0 \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac -f mpegts "$temp/media/clip.ts"
+  ffmpeg -v error -y -f lavfi -i testsrc=duration=1.0:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.0 \
+    -c:v mjpeg -pix_fmt yuvj420p -q:v 5 -c:a pcm_s16le "$temp/media/clip.avi"
+  ffmpeg -v error -y -f lavfi -i testsrc=duration=1.0:size=320x180:rate=24 -f lavfi -i sine=frequency=440:duration=1.0 \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac -f flv "$temp/media/clip.flv"
+  ffmpeg -v error -y -f lavfi -i sine=frequency=440:duration=1.0 -c:a libopus "$temp/media/tone.opus"
+  ffmpeg -v error -y -f lavfi -i sine=frequency=440:duration=1.0 -c:a libmp3lame "$temp/media/tone.mp3"
 fi
 blood build --release -o RedroomSmoke
 ./RedroomSmoke "$temp/photos"
