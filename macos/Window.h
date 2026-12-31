@@ -49,6 +49,7 @@ LP_DIRECT_MEMBERS
 - (void)showPaths:(NSArray<NSString *> *)paths images:(LPImages *)images;
 - (void)closeCompare;
 - (void)adjustZoom:(NSString *)command;
+- (BOOL)handleKeyEvent:(NSEvent *)event;
 @end
 
 LP_DIRECT_MEMBERS

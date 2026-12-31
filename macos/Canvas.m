@@ -159,6 +159,7 @@ LP_DIRECT_MEMBERS
     _videoHost.frame = self.bounds;
     _videoHost.hidden = NO;
     [_videoHost openPath:path];
+    if (!LPIsAudioPath(path)) LPZoomLabel(@"Fit");
     LPUpdateToolbarForContext(host);
 }
 

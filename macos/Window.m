@@ -289,7 +289,7 @@ LP_DIRECT_MEMBERS
         };
         _bulkCompare  = makeBulkBtn(@" Compare", @"compare", @"rectangle.split.2x1");
         _bulkConvert  = makeBulkBtn(@" Convert…", @"convert", @"arrow.triangle.2.circlepath");
-        _bulkCompress = makeBulkBtn(@" Compress…", @"compress", @"arrow.down.right.and.arrow.up.left");
+        _bulkCompress = makeBulkBtn(@" Compress…", @"compress", @"doc.zipper");
         _bulkRotate   = makeBulkBtn(@" Rotate", @"right", @"rotate.right");
         _bulkRename  = makeBulkBtn(@" Rename…", @"rename", @"pencil");
         _bulkTrash   = makeBulkBtn(@" Trash", @"trash", @"trash");
@@ -320,7 +320,8 @@ LP_DIRECT_MEMBERS
         if (LPCanModifyDiskFile(p)) { modDisk++; delAny++; }
         else if (LPIsPhotoURI(p) && LPPhotoCanDelete(p)) delAny++;
     }
-    _bulkCompare.hidden = !(imgs >= 2 && imgs <= 4);
+    _bulkCompare.hidden = !((imgs + vids) >= 2 && (imgs + vids) <= 4);
+    _bulkCompare.title = (imgs == 0 && vids >= 2) ? @"Watch Side by Side" : @"Compare";
     _bulkConvert.hidden = (imgs == 0);
     _bulkCompress.hidden = (imgs + vids == 0);
     _bulkRotate.hidden = (rot == 0);
@@ -355,9 +356,9 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)beginCompare:(NSArray<NSString *> *)paths {
-    NSMutableArray<NSString *> *imgs = [NSMutableArray array];
-    for (NSString *p in paths) if (!LPIsVideoPath(p)) [imgs addObject:p];
-    if (imgs.count < 2) { LPToast(@"Select 2 to 4 images to compare"); return; }
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    for (NSString *p in paths) if (!LPIsAudioPath(p) && !LPIsStreamURL(p)) [items addObject:p];
+    if (items.count < 2) { LPToastC("Select 2 to 4 photos or videos to compare"); return; }
     [self endCrop];
     [_canvas stopMedia];
     _compareVisible = YES;
@@ -366,7 +367,7 @@ LP_DIRECT_MEMBERS
     _previous.hidden = YES;
     _next.hidden = YES;
     _hudPill.hidden = YES;
-    [_compareView showPaths:imgs images:_owner.images];
+    [_compareView showPaths:items images:_owner.images];
     self.needsLayout = YES;
 }
 

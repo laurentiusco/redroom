@@ -109,7 +109,7 @@ void LPUpdateToolbarForContext(LPHost *target) {
     BOOL isMedia = isVideo || isAudio;
 
     BOOL showGrid     = hasPhoto;
-    BOOL showZoom     = hasPhoto && (!isMedia || grid);
+    BOOL showZoom     = hasPhoto && (!isAudio || grid);
     BOOL showPiP      = isVideo && !isAudio && !grid;
     BOOL showAirPlay  = isMedia && !grid;
     BOOL showCompress = hasPhoto && !isAudio && !isStream && !grid;
@@ -238,14 +238,21 @@ NSMenu *LPContextMenuForPaths(NSArray<NSString *> *paths) {
     [menu addItem:hdr];
     AddSeparator(menu);
 
-    if (imgs >= 2 && imgs <= 4)
-        AddItemC(menu, target, paths, "Compare Side by Side", "compare", "rectangle.split.2x1");
+    if (imgs + vids >= 2 && imgs + vids <= 4) {
+        if (imgs == 0)
+            AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Watch %lu Videos Side by Side", (unsigned long)vids],
+                       "compare", "rectangle.split.2x1");
+        else
+            AddItemC(menu, target, paths, "Compare Side by Side", "compare", "rectangle.split.2x1");
+    }
+    if (n <= 4)
+        AddItemC(menu, target, paths, "Open in New Windows", "openInNewWindow", "macwindow.badge.plus");
     if (imgs > 0)
         AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Convert / Resize %lu Images…", (unsigned long)imgs],
                    "convert", "arrow.triangle.2.circlepath");
     if (imgs + vids > 0)
         AddItemObj(menu, target, paths, [NSString stringWithFormat:@"Compress %lu Items to Size…", (unsigned long)(imgs + vids)],
-                   "compress", "arrow.down.right.and.arrow.up.left");
+                   "compress", "doc.zipper");
     if (rot > 0) {
         AddSeparator(menu);
         AddItemC(menu, target, paths, "Rotate Left", "left", "rotate.left");
@@ -306,10 +313,10 @@ NSMenu *LPContextMenu(NSString *path) {
             AddSeparator(menu);
             if (LPCanCropPath(path)) AddItemC(menu, target, path, "Crop…", "crop", "crop");
             AddItemC(menu, target, path, "Convert / Resize…", "convert", "arrow.triangle.2.circlepath");
-            AddItemC(menu, target, path, "Compress to Size…", "compress", "arrow.down.right.and.arrow.up.left");
+            AddItemC(menu, target, path, "Compress to Size…", "compress", "doc.zipper");
         } else if (isVideo) {
             AddSeparator(menu);
-            AddItemC(menu, target, path, "Compress to Size…", "compress", "arrow.down.right.and.arrow.up.left");
+            AddItemC(menu, target, path, "Compress to Size…", "compress", "doc.zipper");
         }
         if (LPPhotoCanDelete(path)) {
             AddSeparator(menu);
@@ -319,6 +326,7 @@ NSMenu *LPContextMenu(NSString *path) {
     }
 
     AddSeparator(menu);
+    AddItemC(menu, target, path, "Open in New Window", "openInNewWindow", "macwindow.badge.plus");
     AddItemC(menu, target, path, "Show in Finder", "reveal", "folder");
     NSURL *url = [NSURL fileURLWithPath:path];
     NSMenu *apps = [NSMenu new];
@@ -352,7 +360,7 @@ NSMenu *LPContextMenu(NSString *path) {
     if (!isAudio && (!isVideo || !LPIsDemuxedPath(path)))
         AddItemC(menu, target, path, isVideo ? "Export Video…" : "Convert / Resize…", "convert", "arrow.triangle.2.circlepath");
     if (!isAudio)
-        AddItemC(menu, target, path, "Compress to Size…", "compress", "arrow.down.right.and.arrow.up.left");
+        AddItemC(menu, target, path, "Compress to Size…", "compress", "doc.zipper");
     if (isVideo && LPIsDemuxedPath(path))
         AddItemC(menu, target, path, "Remux to MP4 (Lossless)", "remuxMP4", "film.stack");
     if (canStrip) AddItemC(menu, target, path, "Strip EXIF & GPS", "stripMeta", "location.slash");
@@ -445,6 +453,17 @@ void redroom_action(TEXT(action), TEXT(file)) {
     else if (CMD("newWindow")) {
         uint64_t h = redroom_new_viewer();
         if (h) [appDelegate spawnWindowWithHandle:h ownsHandle:YES cascade:YES];
+    } else if (CMD("openInNewWindow")) {
+        NSUInteger lim = MIN((NSUInteger)4, paths.count);
+        for (NSUInteger i = 0; i < lim; i++) {
+            NSString *p = paths[i];
+            if (!p.length) continue;
+            uint64_t h = redroom_new_viewer();
+            if (!h) continue;
+            LPHost *w = [appDelegate spawnWindowWithHandle:h ownsHandle:YES cascade:YES];
+            if (LPIsPhotoURI(p)) [w dispatch:@"photos" value:p number:0];
+            else [w openURLs:@[[NSURL fileURLWithPath:p]]];
+        }
     } else if (CMD("openPanel")) {
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.canChooseFiles = panel.canChooseDirectories = panel.allowsMultipleSelection = YES;
@@ -600,6 +619,10 @@ void redroom_action(TEXT(action), TEXT(file)) {
                 if (CMD("zoomIn")) [target.pane.grid scaleTiles:1.18];
                 else if (CMD("zoomOut")) [target.pane.grid scaleTiles:1.0 / 1.18];
                 else if (CMD("fit")) { target.pane.grid.itemSize = 168; [target.pane.grid scaleTiles:1.0]; }
+                return;
+            }
+            if (vh.playingVideo && !vh.isAudioOnly) {
+                [vh adjustZoom:command.integerValue ? @"percent" : command amount:command.integerValue];
                 return;
             }
             [target.pane.canvas adjust:command.integerValue ? @"percent" : command amount:command.integerValue event:nil];

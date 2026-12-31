@@ -916,8 +916,15 @@ LP_DIRECT_MEMBERS
 @end
 
 @implementation LPCompareView {
-    NSMutableArray<LPCompareTile *> *_tiles;
+    NSMutableArray<NSView *> *_tiles;
+    NSMutableArray<LPVideoHostView *> *_videoTiles;
+    NSMutableArray<NSTextField *> *_videoBadges;
     NSView *_bar;
+    NSButton *_playAllBtn;
+    NSButton *_syncBtn;
+    NSButton *_fitBtn;
+    NSButton *_actualBtn;
+    NSButton *_exitBtn;
     BOOL _active;
 }
 
@@ -925,6 +932,8 @@ LP_DIRECT_MEMBERS
     if ((self = [super initWithFrame:frame])) {
         self.wantsLayer = YES;
         _tiles = [NSMutableArray array];
+        _videoTiles = [NSMutableArray array];
+        _videoBadges = [NSMutableArray array];
         _bar = [NSView new];
         _bar.wantsLayer = YES;
         _bar.layer.backgroundColor = [NSColor colorWithWhite:0.12 alpha:0.92].CGColor;
@@ -932,21 +941,26 @@ LP_DIRECT_MEMBERS
         _bar.layer.borderWidth = 1;
         _bar.layer.cornerRadius = 15;
 
-        NSButton *fitBtn = [NSButton buttonWithTitle:@"Fit" target:self action:@selector(hitFit:)];
-        fitBtn.bordered = NO; fitBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        fitBtn.frame = NSMakeRect(10, 4, 40, 24);
-        [_bar addSubview:fitBtn];
+        _playAllBtn = [NSButton buttonWithTitle:@"Pause All" target:self action:@selector(hitPlayAll:)];
+        _playAllBtn.bordered = NO; _playAllBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        [_bar addSubview:_playAllBtn];
 
-        NSButton *actualBtn = [NSButton buttonWithTitle:@"100%" target:self action:@selector(hitActual:)];
-        actualBtn.bordered = NO; actualBtn.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-        actualBtn.frame = NSMakeRect(54, 4, 48, 24);
-        [_bar addSubview:actualBtn];
+        _syncBtn = [NSButton buttonWithTitle:@"Sync" target:self action:@selector(hitSync:)];
+        _syncBtn.bordered = NO; _syncBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        [_bar addSubview:_syncBtn];
 
-        NSButton *exitBtn = [NSButton buttonWithTitle:@"Done (Esc)" target:self action:@selector(hitExit:)];
-        exitBtn.bordered = NO; exitBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-        exitBtn.contentTintColor = NSColor.controlAccentColor;
-        exitBtn.frame = NSMakeRect(110, 4, 84, 24);
-        [_bar addSubview:exitBtn];
+        _fitBtn = [NSButton buttonWithTitle:@"Fit" target:self action:@selector(hitFit:)];
+        _fitBtn.bordered = NO; _fitBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        [_bar addSubview:_fitBtn];
+
+        _actualBtn = [NSButton buttonWithTitle:@"100%" target:self action:@selector(hitActual:)];
+        _actualBtn.bordered = NO; _actualBtn.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+        [_bar addSubview:_actualBtn];
+
+        _exitBtn = [NSButton buttonWithTitle:@"Done (Esc)" target:self action:@selector(hitExit:)];
+        _exitBtn.bordered = NO; _exitBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+        _exitBtn.contentTintColor = NSColor.controlAccentColor;
+        [_bar addSubview:_exitBtn];
         [self addSubview:_bar];
     }
     return self;
@@ -955,8 +969,7 @@ LP_DIRECT_MEMBERS
 - (BOOL)active { return _active; }
 
 - (void)showPaths:(NSArray<NSString *> *)paths images:(LPImages *)images {
-    for (LPCompareTile *t in _tiles) [t removeFromSuperview];
-    [_tiles removeAllObjects];
+    [self closeCompare];
     NSUInteger count = MIN((NSUInteger)4, paths.count);
     _active = count >= 2;
     if (!_active) return;
@@ -964,15 +977,38 @@ LP_DIRECT_MEMBERS
     __weak LPCompareView *weakSelf = self;
     for (NSUInteger i = 0; i < count; i++) {
         NSString *p = paths[i];
+        NSString *name = LPIsPhotoURI(p) ? LPPhotoTitle(p, YES) : p.lastPathComponent;
+        if (LPIsVideoPath(p)) {
+            LPVideoHostView *vh = [[LPVideoHostView alloc] initWithFrame:NSZeroRect];
+            vh.wantsLayer = YES;
+            vh.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+            vh.layer.borderWidth = 0.5;
+            vh.compactMode = YES;
+            vh.startMuted = (_videoTiles.count > 0);
+            NSTextField *badge = [NSTextField labelWithString:[NSString stringWithFormat:@" %@ ", name]];
+            badge.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+            badge.textColor = NSColor.whiteColor;
+            badge.wantsLayer = YES;
+            badge.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.65].CGColor;
+            badge.layer.cornerRadius = 4;
+            [vh addSubview:badge];
+            [self addSubview:vh positioned:NSWindowBelow relativeTo:_bar];
+            [_tiles addObject:vh];
+            [_videoTiles addObject:vh];
+            [_videoBadges addObject:badge];
+            [vh openPath:p];
+            continue;
+        }
         LPCompareTile *tile = [[LPCompareTile alloc] initWithFrame:NSZeroRect];
         tile.path = p;
-        NSString *name = LPIsPhotoURI(p) ? LPPhotoTitle(p, YES) : p.lastPathComponent;
         tile.badge.stringValue = [NSString stringWithFormat:@" %@ ", name];
         tile.onSync = ^(LPCompareTile *sender, CGFloat mag, NSPoint nc) {
             LPCompareView *s = weakSelf;
             if (!s) return;
-            for (LPCompareTile *other in s->_tiles) {
-                if (other != sender) [other applySyncMag:mag normCenter:nc];
+            for (NSView *other in s->_tiles) {
+                if (other != sender && [other isKindOfClass:LPCompareTile.class]) {
+                    [(LPCompareTile *)other applySyncMag:mag normCenter:nc];
+                }
             }
         };
         [self addSubview:tile positioned:NSWindowBelow relativeTo:_bar];
@@ -990,33 +1026,88 @@ LP_DIRECT_MEMBERS
         if (hit) apply(hit);
         else [images request:p full:YES priority:NSOperationQueuePriorityVeryHigh completion:apply];
     }
+    _playAllBtn.title = @"Pause All";
     self.needsLayout = YES;
 }
 
 - (void)closeCompare {
     _active = NO;
-    for (LPCompareTile *t in _tiles) [t removeFromSuperview];
+    for (LPVideoHostView *vh in _videoTiles) [vh stop];
+    [_videoTiles removeAllObjects];
+    [_videoBadges removeAllObjects];
+    for (NSView *t in _tiles) [t removeFromSuperview];
     [_tiles removeAllObjects];
 }
 
 - (void)adjustZoom:(NSString *)command {
     if (!_tiles.count) return;
-    LPCompareTile *first = _tiles[0];
-    if ([command isEqual:@"fit"]) {
-        for (LPCompareTile *t in _tiles) [t fitImage];
-        return;
+    LPCompareTile *firstImg = nil;
+    for (NSView *t in _tiles) {
+        if ([t isKindOfClass:LPCompareTile.class]) { firstImg = (LPCompareTile *)t; break; }
     }
-    CGFloat mag = first.magnification;
-    if ([command isEqual:@"zoomIn"]) mag *= 1.4;
-    else if ([command isEqual:@"zoomOut"]) mag /= 1.4;
-    else if ([command isEqual:@"100"]) mag = 1.0 / (self.window.backingScaleFactor ?: 2.0);
-    NSPoint nc = [first currentNormCenter];
-    for (LPCompareTile *t in _tiles) [t applySyncMag:mag normCenter:nc];
+    if (firstImg) {
+        if ([command isEqual:@"fit"]) {
+            for (NSView *t in _tiles) if ([t isKindOfClass:LPCompareTile.class]) [(LPCompareTile *)t fitImage];
+        } else {
+            CGFloat mag = firstImg.magnification;
+            if ([command isEqual:@"zoomIn"]) mag *= 1.4;
+            else if ([command isEqual:@"zoomOut"]) mag /= 1.4;
+            else if ([command isEqual:@"100"]) mag = 1.0 / (self.window.backingScaleFactor ?: 2.0);
+            else if (command.integerValue > 0) mag = (command.doubleValue / 100.0) / (self.window.backingScaleFactor ?: 2.0);
+            NSPoint nc = [firstImg currentNormCenter];
+            for (NSView *t in _tiles) if ([t isKindOfClass:LPCompareTile.class]) [(LPCompareTile *)t applySyncMag:mag normCenter:nc];
+        }
+    }
+    NSString *vCmd = command.integerValue > 0 ? @"percent" : command;
+    for (LPVideoHostView *vh in _videoTiles) [vh adjustZoom:vCmd amount:command.integerValue];
+}
+
+- (void)hitPlayAll:(id)s {
+    if (!_videoTiles.count) return;
+    BOOL anyPlaying = NO;
+    for (LPVideoHostView *vh in _videoTiles) if ([vh isPlayingState]) { anyPlaying = YES; break; }
+    for (LPVideoHostView *vh in _videoTiles) [vh setPlaybackPlaying:!anyPlaying];
+    _playAllBtn.title = anyPlaying ? @"Play All" : @"Pause All";
+}
+
+- (void)hitSync:(id)s {
+    if (_videoTiles.count < 2) return;
+    double t = [_videoTiles[0] currentPlaybackTime];
+    BOOL playing = [_videoTiles[0] isPlayingState];
+    for (NSUInteger i = 1; i < _videoTiles.count; i++) {
+        [_videoTiles[i] seekToPlaybackTime:t];
+        [_videoTiles[i] setPlaybackPlaying:playing];
+    }
+    LPToastC("Synced video playback");
 }
 
 - (void)hitFit:(id)s { [self adjustZoom:@"fit"]; }
 - (void)hitActual:(id)s { [self adjustZoom:@"100"]; }
 - (void)hitExit:(id)s { [_owner.pane endCompare]; }
+
+- (BOOL)handleKeyEvent:(NSEvent *)event {
+    if (!_active || !_videoTiles.count) return NO;
+    NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagShift |
+        NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
+    if (flags) return NO;
+    unsigned short kc = event.keyCode;
+    if (kc == 49 || kc == 40) { [self hitPlayAll:nil]; return YES; } // Space / K
+    if (kc == 1) { [self hitSync:nil]; return YES; }                 // S: sync timestamps
+    if (kc == 46) {                                                  // M: toggle mute all
+        BOOL anyUnmuted = NO;
+        for (LPVideoHostView *vh in _videoTiles) if (![vh isMutedState]) { anyUnmuted = YES; break; }
+        for (LPVideoHostView *vh in _videoTiles) [vh setMutedState:anyUnmuted];
+        return YES;
+    }
+    if (kc == 123 || kc == 124) {                                    // Left / Right: seek all +-5s
+        double delta = (kc == 124) ? 5.0 : -5.0;
+        for (LPVideoHostView *vh in _videoTiles) {
+            [vh seekToPlaybackTime:MAX(0.0, [vh currentPlaybackTime] + delta)];
+        }
+        return YES;
+    }
+    return NO;
+}
 
 - (void)layout {
     [super layout];
@@ -1033,10 +1124,28 @@ LP_DIRECT_MEMBERS
         _tiles[2].frame = NSMakeRect(0, 0, n == 3 ? b.size.width : w, h);
         if (n >= 4) _tiles[3].frame = NSMakeRect(w, 0, b.size.width - w, h);
     }
-    for (LPCompareTile *t in _tiles) {
-        if (t.imgView.image && t.magnification <= t.minMagnification + 0.001) [t fitImage];
+    for (NSView *v in _tiles) {
+        if ([v isKindOfClass:LPCompareTile.class]) {
+            LPCompareTile *t = (LPCompareTile *)v;
+            if (t.imgView.image && t.magnification <= t.minMagnification + 0.001) [t fitImage];
+        }
     }
-    _bar.frame = NSMakeRect(floor(NSMidX(b) - 102), 18, 204, 32);
+    for (NSUInteger i = 0; i < _videoTiles.count && i < _videoBadges.count; i++) {
+        NSRect tb = _videoTiles[i].bounds;
+        NSTextField *badge = _videoBadges[i];
+        NSSize bs = badge.fittingSize;
+        badge.frame = NSMakeRect(10, tb.size.height - bs.height - 10, MIN(bs.width + 6, tb.size.width - 20), bs.height + 2);
+    }
+    BOOL hasVideos = (_videoTiles.count > 0);
+    _playAllBtn.hidden = !hasVideos;
+    _syncBtn.hidden = (_videoTiles.count < 2);
+    CGFloat x = 10;
+    if (!_playAllBtn.hidden) { _playAllBtn.frame = NSMakeRect(x, 4, 68, 24); x += 72; }
+    if (!_syncBtn.hidden)    { _syncBtn.frame = NSMakeRect(x, 4, 42, 24); x += 46; }
+    _fitBtn.frame = NSMakeRect(x, 4, 34, 24); x += 38;
+    _actualBtn.frame = NSMakeRect(x, 4, 46, 24); x += 50;
+    _exitBtn.frame = NSMakeRect(x, 4, 84, 24); x += 92;
+    _bar.frame = NSMakeRect(floor(NSMidX(b) - x / 2), 10, x, 32);
 }
 @end
 

@@ -95,12 +95,14 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)windowDidBecomeKey:(NSNotification *)note {
     appDelegate.active = self;
     host = self;
+    if (self.pane.canvas.videoHost.playingVideo) [self.pane.canvas.videoHost activateAsMediaFocus];
     [self dispatch:@"sync" value:@"" number:0];
 }
 
 - (void)windowWillClose:(NSNotification *)note {
     [self.timer invalidate];
     self.timer = nil;
+    [self.pane endCompare];
     [self.pane.canvas stopMedia];
     [self stopWatch];
     if (self.ownsHandle && self.handle) {
@@ -214,7 +216,7 @@ static NSArray *Files(NSPasteboard *board) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             bulkCmds = [NSSet setWithArray:@[@"left", @"right", @"flipH", @"flipV", @"trash", @"convert", @"compress",
-                @"rename", @"copyTo", @"moveTo", @"stripMeta", @"compare", @"share", @"favorite", @"copy", @"copyPath"]];
+                @"rename", @"copyTo", @"moveTo", @"stripMeta", @"compare", @"openInNewWindow", @"share", @"favorite", @"copy", @"copyPath"]];
         });
         if ([bulkCmds containsObject:command]) {
             [self dispatchData:command data:LPEncodePaths([self selectedPaths]) number:0];
@@ -250,6 +252,42 @@ static NSArray *Files(NSPasteboard *board) {
     NSApp.servicesProvider = self;
 }
 
+static BOOL AllDiskVideos(NSArray<NSURL *> *urls) {
+    if (urls.count < 2 || urls.count > 4) return NO;
+    for (NSURL *u in urls) {
+        BOOL isDir = NO;
+        if (!u.isFileURL || ![NSFileManager.defaultManager fileExistsAtPath:u.path isDirectory:&isDir] || isDir) return NO;
+        if (!LPIsVideoPath(u.path)) return NO;
+    }
+    return YES;
+}
+
+static void OpenURLsSmart(LPApp *app, NSArray<NSURL *> *urls, BOOL preferPrimary) {
+    if (!urls.count) return;
+    LPHost *target = preferPrimary ? app.windows.firstObject : (app.active ?: app.windows.firstObject);
+    BOOL multiVid = AllDiskVideos(urls);
+    BOOL singleNewVid = (urls.count == 1 && urls[0].isFileURL && LPIsVideoPath(urls[0].path) &&
+                         target && (target.pane.canvas.videoHost.playingVideo || target.pane.compareVisible) &&
+                         ![target.pane.canvas.videoHost.currentPath isEqual:urls[0].path]);
+    if (!target || (!preferPrimary && (singleNewVid || (multiVid && (target.pane.canvas.videoHost.playingVideo || target.pane.compareVisible))))) {
+        uint64_t h = redroom_new_viewer();
+        if (h) target = [app spawnWindowWithHandle:h ownsHandle:YES cascade:(app.windows.count > 0)];
+    }
+    [target openURLs:urls];
+    if (multiVid) {
+        NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+        for (NSURL *u in urls) [paths addObject:u.path];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LPRunOnHost(target, ^BOOL {
+                target.pane.empty.hidden = YES;
+                target.pane.canvas.hidden = NO;
+                [target.pane beginCompare:paths];
+                return YES;
+            });
+        });
+    }
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     LPHost *primary = self.windows.firstObject;
     [primary.window makeKeyAndOrderFront:nil];
@@ -261,7 +299,7 @@ static NSArray *Files(NSPasteboard *board) {
         if (![path hasPrefix:@"-"] && [NSFileManager.defaultManager fileExistsAtPath:path])
             [urls addObject:[NSURL fileURLWithPath:path]];
     }
-    if (urls.count) [primary openURLs:urls];
+    if (urls.count) OpenURLsSmart(self, urls, YES);
     else [primary dispatch:@"restore" value:@"" number:0];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -280,6 +318,7 @@ static NSArray *Files(NSPasteboard *board) {
             if (winHost.selectedIndices.count > 1) { [winHost clearMultiSelection]; return nil; }
         }
         if (winHost.pane.cropVisible) return event;
+        if (winHost.pane.compareVisible && [winHost.pane.compareView handleKeyEvent:event]) return nil;
         if (!winHost.pane.gridVisible && !winHost.pane.compareVisible &&
             winHost.pane.canvas.videoHost.playingVideo &&
             [winHost.pane.canvas.videoHost handleKeyEvent:event]) return nil;
@@ -293,19 +332,14 @@ static NSArray *Files(NSPasteboard *board) {
 }
 
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
-    LPHost *target = self.active ?: self.windows.firstObject;
-    if (!target) {
-        uint64_t h = redroom_new_viewer();
-        if (h) target = [self spawnWindowWithHandle:h ownsHandle:YES cascade:NO];
-    }
-    [target openURLs:urls];
+    OpenURLsSmart(self, urls, NO);
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (void)applicationWillTerminate:(NSNotification *)note {
     for (LPHost *w in [self.windows copy]) [w stopWatch];
 }
 - (void)openInRedroom:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
-    [(self.active ?: self.windows.firstObject) openURLs:Files(pb)];
+    OpenURLsSmart(self, Files(pb), NO);
     [NSApp activate];
 }
 
@@ -349,10 +383,11 @@ static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeLis
     if (strcmp(cmd, "selectAll") == 0) return count > 1;
     if (CmdIn(cmd, "|play|previous|next|first|last|")) return count > 1 && !inCompare;
     if (strcmp(cmd, "compare") == 0) {
-        NSUInteger imgs = 0;
-        for (NSString *p in sel) if (!LPIsMediaPlaybackPath(p)) imgs++;
-        return imgs >= 2 && imgs <= 4;
+        NSUInteger visual = 0;
+        for (NSString *p in sel) if (!LPIsAudioPath(p) && !LPIsStreamURL(p)) visual++;
+        return visual >= 2 && visual <= 4;
     }
+    if (strcmp(cmd, "openInNewWindow") == 0) return hasPhoto;
     if (strcmp(cmd, "favorite") == 0) {
         if (!bulk) return isPhotos && LPPhotoCanFavorite(cur);
         for (NSString *p in sel) if (LPIsPhotoURI(p) && LPPhotoCanFavorite(p)) return YES;
@@ -419,8 +454,8 @@ static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeLis
     if (strcmp(cmd, "copy") == 0) return hasPhoto && (isPhotos || LPCanReadDiskFile(cur));
     if (strcmp(cmd, "print") == 0) return hasPhoto && !bulk && !isMedia;
     if (CmdIn(cmd, "|zoomIn|zoomOut|fit|"))
-        return hasPhoto && (!isMedia || inGrid || inCompare);
-    if (strcmp(cmd, "100") == 0) return hasPhoto && !isMedia && (!inGrid || inCompare);
+        return hasPhoto && (!isAudio || inGrid || inCompare);
+    if (strcmp(cmd, "100") == 0) return hasPhoto && !isAudio && (!inGrid || inCompare);
     if (strcmp(cmd, "lockZoom") == 0) return hasPhoto && !isMedia && !inGrid && !inCompare;
     if (strcmp(cmd, "grid") == 0) return hasPhoto;
     if (strcmp(cmd, "search") == 0) return hasPhoto || target.pane.searchVisible;

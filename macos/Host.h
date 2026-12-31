@@ -154,6 +154,9 @@ LP_DIRECT_MEMBERS
 @property (nonatomic, readonly) BOOL playingVideo;
 @property (nonatomic, readonly) BOOL isAudioOnly;
 @property (nonatomic, readonly) NSString *currentPath;
+@property (nonatomic, readonly) CGFloat zoomScale;
+@property (nonatomic) BOOL compactMode;
+@property (nonatomic) BOOL startMuted;
 - (void)openPath:(NSString *)path;
 - (void)openStreamURL:(NSURL *)url;
 - (void)stop;
@@ -169,6 +172,14 @@ LP_DIRECT_MEMBERS
 - (void)jumpChapter:(NSInteger)delta;
 - (void)adjustSubtitleDelay:(double)deltaSeconds;
 - (void)cycleSubtitleSize;
+- (void)adjustZoom:(NSString *)command amount:(double)amount;
+- (void)setPlaybackPlaying:(BOOL)playing;
+- (void)setMutedState:(BOOL)muted;
+- (BOOL)isMutedState;
+- (BOOL)isPlayingState;
+- (double)currentPlaybackTime;
+- (void)seekToPlaybackTime:(double)seconds;
+- (void)activateAsMediaFocus;
 - (CGImageRef)copyCurrentFrameImage CF_RETURNS_RETAINED;
 @end
 

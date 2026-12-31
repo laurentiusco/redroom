@@ -2132,6 +2132,9 @@ LP_DIRECT_MEMBERS
 - (void)applySpeed:(float)next announce:(BOOL)announce;
 - (void)updateTrimLabel;
 - (void)showHudTemporarily;
+- (LPHost *)ownerHost;
+- (void)updateZoomToolbarLabel;
+- (void)setZoomLevel:(CGFloat)newZoom anchor:(NSPoint)anchor announce:(BOOL)announce;
 @end
 
 @implementation LPVideoHostView {
@@ -2159,6 +2162,10 @@ LP_DIRECT_MEMBERS
     double _abStart, _abEnd; // -1 = unset
     NSInteger _aspectMode;   // 0=Default, 1=Fill, 2=16:9, 3=4:3, 4=2.35:1
     NSInteger _rotQuarter;   // 0..3
+    CGFloat _zoom;           // 1.0 .. 8.0
+    CGFloat _panX, _panY;    // view points, clamped to zoom bounds
+    BOOL _panDragging, _panMoved;
+    NSPoint _panStart;
     float _speed;
     float _preHoldSpeed;
     BOOL _holding2x;
@@ -2199,6 +2206,7 @@ LP_DIRECT_MEMBERS
     LPHudButton *_muteBtn;
     LPVolumeBar *_volBar;
     AVRoutePickerView *_routePicker;
+    LPHudButton *_fsBtn;
 
     // Inline Trim row controls
     NSTextField *_trimInfoLabel;
@@ -2278,6 +2286,7 @@ LP_DIRECT_MEMBERS
         self.wantsLayer = YES;
         _speed = 1.0f;
         _volume = 1.0f;
+        _zoom = 1.0;
         _abStart = -1.0; _abEnd = -1.0;
         _showRemaining = [NSUserDefaults.standardUserDefaults boolForKey:@"videoShowRemaining"];
         _subSizeIdx = [NSUserDefaults.standardUserDefaults integerForKey:@"subtitleSizeIdx"];
@@ -2285,6 +2294,7 @@ LP_DIRECT_MEMBERS
 
         _videoSurface = [[NSView alloc] initWithFrame:self.bounds];
         _videoSurface.wantsLayer = YES;
+        _videoSurface.layer.masksToBounds = YES;
         _videoSurface.layer.backgroundColor = NSColor.blackColor.CGColor;
         [self addSubview:_videoSurface];
 
@@ -2444,6 +2454,8 @@ LP_DIRECT_MEMBERS
         _routePicker.toolTip = @"AirPlay / Cast";
         [_hud addSubview:_routePicker];
 
+        _fsBtn = mkBtn(@"arrow.up.left.and.arrow.down.right", 13.5, @"Full Screen (F)", @selector(toggleFullScreenBtn:));
+
         // Inline Trim controls (shown in bottom row when _trimMode == YES)
         _trimInfoLabel = [NSTextField labelWithString:@""];
         _trimInfoLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
@@ -2517,10 +2529,118 @@ LP_DIRECT_MEMBERS
     }
 }
 
+- (CGFloat)zoomScale { return _zoom; }
+
+- (LPHost *)ownerHost {
+    id d = self.window.delegate;
+    return [d isKindOfClass:LPHost.class] ? (LPHost *)d : host;
+}
+
+- (void)activateAsMediaFocus {
+    if (_compactMode || !self.playingVideo) return;
+    activeMediaHost = self;
+    [self syncNowPlayingInfo];
+}
+
+- (void)updateZoomToolbarLabel {
+    if (_compactMode || _audioOnly) return;
+    LPHost *owner = [self ownerHost];
+    if (!owner) return;
+    NSString *lbl = (_zoom <= 1.005) ? @"Fit" : [NSString stringWithFormat:@"%.0f%%", _zoom * 100.0];
+    owner.buttons[@"zoom"].title = lbl;
+}
+
+- (void)setZoomLevel:(CGFloat)newZoom anchor:(NSPoint)anchor announce:(BOOL)announce {
+    if (_audioOnly || !self.playingVideo) return;
+    CGFloat clamped = MAX(1.0, MIN(8.0, newZoom));
+    if (clamped <= 1.005) {
+        _zoom = 1.0;
+        _panX = 0;
+        _panY = 0;
+    } else {
+        NSRect b = _videoSurface.bounds;
+        CGFloat dx = anchor.x - NSMidX(b);
+        CGFloat dy = anchor.y - NSMidY(b);
+        CGFloat ratio = clamped / MAX(1.0, _zoom);
+        _panX = dx - (dx - _panX) * ratio;
+        _panY = dy - (dy - _panY) * ratio;
+        _zoom = clamped;
+    }
+    [self applyLayerTransform];
+    [self updateZoomToolbarLabel];
+    if (announce) {
+        NSString *badge = (_zoom <= 1.005) ? @"Fit" : [NSString stringWithFormat:@"%.0f%%", _zoom * 100.0];
+        [self flashCenterBadge:badge persistent:NO];
+    }
+}
+
+- (void)adjustZoom:(NSString *)command amount:(double)amount {
+    if (_audioOnly || !self.playingVideo) return;
+    NSRect b = _videoSurface.bounds;
+    NSPoint center = NSMakePoint(NSMidX(b), NSMidY(b));
+    if ([command isEqual:@"fit"]) {
+        [self setZoomLevel:1.0 anchor:center announce:YES];
+    } else if ([command isEqual:@"zoomIn"]) {
+        [self setZoomLevel:_zoom * 1.35 anchor:center announce:YES];
+    } else if ([command isEqual:@"zoomOut"]) {
+        [self setZoomLevel:_zoom / 1.35 anchor:center announce:YES];
+    } else if ([command isEqual:@"100"]) {
+        CGSize nat = CGSizeZero;
+        if (_engine) nat = _engine.videoSize;
+        else if (_avPlayer.currentItem) {
+            AVAssetTrack *vt = [_avPlayer.currentItem.asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+            if (vt) nat = CGSizeApplyAffineTransform(vt.naturalSize, vt.preferredTransform);
+            nat = CGSizeMake(fabs(nat.width), fabs(nat.height));
+        }
+        CGFloat scale = self.window.backingScaleFactor ?: 2.0;
+        CGFloat target = 2.0;
+        if (nat.width > 0 && nat.height > 0 && b.size.width > 0 && b.size.height > 0) {
+            CGFloat fitScale = MIN(b.size.width / nat.width, b.size.height / nat.height);
+            CGFloat actualZoom = (1.0 / scale) / MAX(0.001, fitScale);
+            target = actualZoom > 1.05 ? actualZoom : 2.0;
+        }
+        [self setZoomLevel:target anchor:center announce:YES];
+    } else if ([command isEqual:@"percent"] && amount > 0) {
+        [self setZoomLevel:MAX(1.0, amount / 100.0) anchor:center announce:YES];
+    } else if ([command isEqual:@"toggle"]) {
+        [self setZoomLevel:(_zoom > 1.1 ? 1.0 : 2.5) anchor:center announce:YES];
+    }
+}
+
+- (void)setPlaybackPlaying:(BOOL)playing {
+    if (!self.playingVideo) return;
+    if (playing) {
+        if (_engine) [_engine play];
+        else _avPlayer.rate = _speed;
+    } else {
+        if (_engine) [_engine pause];
+        else [_avPlayer pause];
+    }
+    [self updateUI];
+}
+
+- (void)setMutedState:(BOOL)muted {
+    _muted = muted;
+    if (_engine) _engine.muted = _muted;
+    if (_avPlayer) _avPlayer.muted = _muted;
+    _muteBtn.image = LPSymbol(_muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill");
+}
+
+- (BOOL)isMutedState { return _muted; }
+- (BOOL)isPlayingState { return [self isCurrentlyPlaying]; }
+- (double)currentPlaybackTime { return [self currentSeconds]; }
+- (void)seekToPlaybackTime:(double)seconds { [self seekTo:seconds]; }
+
 - (void)applyLayerTransform {
     CALayer *layer = _avLayer ?: _engine.displayLayer;
     if (!layer) return;
     NSRect b = _videoSurface.bounds;
+    _zoom = MAX(1.0, MIN(8.0, _zoom));
+    CGFloat maxX = b.size.width * (_zoom - 1.0) * 0.5;
+    CGFloat maxY = b.size.height * (_zoom - 1.0) * 0.5;
+    _panX = MAX(-maxX, MIN(maxX, _panX));
+    _panY = MAX(-maxY, MIN(maxY, _panY));
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.transform = CATransform3DIdentity;
@@ -2529,6 +2649,10 @@ LP_DIRECT_MEMBERS
     if (_engine) _engine.displayLayer.videoGravity = (_aspectMode == 1) ? AVLayerVideoGravityResizeAspectFill : AVLayerVideoGravityResizeAspect;
 
     CATransform3D xf = CATransform3DIdentity;
+    if (_zoom > 1.0001) {
+        xf = CATransform3DTranslate(xf, _panX, _panY, 0);
+        xf = CATransform3DScale(xf, _zoom, _zoom, 1);
+    }
     if (_rotQuarter % 4 != 0) {
         CGFloat rad = -(CGFloat)(_rotQuarter % 4) * (CGFloat)M_PI_2;
         xf = CATransform3DRotate(xf, rad, 0, 0, 1);
@@ -2563,28 +2687,31 @@ LP_DIRECT_MEMBERS
         _audioMeta.frame = NSMakeRect(0, 28, cw, 16);
     }
 
-    // Two-tier frosted HUD pill (76pt tall)
-    CGFloat hw = MIN(700, MAX(430, b.size.width - 40));
-    _hud.frame = NSMakeRect(floor(NSMidX(b) - hw / 2), 18, hw, 76);
+    // Two-tier frosted HUD pill (76pt tall; adapts compactly for side-by-side tiles)
+    BOOL compact = _compactMode || b.size.width < 520;
+    CGFloat hw = compact ? MIN(440, MAX(190, b.size.width - 20)) : MIN(720, MAX(508, b.size.width - 40));
+    CGFloat hudY = _compactMode ? 48 : 18;
+    _hud.frame = NSMakeRect(floor(NSMidX(b) - hw / 2), hudY, hw, 76);
 
     // Top row: elapsed | full-width scrubber | clickable total/remaining
-    _elapsedLabel.frame = NSMakeRect(14, 48, 52, 16);
-    _remainBtn.frame = NSMakeRect(hw - 72, 47, 58, 18);
-    _scrubber.frame = NSMakeRect(66, 44, MAX(80, hw - 140), 24);
+    _elapsedLabel.frame = NSMakeRect(12, 48, 48, 16);
+    _remainBtn.frame = NSMakeRect(hw - 66, 47, 54, 18);
+    _scrubber.frame = NSMakeRect(60, 44, MAX(40, hw - 128), 24);
 
-    // Bottom row: normal playback vs inline trim
-    BOOL trimming = _trimMode;
+    // Bottom row: normal playback vs inline trim vs compact tile
+    BOOL trimming = _trimMode && !compact;
     BOOL canTrim = !_audioOnly && !LPIsPhotoURI(_path) && !LPIsStreamURL(_path);
-    _speedBtn.hidden = trimming;
-    _loopBtn.hidden = trimming;
-    _tracksBtn.hidden = trimming;
-    _frameBtn.hidden = trimming || _audioOnly;
-    _trimBtn.hidden = trimming || !canTrim;
-    _back10Btn.hidden = trimming;
-    _fwd10Btn.hidden = trimming;
+    _speedBtn.hidden = trimming || compact;
+    _loopBtn.hidden = trimming || compact;
+    _tracksBtn.hidden = trimming || compact;
+    _frameBtn.hidden = trimming || compact || _audioOnly;
+    _trimBtn.hidden = trimming || compact || !canTrim;
+    _back10Btn.hidden = trimming || compact;
+    _fwd10Btn.hidden = trimming || compact;
     _muteBtn.hidden = trimming;
-    _volBar.hidden = trimming;
-    _routePicker.hidden = trimming;
+    _volBar.hidden = trimming || (hw < 240);
+    _routePicker.hidden = trimming || compact;
+    _fsBtn.hidden = trimming || _compactMode || _audioOnly;
     _trimInfoLabel.hidden = !trimming;
     _trimCancelBtn.hidden = !trimming;
     _trimSaveBtn.hidden = !trimming;
@@ -2594,6 +2721,12 @@ LP_DIRECT_MEMBERS
         _trimSaveBtn.frame = NSMakeRect(hw - 94, 11, 82, 24);
         _trimCancelBtn.frame = NSMakeRect(hw - 166, 11, 66, 24);
         _trimInfoLabel.frame = NSMakeRect(54, 14, MAX(80, hw - 226), 18);
+    } else if (compact) {
+        _playBtn.frame = NSMakeRect(10, 6, 36, 34);
+        CGFloat rx = hw - 10;
+        if (!_fsBtn.hidden) { rx -= 30; _fsBtn.frame = NSMakeRect(rx, 8, 30, 30); rx -= 2; }
+        if (!_volBar.hidden) { rx -= 64; _volBar.frame = NSMakeRect(rx, 12, 60, 22); rx -= 4; }
+        rx -= 32; _muteBtn.frame = NSMakeRect(rx, 8, 32, 30);
     } else {
         // Left cluster
         CGFloat lx = 12;
@@ -2609,11 +2742,12 @@ LP_DIRECT_MEMBERS
         _back10Btn.frame = NSMakeRect(cx - 57, 8, 34, 30);
         _fwd10Btn.frame = NSMakeRect(cx + 23, 8, 34, 30);
 
-        // Right audio & AirPlay cluster
+        // Right audio, AirPlay & Full Screen cluster
         CGFloat rx = hw - 12;
-        rx -= 28; _routePicker.frame = NSMakeRect(rx, 9, 28, 28);
-        rx -= 78; _volBar.frame = NSMakeRect(rx, 12, 74, 22);
-        rx -= 34; _muteBtn.frame = NSMakeRect(rx, 8, 32, 30);
+        if (!_fsBtn.hidden) { rx -= 32; _fsBtn.frame = NSMakeRect(rx, 8, 32, 30); rx -= 2; }
+        rx -= 28; _routePicker.frame = NSMakeRect(rx, 9, 28, 28); rx -= 4;
+        rx -= 74; _volBar.frame = NSMakeRect(rx, 12, 74, 22); rx -= 4;
+        rx -= 32; _muteBtn.frame = NSMakeRect(rx, 8, 32, 30);
     }
 
     if (!_subLabel.hidden) {
@@ -2692,7 +2826,7 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)syncNowPlayingInfo {
-    if (!_path.length) return;
+    if (_compactMode || activeMediaHost != self || !_path.length) return;
     MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
     double dur = [self durationSeconds], cur = [self currentSeconds];
     BOOL playing = [self isCurrentlyPlaying];
@@ -2818,7 +2952,7 @@ LP_DIRECT_MEMBERS
 - (void)openPath:(NSString *)path {
     [self stop];
     _path = path;
-    activeMediaHost = self;
+    if (!_compactMode) activeMediaHost = self;
     _isDemuxed = LPIsDemuxedPath(path);
     _audioOnly = LPIsAudioPath(path);
     _chapters = @[];
@@ -2831,8 +2965,11 @@ LP_DIRECT_MEMBERS
     _subDelaySec = 0.0;
     _abStart = -1.0; _abEnd = -1.0;
     _aspectMode = 0; _rotQuarter = 0;
+    _zoom = 1.0; _panX = 0; _panY = 0;
     _speed = 1.0f;
     _holding2x = NO;
+    if (_startMuted) _muted = YES;
+    _muteBtn.image = LPSymbol(_muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill");
     _speedBtn.title = @"1×";
     _subLabel.hidden = YES;
     _audioCard.hidden = YES;
@@ -2841,9 +2978,9 @@ LP_DIRECT_MEMBERS
     _lastPreviewReqSec = -999.0;
     _volBar.value = _volume;
 
-    [self autoDiscoverSubtitlesForPath:path];
+    if (!_compactMode) [self autoDiscoverSubtitlesForPath:path];
 
-    double resumeSec = LoadResumePosition(path);
+    double resumeSec = _compactMode ? 0.0 : LoadResumePosition(path);
 
     if (_isDemuxed) {
         _engine = [LPMediaEngine new];
@@ -2953,16 +3090,17 @@ LP_DIRECT_MEMBERS
         if (_engine) [_engine play]; else _avPlayer.rate = _speed;
         return;
     }
-    if (_path.length) SaveResumePosition(_path, 0, [self durationSeconds]);
+    if (!_compactMode && _path.length) SaveResumePosition(_path, 0, [self durationSeconds]);
     [self setSleepPrevented:NO];
     [self syncNowPlayingInfo];
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"]) {
-        LPEvent(@"next", @"", 0);
+    if (!_compactMode && [NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"]) {
+        LPHost *owner = [self ownerHost];
+        if (owner) [owner dispatch:@"next" value:@"" number:0];
     }
 }
 
 - (void)stop {
-    if (_path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
+    if (!_compactMode && _path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
     [self setSleepPrevented:NO];
     [_uiTimer invalidate]; _uiTimer = nil;
     [_hideHudTimer invalidate]; _hideHudTimer = nil;
@@ -2970,6 +3108,8 @@ LP_DIRECT_MEMBERS
     [_hold2xTimer invalidate]; _hold2xTimer = nil;
     [_badgeTimer invalidate]; _badgeTimer = nil;
     _holding2x = NO;
+    _panDragging = NO; _panMoved = NO;
+    _zoom = 1.0; _panX = 0; _panY = 0;
     _trimMode = NO;
     _scrubber.trimMode = NO;
     _previewCard.hidden = YES;
@@ -3035,6 +3175,11 @@ LP_DIRECT_MEMBERS
         : LPFormatDuration(dur);
     BOOL playing = [self isCurrentlyPlaying];
     _playBtn.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
+    if (!_fsBtn.hidden) {
+        BOOL inFS = (self.window && (self.window.styleMask & NSWindowStyleMaskFullScreen));
+        _fsBtn.image = LPSymbol(inFS ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right");
+        _fsBtn.toolTip = inFS ? @"Exit Full Screen (F)" : @"Full Screen (F)";
+    }
     [self setSleepPrevented:playing];
 
     // Refresh Now Playing periodically (~every 1s)
@@ -3164,6 +3309,10 @@ LP_DIRECT_MEMBERS
     else _avPlayer.muted = _muted;
     _muteBtn.image = LPSymbol(_muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill");
     [self flashCenterBadge:_muted ? @"Muted" : @"Unmuted" persistent:NO];
+}
+
+- (void)toggleFullScreenBtn:(id)sender {
+    [self.window toggleFullScreen:nil];
 }
 
 - (void)hitTrim:(id)sender { [self toggleTrimMode]; }
@@ -3505,21 +3654,44 @@ LP_DIRECT_MEMBERS
     [self showHudTemporarily];
 }
 
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (!self.playingVideo || _audioOnly) { [super magnifyWithEvent:event]; return; }
+    NSPoint pt = [_videoSurface convertPoint:event.locationInWindow fromView:nil];
+    [self setZoomLevel:_zoom * (1.0 + event.magnification) anchor:pt announce:YES];
+}
+
+- (void)smartMagnifyWithEvent:(NSEvent *)event {
+    if (!self.playingVideo || _audioOnly) { [super smartMagnifyWithEvent:event]; return; }
+    NSPoint pt = [_videoSurface convertPoint:event.locationInWindow fromView:nil];
+    [self setZoomLevel:(_zoom > 1.1 ? 1.0 : 2.5) anchor:pt announce:YES];
+}
+
 - (void)mouseDown:(NSEvent *)event {
+    [self activateAsMediaFocus];
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     if (NSPointInRect(pt, _hud.frame)) return;
     [_singleClickTimer invalidate]; _singleClickTimer = nil;
     [_hold2xTimer invalidate]; _hold2xTimer = nil;
 
     if (event.clickCount == 2 && !_audioOnly) {
-        [self.window toggleFullScreen:nil];
+        if (_compactMode) {
+            NSPoint vp = [_videoSurface convertPoint:event.locationInWindow fromView:nil];
+            [self setZoomLevel:(_zoom > 1.1 ? 1.0 : 2.5) anchor:vp announce:YES];
+        } else {
+            [self.window toggleFullScreen:nil];
+        }
         return;
     }
-    if (event.clickCount == 1 && [self isCurrentlyPlaying] && !_trimMode) {
+    if (event.clickCount == 1 && _zoom > 1.005 && !_audioOnly) {
+        _panDragging = YES;
+        _panMoved = NO;
+        _panStart = pt;
+    }
+    if (event.clickCount == 1 && [self isCurrentlyPlaying] && !_trimMode && !_compactMode) {
         __weak LPVideoHostView *weakSelf = self;
         _hold2xTimer = [NSTimer scheduledTimerWithTimeInterval:0.28 repeats:NO block:^(NSTimer *t) {
             LPVideoHostView *s = weakSelf;
-            if (!s || ![s isCurrentlyPlaying]) return;
+            if (!s || s->_panMoved || ![s isCurrentlyPlaying]) return;
             s->_holding2x = YES;
             s->_preHoldSpeed = s->_speed;
             float fast = MAX(2.0f, s->_speed);
@@ -3530,8 +3702,29 @@ LP_DIRECT_MEMBERS
     }
 }
 
+- (void)mouseDragged:(NSEvent *)event {
+    if (!_panDragging) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!_panMoved && hypot(pt.x - _panStart.x, pt.y - _panStart.y) > 3.0) {
+        _panMoved = YES;
+        [_hold2xTimer invalidate]; _hold2xTimer = nil;
+        [NSCursor.closedHandCursor push];
+    }
+    if (_panMoved) {
+        _panX += event.deltaX;
+        _panY -= event.deltaY;
+        [self applyLayerTransform];
+    }
+}
+
 - (void)mouseUp:(NSEvent *)event {
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (_panDragging) {
+        BOOL moved = _panMoved;
+        _panDragging = NO;
+        _panMoved = NO;
+        if (moved) { [NSCursor pop]; return; }
+    }
     if (NSPointInRect(pt, _hud.frame)) return;
     [_hold2xTimer invalidate]; _hold2xTimer = nil;
     if (_holding2x) {
@@ -3552,6 +3745,18 @@ LP_DIRECT_MEMBERS
 
 - (void)scrollWheel:(NSEvent *)event {
     if (!self.playingVideo) { [super scrollWheel:event]; return; }
+    if (!_audioOnly && (event.modifierFlags & NSEventModifierFlagCommand)) {
+        CGFloat factor = 1.0 + event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.012 : 0.08);
+        NSPoint pt = [_videoSurface convertPoint:event.locationInWindow fromView:nil];
+        [self setZoomLevel:_zoom * factor anchor:pt announce:YES];
+        return;
+    }
+    if (!_audioOnly && _zoom > 1.005) {
+        _panX += event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1.2 : 12.0);
+        _panY -= event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1.2 : 12.0);
+        [self applyLayerTransform];
+        return;
+    }
     if (event.momentumPhase != NSEventPhaseNone) return;
     CGFloat dx = event.scrollingDeltaX, dy = event.scrollingDeltaY;
     if (fabs(dx) > fabs(dy) && fabs(dx) > 0.4) {
@@ -3582,10 +3787,14 @@ LP_DIRECT_MEMBERS
         NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
     unsigned short kc = event.keyCode;
 
-    // Inline Trim shortcuts: Esc cancels, Return saves.
+    // Inline Trim shortcuts: Esc cancels, Return saves. Esc also resets video zoom first.
     if (_trimMode && !flags) {
         if (kc == 53) { [self cancelTrim:nil]; return YES; }
         if (kc == 36 || kc == 76) { [self saveTrim:nil]; return YES; }
+    }
+    if (!flags && kc == 53 && _zoom > 1.005) {
+        [self adjustZoom:@"fit" amount:0];
+        return YES;
     }
     // Space (49) or K (40): play/pause
     if (!flags && (kc == 49 || kc == 40)) { [self togglePlay:nil]; return YES; }

@@ -249,10 +249,18 @@ static void CheckWindow(NSURL *folder) {
         CHECK(mkvThumb && mkvThumb.image.isValid && mkvThumb.pixels.width == 320 && mkvThumb.pixels.height == 180);
         LPOpen(@[mkvURL]);
         WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
-        // Video mode hides zoom & slideshow buttons and shows PiP, AirPlay, and Compress instead.
-        CHECK(host.toolbarItems[@"zoomOut"].hidden && host.toolbarItems[@"zoom"].hidden && host.toolbarItems[@"zoomIn"].hidden);
+        // Video mode keeps zoom active, hides slideshow, and shows PiP, AirPlay, and Compress.
+        CHECK(!host.toolbarItems[@"zoomOut"].hidden && !host.toolbarItems[@"zoom"].hidden && !host.toolbarItems[@"zoomIn"].hidden);
+        CHECK([host.buttons[@"zoom"].title isEqual:@"Fit"]);
         CHECK(host.toolbarItems[@"play"].hidden);
         CHECK(!host.toolbarItems[@"togglePiP"].hidden && !host.toolbarItems[@"airplayCast"].hidden && !host.toolbarItems[@"compress"].hidden);
+        // Exercise hardware video zoom (zoomIn -> 135%, fit -> 1.0x).
+        CHECK(LPEvent(@"zoomIn", @"", 0));
+        CHECK(host.pane.canvas.videoHost.zoomScale > 1.3);
+        CHECK([host.buttons[@"zoom"].title isEqual:@"135%"]);
+        CHECK(LPEvent(@"fit", @"", 0));
+        CHECK(fabs(host.pane.canvas.videoHost.zoomScale - 1.0) < 0.01);
+        CHECK([host.buttons[@"zoom"].title isEqual:@"Fit"]);
         // Exercise inline Trim toggle & Fit Window to Video without crashing or leaving modal state.
         CHECK(LPEvent(@"trimVideo", @"", 0));
         CHECK(LPEvent(@"trimVideo", @"", 0));
@@ -271,6 +279,26 @@ static void CheckWindow(NSURL *folder) {
         CHECK(webmThumb && webmThumb.image.isValid && webmThumb.pixels.width == 320 && webmThumb.pixels.height == 180);
         LPOpen(@[webmURL]);
         WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
+        // Side-by-side multi-video Watch (MKV + WebM simultaneously) + synced zoom + clean teardown.
+        if ([NSFileManager.defaultManager fileExistsAtPath:mkvURL.path]) {
+            [host.pane beginCompare:@[mkvURL.path, webmURL.path]];
+            CHECK(host.pane.compareVisible && host.pane.compareView.active);
+            CHECK(LPEvent(@"zoomIn", @"", 0));
+            [host.pane endCompare];
+            CHECK(!host.pane.compareVisible);
+
+            // Multi-window simultaneous video playback (Open in New Window).
+            LPHost *primary = host;
+            NSUInteger beforeWins = appDelegate.windows.count;
+            CHECK(LPEventData(@"openInNewWindow", LPEncodePaths(@[mkvURL.path]), 0));
+            WAIT_FOR(appDelegate.windows.count == beforeWins + 1);
+            LPHost *secondWin = appDelegate.windows.lastObject;
+            WAIT_FOR(secondWin.pane.canvas.videoHost.playingVideo);
+            [secondWin.window performClose:nil];
+            WAIT_FOR(appDelegate.windows.count == beforeWins);
+            host = primary;
+            appDelegate.active = primary;
+        }
         [host.pane.canvas stopMedia];
     }
     NSURL *hevcURL = [mediaDir URLByAppendingPathComponent:@"hevc.mkv"];

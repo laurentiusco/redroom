@@ -180,6 +180,14 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
             recent_menu(v.recents)
         },
         "undo" => undo(mut v),
+        "openInNewWindow" => {
+            let paths = decode_paths(data)
+            if !paths.is_empty() { Mac.action(cmd, data) }
+            else {
+                let cur = v.album.current()
+                if !cur.is_empty() { Mac.action(cmd, cur) }
+            }
+        },
         "left" | "right" | "flipH" | "flipV" | "trash" | "copy" | "copyPath" | "ocr" | "copySubject" |
         "stripMeta" | "crop" | "wallpaper" | "convert" | "compress" | "remuxMP4" | "compare" | "grabFrame" | "trimVideo" |
         "reveal" | "share" | "favorite" | "rename" | "copyTo" | "moveTo" | "print" => {
