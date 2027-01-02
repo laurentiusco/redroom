@@ -1381,7 +1381,74 @@ static CMAudioFormatDescriptionRef CreateAAC48kStereoFormat(void) {
 static const int64_t kHlsBaseOffsetNs = 1000000000LL;
 static const int64_t kHlsBaseOffset90 = 90000LL;
 
-// Transcodes one ~6s segment of Opus/FLAC/PCM packets to AAC-LC 48kHz stereo in memory (~6 ms),
+// Encodes interleaved 48 kHz 2-channel Float32 PCM into priming-compensated AAC-LC packets.
+static NSArray<NSData *> *EncodeFloat32StereoPCMToAAC(const void *pcmBytes, size_t pcmLen,
+                                                      int64_t firstInNs, int64_t segStartNs,
+                                                      int64_t cutPtsNs, BOOL isLast,
+                                                      int64_t *outFirstAacNs) {
+    if (!pcmBytes || pcmLen < 1024 * 8) return nil;
+    AudioStreamBasicDescription pcmAsbd = {0};
+    pcmAsbd.mSampleRate = 48000.0;
+    pcmAsbd.mFormatID = kAudioFormatLinearPCM;
+    pcmAsbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    pcmAsbd.mChannelsPerFrame = 2;
+    pcmAsbd.mBitsPerChannel = 32;
+    pcmAsbd.mBytesPerFrame = 8;
+    pcmAsbd.mFramesPerPacket = 1;
+    pcmAsbd.mBytesPerPacket = 8;
+
+    AudioStreamBasicDescription aacAsbd = {0};
+    aacAsbd.mSampleRate = 48000.0;
+    aacAsbd.mFormatID = kAudioFormatMPEG4AAC;
+    aacAsbd.mChannelsPerFrame = 2;
+    aacAsbd.mFramesPerPacket = 1024;
+    AudioConverterRef enc = NULL;
+    if (AudioConverterNew(&pcmAsbd, &aacAsbd, &enc) != noErr || !enc) return nil;
+    UInt32 br = 192000;
+    AudioConverterSetProperty(enc, kAudioConverterEncodeBitRate, sizeof(br), &br);
+
+    AudioConverterPrimeInfo primeInfo = {0, 0};
+    UInt32 primeSz = sizeof(primeInfo);
+    if (AudioConverterGetProperty(enc, kAudioConverterPrimeInfo, &primeSz, &primeInfo) != noErr) {
+        primeInfo.leadingFrames = 2112;
+    }
+
+    NSMutableArray<NSData *> *rawAac = [NSMutableArray arrayWithCapacity:340];
+    LPAudioEncFeed ef = { pcmBytes, pcmLen, 0, pcmAsbd.mBytesPerFrame };
+    uint8_t outPkt[4096];
+    for (;;) {
+        UInt32 nPkts = 1;
+        AudioBufferList abl = { .mNumberBuffers = 1, .mBuffers = {{ .mNumberChannels = 2, .mDataByteSize = sizeof(outPkt), .mData = outPkt }} };
+        AudioStreamPacketDescription outDesc = {0};
+        OSStatus st = AudioConverterFillComplexBuffer(enc, AudioEncInputProc, &ef, &nPkts, &abl, &outDesc);
+        if (nPkts == 1 && outDesc.mDataByteSize > 0) {
+            [rawAac addObject:[NSData dataWithBytes:outPkt + outDesc.mStartOffset length:outDesc.mDataByteSize]];
+        }
+        if (st != noErr || nPkts == 0) break;
+    }
+    AudioConverterDispose(enc);
+    if (!rawAac.count) return nil;
+
+    // Trim encoder priming silence + pre-roll samples so AAC packet 0 lands squarely on segStartNs
+    // and never overlaps cutPtsNs of the next segment.
+    int64_t leadSamples = (int64_t)primeInfo.leadingFrames;
+    int64_t skipPcm = (segStartNs > firstInNs) ? (int64_t)llround((double)(segStartNs - firstInNs) * 48000.0 / 1e9) : 0;
+    int64_t dropFrames = MAX((int64_t)0, (skipPcm + leadSamples + 512) / 1024);
+    if ((NSUInteger)dropFrames >= rawAac.count) dropFrames = 0;
+
+    int64_t firstKeptNs = firstInNs + (int64_t)llround((double)(dropFrames * 1024 - leadSamples) * 1e9 / 48000.0);
+    if (firstKeptNs < 0) firstKeptNs = 0;
+    if (outFirstAacNs) *outFirstAacNs = firstKeptNs;
+
+    NSUInteger keepCount = rawAac.count - (NSUInteger)dropFrames;
+    if (!isLast && cutPtsNs > firstKeptNs) {
+        NSUInteger maxFrames = (NSUInteger)MAX((int64_t)1, (int64_t)llround((double)(cutPtsNs - firstKeptNs) * 48000.0 / (1e9 * 1024.0)));
+        if (keepCount > maxFrames) keepCount = maxFrames;
+    }
+    return [rawAac subarrayWithRange:NSMakeRange((NSUInteger)dropFrames, keepCount)];
+}
+
+// Transcodes one ~6s segment of AC-3/E-AC-3/Opus/FLAC/PCM packets to AAC-LC 48kHz stereo in memory (~6 ms),
 // priming the encoder with real pre-roll audio and stripping AudioConverterPrimeInfo delay so
 // there is zero +44ms lag, zero segment-boundary click, and zero A/V drift.
 static NSArray<NSData *> *TranscodeAudioSliceToAAC(CMAudioFormatDescriptionRef srcFmt,
@@ -1420,58 +1487,8 @@ static NSArray<NSData *> *TranscodeAudioSliceToAAC(CMAudioFormatDescriptionRef s
         if (st != noErr || outFrames == 0) break;
     }
     AudioConverterDispose(dec);
-    if (pcmBuf.length < 1024 * pcmAsbd.mBytesPerFrame) return nil;
-
-    AudioStreamBasicDescription aacAsbd = {0};
-    aacAsbd.mSampleRate = 48000.0;
-    aacAsbd.mFormatID = kAudioFormatMPEG4AAC;
-    aacAsbd.mChannelsPerFrame = 2;
-    aacAsbd.mFramesPerPacket = 1024;
-    AudioConverterRef enc = NULL;
-    if (AudioConverterNew(&pcmAsbd, &aacAsbd, &enc) != noErr || !enc) return nil;
-    UInt32 br = 192000;
-    AudioConverterSetProperty(enc, kAudioConverterEncodeBitRate, sizeof(br), &br);
-
-    AudioConverterPrimeInfo primeInfo = {0, 0};
-    UInt32 primeSz = sizeof(primeInfo);
-    if (AudioConverterGetProperty(enc, kAudioConverterPrimeInfo, &primeSz, &primeInfo) != noErr) {
-        primeInfo.leadingFrames = 2112;
-    }
-
-    NSMutableArray<NSData *> *rawAac = [NSMutableArray arrayWithCapacity:340];
-    LPAudioEncFeed ef = { pcmBuf.bytes, pcmBuf.length, 0, pcmAsbd.mBytesPerFrame };
-    uint8_t outPkt[4096];
-    for (;;) {
-        UInt32 nPkts = 1;
-        AudioBufferList abl = { .mNumberBuffers = 1, .mBuffers = {{ .mNumberChannels = 2, .mDataByteSize = sizeof(outPkt), .mData = outPkt }} };
-        AudioStreamPacketDescription outDesc = {0};
-        OSStatus st = AudioConverterFillComplexBuffer(enc, AudioEncInputProc, &ef, &nPkts, &abl, &outDesc);
-        if (nPkts == 1 && outDesc.mDataByteSize > 0) {
-            [rawAac addObject:[NSData dataWithBytes:outPkt + outDesc.mStartOffset length:outDesc.mDataByteSize]];
-        }
-        if (st != noErr || nPkts == 0) break;
-    }
-    AudioConverterDispose(enc);
-    if (!rawAac.count) return nil;
-
-    // Trim encoder priming silence + pre-roll samples so AAC packet 0 lands squarely on segStartNs
-    // and never overlaps cutPtsNs of the next segment.
-    int64_t firstInNs = pkts[0].ptsNs - codecDelayNs;
-    int64_t leadSamples = (int64_t)primeInfo.leadingFrames;
-    int64_t skipPcm = (segStartNs > firstInNs) ? (int64_t)llround((double)(segStartNs - firstInNs) * 48000.0 / 1e9) : 0;
-    int64_t dropFrames = MAX((int64_t)0, (skipPcm + leadSamples + 512) / 1024);
-    if ((NSUInteger)dropFrames >= rawAac.count) dropFrames = 0;
-
-    int64_t firstKeptNs = firstInNs + (int64_t)llround((double)(dropFrames * 1024 - leadSamples) * 1e9 / 48000.0);
-    if (firstKeptNs < 0) firstKeptNs = 0;
-    if (outFirstAacNs) *outFirstAacNs = firstKeptNs;
-
-    NSUInteger keepCount = rawAac.count - (NSUInteger)dropFrames;
-    if (!isLast && cutPtsNs > firstKeptNs) {
-        NSUInteger maxFrames = (NSUInteger)MAX((int64_t)1, (int64_t)llround((double)(cutPtsNs - firstKeptNs) * 48000.0 / (1e9 * 1024.0)));
-        if (keepCount > maxFrames) keepCount = maxFrames;
-    }
-    return [rawAac subarrayWithRange:NSMakeRange((NSUInteger)dropFrames, keepCount)];
+    return EncodeFloat32StereoPCMToAAC(pcmBuf.bytes, pcmBuf.length,
+                                       pkts[0].ptsNs - codecDelayNs, segStartNs, cutPtsNs, isLast, outFirstAacNs);
 }
 
 static NSString *FindLANIPv4(void) {
@@ -1774,6 +1791,61 @@ static BOOL EncodePhotoToH264StillFMP4(CGImageRef cg, NSString *title, NSData **
     return ok;
 }
 
+static uint32_t ReverseBits32(uint32_t v) {
+    v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+    v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+    v = ((v >> 4) & 0x0F0F0F0Fu) | ((v & 0x0F0F0F0Fu) << 4);
+    v = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
+    return (v >> 16) | (v << 16);
+}
+
+static NSString *FormatHEVCCodecString(const uint8_t *cp, size_t len) {
+    if (!cp || len < 13) return LPS("hvc1.1.6.L120.90");
+    unsigned space = (cp[1] >> 6) & 0x03;
+    unsigned tier  = (cp[1] >> 5) & 0x01;
+    unsigned prof  = cp[1] & 0x1F;
+    if (!prof) prof = 1;
+    uint32_t compat = ((uint32_t)cp[2] << 24) | ((uint32_t)cp[3] << 16) | ((uint32_t)cp[4] << 8) | cp[5];
+    uint32_t compatRev = ReverseBits32(compat);
+    if (!compatRev) compatRev = (prof == 2) ? 4u : 6u;
+    unsigned level = cp[12] ? cp[12] : 120u;
+    const char *spaceStr = (space == 1) ? "A" : (space == 2 ? "B" : (space == 3 ? "C" : ""));
+    NSMutableString *s = [NSMutableString stringWithFormat:@"hvc1.%s%u.%X.%c%u",
+                          spaceStr, prof, compatRev, tier ? 'H' : 'L', level];
+    int lastNonZero = -1;
+    for (int i = 0; i < 6; i++) if (cp[6 + i] != 0) lastNonZero = i;
+    if (lastNonZero >= 0) {
+        for (int i = 0; i <= lastNonZero; i++) [s appendFormat:@".%02X", cp[6 + i]];
+    } else {
+        [s appendString:LPS(".90")];
+    }
+    return s;
+}
+
+static NSString *ExtractCodecStringFromFormatDesc(CMVideoFormatDescriptionRef vf, BOOL isAVC, BOOL isHEVC) {
+    NSString *fallback = isHEVC ? LPS("hvc1.1.6.L120.90") : LPS("avc1.640028");
+    if (!vf) return fallback;
+    CFDictionaryRef exts = CMFormatDescriptionGetExtensions(vf);
+    if (!exts) return fallback;
+    NSDictionary *atoms = (__bridge NSDictionary *)CFDictionaryGetValue(exts, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+    if (![atoms isKindOfClass:NSDictionary.class]) return fallback;
+    if (isAVC) {
+        NSData *avcC = atoms[LPS("avcC")];
+        if ([avcC isKindOfClass:NSData.class] && avcC.length >= 4) {
+            const uint8_t *cp = avcC.bytes;
+            return LPFmt("avc1.%02x%02x%02x", cp[1], cp[2], cp[3]);
+        }
+    } else if (isHEVC) {
+        NSData *hvcC = atoms[LPS("hvcC")];
+        if ([hvcC isKindOfClass:NSData.class] && hvcC.length >= 13) {
+            return FormatHEVCCodecString(hvcC.bytes, hvcC.length);
+        }
+    }
+    return fallback;
+}
+
+static BOOL FindSubLangByCode(NSString *code, NSString **outIso3, NSString **outBcp47, NSString **outName);
+
 LP_DIRECT_MEMBERS
 @interface LPHlsServer : NSObject
 @property (nonatomic, readonly) NSURL *playlistURL;
@@ -1798,7 +1870,8 @@ LP_DIRECT_MEMBERS
           subDelaySec:(double)subDelay
            initialSec:(double)initialSec
              chapters:(NSArray<LPChapter *> *)chapters
-          artworkJPEG:(NSData *)artworkJPEG;
+          artworkJPEG:(NSData *)artworkJPEG
+        forChromecast:(BOOL)forChromecast;
 - (BOOL)startDirectFileWithPath:(NSString *)path
                        mimeType:(NSString *)mimeType
                    externalSubs:(NSArray<LPSubCue *> *)extSubs
@@ -1846,10 +1919,12 @@ LP_DIRECT_MEMBERS
     BOOL _transcodeAudio;
 
     // Direct file HTTP Range mode & Chromecast JPEG photo mode
+    BOOL _forChromecast;
     BOOL _directFileMode;
     int _directFd;
     uint64_t _directFileSize;
     NSString *_directMimeType;
+    NSString *_directExt;
     BOOL _castPhotoMode;
     NSData *_castPhotoJPEG;
 
@@ -1901,6 +1976,7 @@ LP_DIRECT_MEMBERS
     NSData *_masterM3U8;
     NSData *_castMasterM3U8;
     NSData *_indexM3U8;
+    NSData *_castIndexM3U8;
     NSMutableArray<LPHlsSubTrack *> *_subTracks;
     NSMutableArray<NSData *> *_subPlaylists;
     double _subDelaySec;
@@ -1962,12 +2038,15 @@ LP_DIRECT_MEMBERS
 - (NSString *)mediaContentType {
     if (_castPhotoMode) return LPS("image/jpeg");
     if (_directFileMode) return _directMimeType.length ? _directMimeType : LPS("video/mp4");
-    return LPS("application/x-mpegURL");
+    return LPS("application/x-mpegurl");
 }
 - (NSURL *)mediaURL {
     if (!_token.length || !_lanIP.length) return _playlistURL;
     if (_castPhotoMode) return [NSURL URLWithString:LPFmt("http://%@:%u/%@/photo.jpg?p=%llu", _lanIP, _port, _token, _photoRev)];
-    if (_directFileMode) return [NSURL URLWithString:LPFmt("http://%@:%u/%@/media", _lanIP, _port, _token)];
+    if (_directFileMode) {
+        NSString *ext = _directExt.length ? _directExt : LPS("mp4");
+        return [NSURL URLWithString:LPFmt("http://%@:%u/%@/media.%@", _lanIP, _port, _token, ext)];
+    }
     return [NSURL URLWithString:LPFmt("http://%@:%u/%@/cast.m3u8", _lanIP, _port, _token)];
 }
 - (NSURL *)artworkURL {
@@ -1983,6 +2062,9 @@ LP_DIRECT_MEMBERS
             LPHlsSubTrack *st = self->_subTracks[k];
             NSString *url = LPFmt("http://%@:%u/%@/sub_%lu_full.vtt?v=%llu",
                                   self->_lanIP, self->_port, self->_token, (unsigned long)k, self->_subRev);
+            NSString *bcp = nil;
+            if (st.lang.length) FindSubLangByCode(st.lang, NULL, &bcp, NULL);
+            NSString *lang = bcp.length ? bcp : (st.lang.length && ![st.lang isEqualToString:LPS("und")] ? st.lang : LPS("en"));
             [out addObject:@{
                 LPS("trackId"): @((NSInteger)(k + 1)),
                 LPS("type"): LPS("TEXT"),
@@ -1990,7 +2072,7 @@ LP_DIRECT_MEMBERS
                 LPS("trackContentId"): url,
                 LPS("trackContentType"): LPS("text/vtt"),
                 LPS("name"): st.name.length ? st.name : LPS("Subtitles"),
-                LPS("language"): st.lang.length ? st.lang : LPS("en"),
+                LPS("language"): lang,
             }];
         }
     });
@@ -2101,7 +2183,7 @@ LP_DIRECT_MEMBERS
     }
     [cm appendFormat:LPS("#EXT-X-STREAM-INF:BANDWIDTH=%llu,RESOLUTION=%ux%u,CODECS=\"%@\""), _bw, _rw, _rh, codecs];
     if (_demuxedAudio && _audioTracks.count > 1) [cm appendString:LPS(",AUDIO=\"aud\"")];
-    [cm appendString:LPS("\nindex.m3u8\n")];
+    [cm appendString:LPS("\ncast_index.m3u8\n")];
     _castMasterM3U8 = [cm dataUsingEncoding:NSUTF8StringEncoding];
 }
 
@@ -2204,7 +2286,21 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
 
     AVAssetReaderTrackOutput *aOut = nil;
     if (_avATrack) {
-        aOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:_avATrack outputSettings:nil];
+        NSDictionary *aReadOpts = nil;
+        if (_transcodeAudio) {
+            AudioChannelLayout acl = { .mChannelLayoutTag = kAudioChannelLayoutTag_Stereo };
+            aReadOpts = @{
+                AVFormatIDKey: @(kAudioFormatLinearPCM),
+                AVSampleRateKey: @48000,
+                AVNumberOfChannelsKey: @2,
+                AVChannelLayoutKey: [NSData dataWithBytes:&acl length:sizeof(acl)],
+                AVLinearPCMBitDepthKey: @32,
+                AVLinearPCMIsFloatKey: @YES,
+                AVLinearPCMIsBigEndianKey: @NO,
+                AVLinearPCMIsNonInterleaved: @NO,
+            };
+        }
+        aOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:_avATrack outputSettings:aReadOpts];
         aOut.alwaysCopiesSampleData = NO;
         if ([reader canAddOutput:aOut]) [reader addOutput:aOut]; else aOut = nil;
     }
@@ -2240,15 +2336,67 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
 
     NSMutableArray *aBufs = [NSMutableArray arrayWithCapacity:512];
     if (aOut && vBufs.count > 0) {
-        int64_t aMinNs = (firstPtsNs >= 0 ? firstPtsNs : startNs) - 40000000LL;
-        for (;;) {
-            CMSampleBufferRef sb = [aOut copyNextSampleBuffer];
-            if (!sb) break;
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
-            int64_t ptsNs = CMTIME_IS_NUMERIC(pts) ? (int64_t)llround(CMTimeGetSeconds(pts) * 1e9) : 0;
-            if (ptsNs < aMinNs) { CFRelease(sb); continue; }
-            if (!isLast && ptsNs >= cutPtsNs) { CFRelease(sb); break; }
-            [aBufs addObject:(__bridge_transfer id)sb];
+        if (_transcodeAudio) {
+            // Decode to 48kHz stereo Float32 PCM, encode to AAC-LC in memory, then feed as passthrough
+            // (AVAssetWriter MPEG4AppleHLS requires both video & audio inputs to be passthrough).
+            NSMutableData *pcmBuf = [NSMutableData dataWithCapacity:48000 * 8 * 8];
+            int64_t aMinNs = MAX((int64_t)0, (firstPtsNs >= 0 ? firstPtsNs : startNs) - 80000000LL);
+            int64_t aMaxNs = cutPtsNs + 40000000LL;
+            int64_t firstPcmNs = -1;
+            for (;;) {
+                CMSampleBufferRef sb = [aOut copyNextSampleBuffer];
+                if (!sb) break;
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+                int64_t ptsNs = CMTIME_IS_NUMERIC(pts) ? (int64_t)llround(CMTimeGetSeconds(pts) * 1e9) : 0;
+                if (ptsNs < aMinNs) { CFRelease(sb); continue; }
+                if (!isLast && ptsNs >= aMaxNs) { CFRelease(sb); break; }
+                CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+                if (bb) {
+                    size_t blen = CMBlockBufferGetDataLength(bb);
+                    if (blen > 0) {
+                        if (firstPcmNs < 0) firstPcmNs = ptsNs;
+                        NSUInteger oldLen = pcmBuf.length;
+                        [pcmBuf increaseLengthBy:blen];
+                        CMBlockBufferCopyDataBytes(bb, 0, blen, (uint8_t *)pcmBuf.mutableBytes + oldLen);
+                    }
+                }
+                CFRelease(sb);
+            }
+            if (pcmBuf.length >= 1024 * 8 && _aFmt) {
+                int64_t targetStart = (idx > 0 && firstPtsNs >= 0) ? firstPtsNs : 0;
+                int64_t firstAacNs = firstPcmNs >= 0 ? firstPcmNs : targetStart;
+                NSArray<NSData *> *aacPkts = EncodeFloat32StereoPCMToAAC(pcmBuf.bytes, pcmBuf.length,
+                                                                         firstPcmNs >= 0 ? firstPcmNs : 0,
+                                                                         targetStart, cutPtsNs, isLast, &firstAacNs);
+                int64_t base90 = (int64_t)llround((double)firstAacNs * 90000.0 / 1e9);
+                for (NSUInteger i = 0; i < aacPkts.count; i++) {
+                    NSData *ad = aacPkts[i];
+                    CMBlockBufferRef bb = NULL;
+                    if (ad.length > 0 && CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, ad.length,
+                            kCFAllocatorDefault, NULL, 0, ad.length, 0, &bb) == noErr && bb) {
+                        CMBlockBufferReplaceDataBytes(ad.bytes, bb, 0, ad.length);
+                        AudioStreamPacketDescription aspd = {0, 0, (UInt32)ad.length};
+                        int64_t pts90 = base90 + (int64_t)llround((double)i * 1024.0 * 90000.0 / 48000.0);
+                        CMSampleBufferRef sb = NULL;
+                        if (CMAudioSampleBufferCreateReadyWithPacketDescriptions(kCFAllocatorDefault, bb, _aFmt, 1,
+                                CMTimeMake(pts90, 90000), &aspd, &sb) == noErr && sb) {
+                            [aBufs addObject:(__bridge_transfer id)sb];
+                        }
+                        CFRelease(bb);
+                    }
+                }
+            }
+        } else {
+            int64_t aMinNs = (firstPtsNs >= 0 ? firstPtsNs : startNs) - 40000000LL;
+            for (;;) {
+                CMSampleBufferRef sb = [aOut copyNextSampleBuffer];
+                if (!sb) break;
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+                int64_t ptsNs = CMTIME_IS_NUMERIC(pts) ? (int64_t)llround(CMTimeGetSeconds(pts) * 1e9) : 0;
+                if (ptsNs < aMinNs) { CFRelease(sb); continue; }
+                if (!isLast && ptsNs >= cutPtsNs) { CFRelease(sb); break; }
+                [aBufs addObject:(__bridge_transfer id)sb];
+            }
         }
     }
     [reader cancelReading];
@@ -2924,14 +3072,14 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
     int one = 1;
     setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct timeval rto = {10, 0}, sto = {15, 0};
+    struct timeval rto = {30, 0}, sto = {30, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof(sto));
 
     char req[8192];
     size_t buffered = 0;
 
-    for (int reqNum = 0; reqNum < 64 && !atomic_load(&_stopped); reqNum++) {
+    for (int reqNum = 0; reqNum < 512 && !atomic_load(&_stopped); reqNum++) {
         char *hdrEnd = NULL;
         while (buffered < sizeof(req) - 1) {
             req[buffered] = '\0';
@@ -2949,15 +3097,36 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
         BOOL isHead = (strncmp(req, "HEAD ", 5) == 0);
         BOOL isGet  = (strncmp(req, "GET ", 4) == 0);
         if (isOpt) {
-            const char *r =
+            // Echo Access-Control-Request-Headers if sent, and ALWAYS grant Private Network Access
+            // (required by modern Chromium / Google TV CC1AD845 fetching http://<LAN-IP> from https://www.gstatic.com).
+            char allowHdrs[512] = "Range, Content-Type, Origin, Accept, Cache-Control, If-None-Match";
+            const char *acrh = strcasestr(req, "\r\nAccess-Control-Request-Headers:");
+            if (acrh) {
+                acrh += 33;
+                while (*acrh == ' ' || *acrh == '\t') acrh++;
+                const char *eol = strstr(acrh, "\r\n");
+                size_t hlen = eol ? (size_t)(eol - acrh) : strlen(acrh);
+                if (hlen > 0 && hlen < sizeof(allowHdrs) - 1) {
+                    memcpy(allowHdrs, acrh, hlen);
+                    allowHdrs[hlen] = '\0';
+                }
+            }
+            if (_forChromecast || _directFileMode || _castPhotoMode) {
+                const char *pna = strcasestr(req, "Access-Control-Request-Private-Network");
+                LPCastLog([NSString stringWithFormat:@"HTTP OPTIONS (PNA=%s, reqHdrs=%s)", pna ? "yes" : "no", allowHdrs]);
+            }
+            char r[1024];
+            int rl = snprintf(r, sizeof(r),
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Private-Network: true\r\n"
                 "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Range, Content-Type, Origin, Accept\r\n"
-                "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+                "Access-Control-Allow-Headers: %s\r\n"
+                "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n"
                 "Access-Control-Max-Age: 86400\r\n"
-                "Content-Length: 0\r\nConnection: keep-alive\r\n\r\n";
-            if (!SendAllBytes(cfd, r, strlen(r))) break;
+                "Content-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                allowHdrs);
+            if (!SendAllBytes(cfd, r, (size_t)rl)) break;
             if (buffered > reqLen) { memmove(req, req + reqLen, buffered - reqLen); buffered -= reqLen; }
             else buffered = 0;
             continue;
@@ -2984,10 +3153,12 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
         __block NSData *body = nil;
         const char *ctype = "application/octet-stream";
         BOOL streamDirectFile = NO;
+        NSString *relForLog = urlPath;
 
         if ([urlPath hasPrefix:prefix]) {
             NSString *rel = [urlPath substringFromIndex:prefix.length];
-            if ([rel isEqualToString:LPS("media")] && _directFileMode && _directFd >= 0) {
+            relForLog = rel;
+            if (([rel isEqualToString:LPS("media")] || [rel hasPrefix:LPS("media.")]) && _directFileMode && _directFd >= 0) {
                 streamDirectFile = YES;
                 ctype = _directMimeType.length ? _directMimeType.UTF8String : "video/mp4";
             } else if ([rel isEqualToString:LPS("art.jpg")] && _artworkJPEG.length) {
@@ -3008,7 +3179,11 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
             } else if ([rel isEqualToString:LPS("cast.m3u8")]) {
                 __block NSData *m = nil;
                 LPRunSync(_muxThread, ^{ m = self->_castMasterM3U8 ?: self->_masterM3U8; });
-                body = m; ctype = "application/x-mpegURL";
+                body = m; ctype = "application/x-mpegurl";
+            } else if ([rel isEqualToString:LPS("cast_index.m3u8")]) {
+                __block NSData *ix = nil;
+                LPRunSync(_muxThread, ^{ ix = self->_castIndexM3U8 ?: self->_indexM3U8; });
+                body = ix; ctype = "application/x-mpegurl";
             } else if ([rel isEqualToString:LPS("index.m3u8")]) {
                 __block NSData *ix = nil;
                 LPRunSync(_muxThread, ^{ ix = self->_indexM3U8; });
@@ -3023,7 +3198,7 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
                 ctype = "video/mp4";
             } else if ([rel isEqualToString:LPS("photo.m4s")] && _photoMode) {
                 LPRunSync(_muxThread, ^{ body = self->_photoSegData; });
-                ctype = "video/iso.segment";
+                ctype = "video/mp4";
             } else if ([rel isEqualToString:LPS("iframes.m3u8")]) {
                 body = _iframesM3U8; ctype = "application/vnd.apple.mpegurl";
             } else if ([rel isEqualToString:LPS("iframe_init.mp4")]) {
@@ -3033,13 +3208,13 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
                 NSInteger idx = [[rel substringWithRange:NSMakeRange(7, rel.length - 11)] integerValue];
                 if (idx >= 0 && (NSUInteger)idx < _segCount) {
                     body = [self buildIFrameAtIndex:(NSUInteger)idx];
-                    ctype = "video/iso.segment";
+                    ctype = "video/mp4";
                 }
             } else if ([rel hasPrefix:LPS("seg_")] && [rel hasSuffix:LPS(".m4s")]) {
                 NSInteger idx = [[rel substringWithRange:NSMakeRange(4, rel.length - 8)] integerValue];
                 if (idx >= 0 && (NSUInteger)idx < _segCount) {
                     body = [self buildSegmentAtIndex:(NSUInteger)idx];
-                    ctype = "video/iso.segment";
+                    ctype = "video/mp4";
                     if ((NSUInteger)idx + 1 < _segCount) [self prefetchSegmentAtIndex:(NSUInteger)idx + 1];
                     if ((NSUInteger)idx + 2 < _segCount) [self prefetchSegmentAtIndex:(NSUInteger)idx + 2];
                 }
@@ -3055,7 +3230,7 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
                     LPHlsAudioTrack *at = _audioTracks[(NSUInteger)aIdx];
                     if (!at.hdrData.length) [self buildAudioSegmentAtIndex:0 trackIndex:(NSUInteger)aIdx];
                     body = at.hdrData;
-                    ctype = "video/mp4";
+                    ctype = "audio/mp4";
                 }
             } else if ([rel hasPrefix:LPS("aud_")] && [rel hasSuffix:LPS(".m4s")]) {
                 NSString *mid = [rel substringWithRange:NSMakeRange(4, rel.length - 8)];
@@ -3065,7 +3240,7 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
                     NSInteger sIdx = [[mid substringFromIndex:us.location + 1] integerValue];
                     if (aIdx >= 0 && (NSUInteger)aIdx < _audioTracks.count && sIdx >= 0 && (NSUInteger)sIdx < _segCount) {
                         body = [self buildAudioSegmentAtIndex:(NSUInteger)sIdx trackIndex:(NSUInteger)aIdx];
-                        ctype = "video/iso.segment";
+                        ctype = "audio/mp4";
                         if ((NSUInteger)sIdx + 1 < _segCount)
                             [self prefetchAudioSegmentAtIndex:(NSUInteger)sIdx + 1 trackIndex:(NSUInteger)aIdx];
                     }
@@ -3091,11 +3266,12 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
             }
         }
 
-        const char *connHdr = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64" : "Connection: close";
+        const char *connHdr = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=512" : "Connection: close";
         const char *corsHdr = "Access-Control-Allow-Origin: *\r\n"
+                              "Access-Control-Allow-Private-Network: true\r\n"
                               "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
-                              "Access-Control-Allow-Headers: Range, Content-Type\r\n"
-                              "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges";
+                              "Access-Control-Allow-Headers: Range, Content-Type, Origin, Accept\r\n"
+                              "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type";
         BOOL okSend = YES;
         if (streamDirectFile) {
             uint64_t total = _directFileSize;
@@ -3104,19 +3280,30 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
             const char *rng = strcasestr(req, "\r\nRange: bytes=");
             if (rng && total > 0) {
                 rng += 15;
-                char *dash = NULL;
-                unsigned long long s = strtoull(rng, &dash, 10);
-                if (dash && *dash == '-') {
-                    unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
-                    if (s < total) {
-                        rStart = s;
-                        rEnd = MIN(total - 1, MAX(s, e));
+                if (*rng == '-') {
+                    unsigned long long suf = strtoull(rng + 1, NULL, 10);
+                    if (suf > 0) {
+                        rStart = (suf < total) ? (total - suf) : 0;
+                        rEnd = total - 1;
                         partial = YES;
+                    }
+                } else {
+                    char *dash = NULL;
+                    unsigned long long s = strtoull(rng, &dash, 10);
+                    if (dash && *dash == '-') {
+                        unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
+                        if (s < total) {
+                            rStart = s;
+                            rEnd = MIN(total - 1, MAX(s, e));
+                            partial = YES;
+                        }
                     }
                 }
             }
             uint64_t sendLen = total > 0 ? (rEnd - rStart + 1) : 0;
-            char hdr[768];
+            LPCastLog([NSString stringWithFormat:@"HTTP %s %@ -> %d (%llu bytes, %s)",
+                       isHead ? "HEAD" : "GET", relForLog, partial ? 206 : 200, sendLen, ctype]);
+            char hdr[1024];
             int hlen = partial
                 ? snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
@@ -3141,7 +3328,10 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
                 free(ioBuf);
             }
         } else if (!body) {
-            char r[512];
+            if (_forChromecast || _directFileMode || _castPhotoMode) {
+                LPCastLog([NSString stringWithFormat:@"HTTP %s %@ -> 404", isHead ? "HEAD" : "GET", relForLog]);
+            }
+            char r[768];
             int rlen = snprintf(r, sizeof(r), "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n%s\r\n%s\r\n\r\n", corsHdr, connHdr);
             okSend = SendAllBytes(cfd, r, (size_t)rlen);
         } else {
@@ -3151,20 +3341,33 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
             const char *rng = strcasestr(req, "\r\nRange: bytes=");
             if (rng && total > 0) {
                 rng += 15;
-                char *dash = NULL;
-                unsigned long long s = strtoull(rng, &dash, 10);
-                if (dash && *dash == '-') {
-                    unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
-                    if (s < total) {
-                        rStart = (size_t)s;
-                        rEnd = (size_t)MIN((unsigned long long)(total - 1), MAX(s, e));
+                if (*rng == '-') {
+                    unsigned long long suf = strtoull(rng + 1, NULL, 10);
+                    if (suf > 0) {
+                        rStart = (suf < total) ? (size_t)(total - suf) : 0;
+                        rEnd = total - 1;
                         partial = YES;
+                    }
+                } else {
+                    char *dash = NULL;
+                    unsigned long long s = strtoull(rng, &dash, 10);
+                    if (dash && *dash == '-') {
+                        unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
+                        if (s < total) {
+                            rStart = (size_t)s;
+                            rEnd = (size_t)MIN((unsigned long long)(total - 1), MAX(s, e));
+                            partial = YES;
+                        }
                     }
                 }
             }
 
             size_t sendLen = total > 0 ? (rEnd - rStart + 1) : 0;
-            char hdr[768];
+            if (_forChromecast || _directFileMode || _castPhotoMode) {
+                LPCastLog([NSString stringWithFormat:@"HTTP %s %@ -> %d (%zu bytes, %s)",
+                           isHead ? "HEAD" : "GET", relForLog, partial ? 206 : 200, sendLen, ctype]);
+            }
+            char hdr[1024];
             int hlen;
             if (partial) {
                 hlen = snprintf(hdr, sizeof(hdr),
@@ -3257,6 +3460,9 @@ static NSString *EscapeM3U8Attr(NSString *s) {
     _directFd = fd;
     _directFileSize = (uint64_t)st.st_size;
     _directMimeType = mimeType.length ? mimeType : LPS("video/mp4");
+    NSString *pe = path.pathExtension.lowercaseString;
+    if ([_directMimeType isEqualToString:LPS("video/webm")]) _directExt = LPS("webm");
+    else _directExt = pe.length ? pe : LPS("mp4");
     _subDelaySec = subDelay;
     _artworkJPEG = artworkJPEG;
     _title = path.lastPathComponent.stringByDeletingPathExtension;
@@ -3365,7 +3571,9 @@ static NSString *FormatIsoDateOffset(double sec) {
           subDelaySec:(double)subDelay
            initialSec:(double)initialSec
              chapters:(NSArray<LPChapter *> *)chapters
-          artworkJPEG:(NSData *)artworkJPEG {
+          artworkJPEG:(NSData *)artworkJPEG
+        forChromecast:(BOOL)forChromecast {
+    _forChromecast = forChromecast;
     _subDelaySec = subDelay;
     _title = path.lastPathComponent.stringByDeletingPathExtension;
     _artworkJPEG = artworkJPEG;
@@ -3429,7 +3637,9 @@ static NSString *FormatIsoDateOffset(double sec) {
         isAVC  = [_vTrack.codecID isEqualToString:LPS("V_MPEG4/ISO/AVC")];
         isHEVC = [_vTrack.codecID isEqualToString:LPS("V_MPEGH/ISO/HEVC")];
         if (!_vTrack || (!isAVC && !isHEVC)) {
-            _rejectReason = LPS("AirPlay requires H.264 or HEVC — use Screen Mirroring for this codec");
+            _rejectReason = forChromecast
+                ? LPS("Chromecast HLS requires H.264 or HEVC video")
+                : LPS("AirPlay requires H.264 or HEVC — use Screen Mirroring for this codec");
             [self stop];
             return NO;
         }
@@ -3450,12 +3660,13 @@ static NSString *FormatIsoDateOffset(double sec) {
             if (fps >= 10.0 && fps <= 120.5) _frameRate = fps;
         }
 
-        // Build HLS audio renditions (multi-track demuxed audio when >1 audio track, else single muxed stream).
-        // Note: E-AC-3 in HLS fMP4 requires a bitstream-parsed dec3 box and isn't universal on AirPlay 2 TVs,
-        // and multi-track HLS AUDIO groups require a uniform codec across renditions; transcode to 48kHz AAC-LC
-        // whenever needed (priming-compensated, ~6 ms/segment).
-        BOOL forceUniformAAC = NO;
-        if (rawAuds.count > 1) {
+        // Build HLS audio renditions.
+        // - For Apple AirPlay: multi-track demuxed audio when >1 audio track, AC-3 passthrough when uniform.
+        // - For Chromecast / Google TV (Chrome MSE / Shaka): ALWAYS single muxed video+audio track and ALWAYS
+        //   transcode non-AAC audio (including AC-3, E-AC-3, FLAC, Opus, Vorbis, PCM, ALAC, MP3) to universal
+        //   48 kHz stereo AAC-LC (mp4a.40.2) so MSE never rejects AC-3 on non-passthrough TVs!
+        BOOL forceUniformAAC = forChromecast;
+        if (!forceUniformAAC && rawAuds.count > 1) {
             NSString *firstCid = nil;
             for (LPMediaTrackInfo *a in rawAuds) {
                 BOOL pass = IsMP4PassthroughAudio(a.codecID) && ![a.codecID isEqualToString:LPS("A_EAC3")];
@@ -3468,11 +3679,18 @@ static NSString *FormatIsoDateOffset(double sec) {
             CMAudioFormatDescriptionRef af = NULL, sf = NULL;
             BOOL xcod = NO;
             NSString *ac = LPS("mp4a.40.2");
-            BOOL canPass = IsMP4PassthroughAudio(a.codecID) && ![a.codecID isEqualToString:LPS("A_EAC3")] &&
-                           (!forceUniformAAC || ![a.codecID isEqualToString:LPS("A_AC3")]);
+            BOOL isAAC = [a.codecID isEqualToString:LPS("A_AAC")] || [a.codecID hasPrefix:LPS("A_AAC/")];
+            BOOL canPass = forChromecast
+                ? isAAC
+                : (IsMP4PassthroughAudio(a.codecID) && ![a.codecID isEqualToString:LPS("A_EAC3")] &&
+                   (!forceUniformAAC || ![a.codecID isEqualToString:LPS("A_AC3")]));
             if (canPass) {
                 af = CreateAudioFormat(a);
                 if ([a.codecID isEqualToString:LPS("A_AC3")]) ac = LPS("ac-3");
+                else if (isAAC && a.codecPrivate.length >= 2) {
+                    uint8_t objType = (((const uint8_t *)a.codecPrivate.bytes)[0] >> 3) & 0x1F;
+                    if (objType == 5 || objType == 29) ac = LPS("mp4a.40.5");
+                }
             } else {
                 sf = CreateAudioFormat(a);
                 if (sf) { af = CreateAAC48kStereoFormat(); xcod = (af != NULL); }
@@ -3495,16 +3713,17 @@ static NSString *FormatIsoDateOffset(double sec) {
             if (sf) CFRelease(sf);
         }
 
-        if (_audioTracks.count > 1) {
+        if (!forChromecast && _audioTracks.count > 1) {
             _demuxedAudio = YES;
             _aCodecStr = _audioTracks[defAudioIdx].codecStr;
-        } else if (_audioTracks.count == 1) {
-            LPHlsAudioTrack *only = _audioTracks[0];
-            _aTrack = only.track;
-            _aFmt = (CMAudioFormatDescriptionRef)CFRetain([only fmt]);
-            if ([only srcFmt]) _srcAudioFmt = (CMAudioFormatDescriptionRef)CFRetain([only srcFmt]);
-            _transcodeAudio = only.transcode;
-            _aCodecStr = only.codecStr;
+        } else if (_audioTracks.count >= 1) {
+            // Pick preferred/default decodable track (automatically skips undecodable DTS/TrueHD if another exists).
+            LPHlsAudioTrack *picked = _audioTracks[defAudioIdx < _audioTracks.count ? defAudioIdx : 0];
+            _aTrack = picked.track;
+            _aFmt = (CMAudioFormatDescriptionRef)CFRetain([picked fmt]);
+            if ([picked srcFmt]) _srcAudioFmt = (CMAudioFormatDescriptionRef)CFRetain([picked srcFmt]);
+            _transcodeAudio = picked.transcode;
+            _aCodecStr = picked.codecStr;
         }
 
         __block uint64_t cueBytes = 0;
@@ -3547,13 +3766,10 @@ static NSString *FormatIsoDateOffset(double sec) {
             const uint8_t *cp = _vTrack.codecPrivate.bytes;
             _vCodecStr = LPFmt("avc1.%02x%02x%02x", cp[1], cp[2], cp[3]);
         } else if (isHEVC && _vTrack.codecPrivate.length >= 13) {
-            const uint8_t *cp = _vTrack.codecPrivate.bytes;
-            unsigned prof = cp[1] & 0x1F;
-            unsigned level = cp[12];
-            _vCodecStr = LPFmt("hvc1.%u.4.L%u.B0", prof ?: 1, level ?: 120);
+            _vCodecStr = FormatHEVCCodecString(_vTrack.codecPrivate.bytes, _vTrack.codecPrivate.length);
         }
     } else {
-        // Fallback: AVURLAsset passthrough mode (MP4/M4V/MOV with external WebVTT subtitles)
+        // Fallback: AVURLAsset passthrough mode (MP4/M4V/MOV with external WebVTT subs or Chromecast audio transcode)
         if (_bytes) { munmap((void *)_bytes, _fileLen); _bytes = NULL; _fileLen = 0; }
         if (_fd >= 0) { close(_fd); _fd = -1; }
         struct stat st;
@@ -3562,7 +3778,7 @@ static NSString *FormatIsoDateOffset(double sec) {
         _avVTrack = [_avAsset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         _avATrack = [_avAsset tracksWithMediaType:AVMediaTypeAudio].firstObject;
         if (!_avVTrack) {
-            _rejectReason = LPS("No video track found for AirPlay");
+            _rejectReason = forChromecast ? LPS("No video track found to cast") : LPS("No video track found for AirPlay");
             [self stop];
             return NO;
         }
@@ -3574,7 +3790,9 @@ static NSString *FormatIsoDateOffset(double sec) {
         isAVC = (sub == kCMVideoCodecType_H264);
         isHEVC = (sub == kCMVideoCodecType_HEVC || sub == 'hev1');
         if (!isAVC && !isHEVC) {
-            _rejectReason = LPS("AirPlay subtitles require H.264 or HEVC");
+            _rejectReason = forChromecast
+                ? LPS("Chromecast HLS requires H.264 or HEVC video")
+                : LPS("AirPlay subtitles require H.264 or HEVC");
             [self stop];
             return NO;
         }
@@ -3586,13 +3804,22 @@ static NSString *FormatIsoDateOffset(double sec) {
             _frameRate = (double)_avVTrack.nominalFrameRate;
         if (_avATrack) {
             CMFormatDescriptionRef af = (__bridge CMFormatDescriptionRef)_avATrack.formatDescriptions.firstObject;
-            if (af) _aFmt = (CMAudioFormatDescriptionRef)CFRetain(af);
+            if (af) {
+                FourCharCode asub = CMFormatDescriptionGetMediaSubType(af);
+                if (forChromecast && asub != kAudioFormatMPEG4AAC) {
+                    _aFmt = CreateAAC48kStereoFormat();
+                    _transcodeAudio = (_aFmt != NULL);
+                    _aCodecStr = LPS("mp4a.40.2");
+                } else {
+                    _aFmt = (CMAudioFormatDescriptionRef)CFRetain(af);
+                }
+            }
         }
         _avAssetMode = YES;
         CGSize nat = CGSizeApplyAffineTransform(_avVTrack.naturalSize, _avVTrack.preferredTransform);
         _rw = (uint32_t)MAX(1.0, fabs(nat.width));
         _rh = (uint32_t)MAX(1.0, fabs(nat.height));
-        _vCodecStr = isHEVC ? LPS("hvc1.1.6.L120.90") : LPS("avc1.640028");
+        _vCodecStr = ExtractCodecStringFromFormatDesc(_vFmt, isAVC, isHEVC);
         int64_t stepNs = 8000000000LL;
         for (int64_t t = 0; t < _durNs; t += stepNs) {
             if (t > 0 && _durNs - t < 2000000000LL) break;
@@ -3613,16 +3840,18 @@ static NSString *FormatIsoDateOffset(double sec) {
         if (d > maxDur) maxDur = d;
     }
 
-    // Pre-warm segment 0 (init.mp4), default audio track 0 (if demuxed), iframe 0 (trick play), and mid-movie curIdx!
+    // Pre-warm segment 0 (init.mp4), default audio track 0 (if demuxed), iframe 0 (Apple TV trick play), and mid-movie curIdx!
     if (![self buildSegmentAtIndex:0] || !_initData.length) {
-        _rejectReason = LPS("Couldn’t prepare HLS AirPlay stream — use Screen Mirroring");
+        _rejectReason = forChromecast
+            ? LPS("Couldn’t prepare HLS stream for Chromecast")
+            : LPS("Couldn’t prepare HLS AirPlay stream — use Screen Mirroring");
         [self stop];
         return NO;
     }
     if (_demuxedAudio && _audioTracks.count > 1) {
         [self buildAudioSegmentAtIndex:0 trackIndex:defAudioIdx];
     }
-    BOOL okIframe = ([self buildIFrameAtIndex:0] != nil && _iframeInitData.length > 0);
+    BOOL okIframe = !forChromecast && ([self buildIFrameAtIndex:0] != nil && _iframeInitData.length > 0);
     if (initialSec > 1.0 && _segCount > 1) {
         int64_t initNs = (int64_t)(initialSec * 1e9);
         NSUInteger curIdx = 0;
@@ -3641,9 +3870,12 @@ static NSString *FormatIsoDateOffset(double sec) {
     if (openedDemux && _segCount > 1 && _targetDur < 10) _targetDur = 10;
 
     NSMutableString *idxPl = [NSMutableString stringWithCapacity:_segCount * 36 + 384];
-    [idxPl appendFormat:LPS("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n"
-                            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
-                            "#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n"), _targetDur];
+    NSMutableString *castIdxPl = [NSMutableString stringWithCapacity:_segCount * 36 + 256];
+    NSString *idxHdr = LPFmt("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n"
+                             "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                             "#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n", _targetDur);
+    [idxPl appendString:idxHdr];
+    [castIdxPl appendString:idxHdr];
     if (_chapters.count > 0) {
         [idxPl appendString:LPS("#EXT-X-PROGRAM-DATE-TIME:2000-01-01T00:00:00.000Z\n")];
         double totalSec = MAX(1.0, (double)_durNs / 1e9);
@@ -3656,10 +3888,14 @@ static NSString *FormatIsoDateOffset(double sec) {
         }
     }
     for (NSUInteger i = 0; i < _segCount; i++) {
-        [idxPl appendFormat:LPS("#EXTINF:%.3f,\nseg_%lu.m4s\n"), _segDursSec[i], (unsigned long)i];
+        NSString *segLine = LPFmt("#EXTINF:%.3f,\nseg_%lu.m4s\n", _segDursSec[i], (unsigned long)i);
+        [idxPl appendString:segLine];
+        [castIdxPl appendString:segLine];
     }
     [idxPl appendString:LPS("#EXT-X-ENDLIST\n")];
+    [castIdxPl appendString:LPS("#EXT-X-ENDLIST\n")];
     _indexM3U8 = [idxPl dataUsingEncoding:NSUTF8StringEncoding];
+    _castIndexM3U8 = [castIdxPl dataUsingEncoding:NSUTF8StringEncoding];
 
     if (_demuxedAudio && _audioTracks.count > 1) {
         for (NSUInteger a = 0; a < _audioTracks.count; a++) {
@@ -3690,11 +3926,13 @@ static NSString *FormatIsoDateOffset(double sec) {
 
     if (!_demuxedAudio) {
         if (_aFmt && _initHasAudio) {
-            if (_avAssetMode) {
+            if (_avAssetMode && !_transcodeAudio) {
                 FourCharCode asub = CMFormatDescriptionGetMediaSubType(_aFmt);
                 if (asub == kAudioFormatAC3) _aCodecStr = LPS("ac-3");
                 else if (asub == kAudioFormatEnhancedAC3) _aCodecStr = LPS("ec-3");
                 else _aCodecStr = LPS("mp4a.40.2");
+            } else if (_avAssetMode && _transcodeAudio) {
+                _aCodecStr = LPS("mp4a.40.2");
             }
         } else {
             _aCodecStr = nil;
@@ -7483,7 +7721,7 @@ static NSString *CastMimeTypeForPath(NSString *path, BOOL *outUseHls) {
     if ([ext isEqualToString:LPS("wav")]) return LPS("audio/wav");
     if ([ext isEqualToString:LPS("ogg")] || [ext isEqualToString:LPS("opus")] || [ext isEqualToString:LPS("oga")]) return LPS("audio/ogg");
     if (outUseHls) *outUseHls = YES;
-    return LPS("application/x-mpegURL");
+    return LPS("application/x-mpegurl");
 }
 
 - (void)hitChromecastBtn:(id)sender {
@@ -7652,6 +7890,22 @@ static NSString *CastMimeTypeForPath(NSString *path, BOOL *outUseHls) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL useHls = NO;
         NSString *mime = CastMimeTypeForPath(srcPath, &useHls);
+        // For MP4/M4V files, check if audio is AC-3/E-AC-3/ALAC/PCM (rejected by Google TV Chrome MSE);
+        // if so, route through HLS with lossless video passthrough + on-the-fly AAC-LC audio transcode!
+        if (!useHls && !isAudio && [mime isEqualToString:LPS("video/mp4")]) {
+            AVURLAsset *probe = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:srcPath] options:nil];
+            AVAssetTrack *at = [probe tracksWithMediaType:AVMediaTypeAudio].firstObject;
+            if (at) {
+                CMFormatDescriptionRef af = (__bridge CMFormatDescriptionRef)at.formatDescriptions.firstObject;
+                if (af) {
+                    FourCharCode asub = CMFormatDescriptionGetMediaSubType(af);
+                    if (asub != kAudioFormatMPEG4AAC && asub != kAudioFormatMPEGLayer3) {
+                        useHls = YES;
+                        mime = LPS("application/x-mpegurl");
+                    }
+                }
+            }
+        }
         LPHlsServer *srv = [LPHlsServer new];
         BOOL ok = NO;
         if (useHls && !isAudio) {
@@ -7665,7 +7919,21 @@ static NSString *CastMimeTypeForPath(NSString *path, BOOL *outUseHls) {
                         subDelaySec:subDelay
                          initialSec:cur
                            chapters:chaps
-                        artworkJPEG:artJpg];
+                        artworkJPEG:artJpg
+                      forChromecast:YES];
+            // Fallback for VP8/VP9/AV1 MKVs: Google TV decodes WebM-compatible codecs natively as video/webm!
+            if (!ok && [srcPath.pathExtension.lowercaseString isEqualToString:LPS("mkv")]) {
+                [srv stop];
+                srv = [LPHlsServer new];
+                ok = [srv startDirectFileWithPath:srcPath
+                                         mimeType:LPS("video/webm")
+                                     externalSubs:extSubs
+                                  externalSubName:extName
+                                  externalSubLang:extLang
+                              externalSubsEnabled:extEnabled
+                                      subDelaySec:subDelay
+                                      artworkJPEG:artJpg];
+            }
         } else {
             ok = [srv startDirectFileWithPath:srcPath
                                      mimeType:mime
@@ -8855,7 +9123,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
                          subDelaySec:subDelay
                           initialSec:cur
                             chapters:chaps
-                         artworkJPEG:artJpg];
+                         artworkJPEG:artJpg
+                       forChromecast:NO];
         dispatch_async(dispatch_get_main_queue(), ^{
             LPVideoHostView *s = weakSelf;
             if (!s || s->_airplayGen != gen || ![s->_path isEqual:srcPath]) {

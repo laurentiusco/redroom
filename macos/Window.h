@@ -267,6 +267,7 @@ LP_DIRECT_MEMBERS
 @end
 
 NSImage *LPCastGlyphImage(BOOL active);
+void LPCastLog(NSString *line);
 NSData *LPCastEncodeMessage(NSString *sourceId, NSString *destId, NSString *ns, NSString *jsonPayload);
 BOOL LPCastDecodeMessage(const uint8_t *bytes, size_t len,
                          NSString **outSource, NSString **outDest,

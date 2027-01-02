@@ -4,12 +4,12 @@
 
 # Redroom
 
-**A 964 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
+**A 980 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
 
 Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, select text directly on photos or paused video frames, pick screen colors with the native eyedropper, compare or watch up to 4 items in a resizable split view, zoom and pan live video, compress images or 400 MB screen recordings to a target size (JPEG, HEIC, AVIF, JPEG XL, WebP, PNG, MP4) right from Redroom or Finder Quick Actions, cast videos, audio, photos, and slideshows to **AirPlay 2** or **Chromecast / Google TV** with HDR10/HLG, Match Frame Rate, multi-track audio, scrub thumbnails, and live WebVTT subtitles, or browse your Apple Photos library.<br />
 Signed, Apple notarized, Sparkle-compatible in-app updates, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.15.1 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.15.2 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
@@ -21,7 +21,7 @@ Redroom opens photos, videos, and audio straight from disk and stays out of your
 
 For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, cinema-mode auto-hiding titlebars during playback, a clickable "Resumed at MM:SS · Start Over" pill when continuing long videos, a real 120-bar RMS audio waveform scrubber with embedded FLAC artwork, Lossless metadata, and an ambient blurred album-art backdrop, zero-disk **AirPlay 2** and **Chromecast / Google TV (`CastV2` over TLS)** casting via an in-process fMP4 HLS and HTTP Range server (continuous casting across episodes, audio tracks, and photo slideshows, native VP9/AV1 WebM streaming to Google TV, HDR10/HLG and Match Frame Rate signaling, multi-track audio switching, I-frame scrub preview thumbnails, chapter markers, sample-locked A/V, and live WebVTT subtitles), optional Plex-style OpenSubtitles lookup (off by default), macOS Accessibility Captions styling, headphone-disconnect and screen-lock auto-pause, Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, HLS network streams, and on-device Compress to Target Size (`⇧⌥⌘E`) so a 400 MB screen recording or iPhone clip fits under 8 MB, 10 MB, 25 MB, or 100 MB for Discord, Slack, or email without uploading private footage or wrestling with HandBrake. After any export, a draggable chip lets you drag the finished file straight into Slack, Discord, Mail, or Finder.
 
-The signed, Apple-notarized `Redroom.app` bundle is 964 KB (488 KB zipped).
+The signed, Apple-notarized `Redroom.app` bundle is 980 KB (495 KB zipped).
 
 ## Why Redroom
 
@@ -42,7 +42,7 @@ The signed, Apple-notarized `Redroom.app` bundle is 964 KB (488 KB zipped).
 | AirPlay 2 & Chromecast / Google TV casting (MKV/WebM/TS/FLV/MP4, audio, photos & slideshows, HDR10/HLG, Match Frame Rate, multi-audio, scrub previews, WebVTT subtitles) | Yes | No | MP4/MOV AirPlay only | Chromecast only (no AirPlay Video) |
 | Picture-in-Picture (`⌃⌘P`), Float-on-Top (`⌃⌘T`), 200% boost | Yes | No | PiP & Float | Partial |
 | Chapters, SRT/VTT/ASS subtitles, Accessibility Captions, opt-in OpenSubtitles (`⇧⌘S`), A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
-| Signed & notarized bundle size | **964 KB** | System app | System app | ~120 MB+ |
+| Signed & notarized bundle size | **980 KB** | System app | System app | ~120 MB+ |
 
 Redroom talks directly to AppKit, ImageIO, VideoToolbox, AudioToolbox, AVKit, and PhotoKit. Trackpad gestures (pinch-to-zoom, two-finger double-tap, horizontal swipe, inertial pan), AirPlay, Picture-in-Picture, and HDR output work natively instead of through a cross-platform wrapper.
 
@@ -58,7 +58,7 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.15.1-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`. Redroom includes a native Sparkle-compatible updater (`Redroom -> Check for Updates…`) backed by a standard `appcast.xml` feed that verifies SHA-256 checksums and the Apple Developer ID signature before swapping the app and relaunching.
+Download `Redroom-1.15.2-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`. Redroom includes a native Sparkle-compatible updater (`Redroom -> Check for Updates…`) backed by a standard `appcast.xml` feed that verifies SHA-256 checksums and the Apple Developer ID signature before swapping the app and relaunching.
 
 ### Build from source
 
@@ -97,7 +97,7 @@ Image compression and conversion natively support JPEG, HEIC, AVIF, PNG, JPEG 20
 
 Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.30`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling the Blood core with `--opt z --lto full` alongside a full-LTO Objective-C unity build keeps the notarized `Redroom.app` bundle at 964 KB (925 KB signed Mach-O binary), including five container demuxers, subtitle parsers, an HTTP/1.1 fMP4 HLS and Range media server, native AirPlay 2 and Google Cast (`CastV2` over TLS) clients, target-size compression planner, Vision Live Text, audio waveform rendering, and a Sparkle-compatible in-app updater.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling the Blood core with `--opt z --lto full` alongside a full-LTO Objective-C unity build keeps the notarized `Redroom.app` bundle at 980 KB (941 KB signed Mach-O binary), including five container demuxers, subtitle parsers, an HTTP/1.1 fMP4 HLS and Range media server, native AirPlay 2 and Google Cast (`CastV2` over TLS) clients, target-size compression planner, Vision Live Text, audio waveform rendering, and a Sparkle-compatible in-app updater.
 - **Explicit OS boundary (`needs { Mac }`).** Every platform call (AppKit views, ImageIO, PhotoKit, AVKit, FSEvents, Finder operations, preferences) crosses one `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
 - **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`, `MkvPacket`) and borrowed `[u8]` slices pass directly between Blood and Objective-C. Folder scans, Photos fetches, track metadata, and EXIF data move as packed little-endian byte buffers instead of JSON.
 - **Five pure-Blood container demuxers.** `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` parse Matroska/WebM (tracks, `SeekHead`, `Cues`, clusters, chapters, Xiph/Fixed/EBML lacing), MPEG-TS/BDAV (`PAT`/`PMT`/`PES`, Annex-B to `avcC`/`hvcC`, ADTS to AAC), RIFF AVI (`hdrl`/`strl`/`movi`/`idx1`), FLV (AVC/AAC/MP3), Ogg (OpusHead, 3-header Vorbis Xiph, OggFLAC), and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file. Compressed packets go directly into macOS `VideoToolbox` (H.264, HEVC, VP9, AV1, ProRes, MPEG-2, MJPEG) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No FFmpeg, no `libmpv`, no external codecs.
