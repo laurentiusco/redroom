@@ -1899,6 +1899,7 @@ LP_DIRECT_MEMBERS
     NSData *_initData;
     BOOL _initHasAudio;
     NSData *_masterM3U8;
+    NSData *_castMasterM3U8;
     NSData *_indexM3U8;
     NSMutableArray<LPHlsSubTrack *> *_subTracks;
     NSMutableArray<NSData *> *_subPlaylists;
@@ -1961,13 +1962,13 @@ LP_DIRECT_MEMBERS
 - (NSString *)mediaContentType {
     if (_castPhotoMode) return LPS("image/jpeg");
     if (_directFileMode) return _directMimeType.length ? _directMimeType : LPS("video/mp4");
-    return LPS("application/x-mpegurl");
+    return LPS("application/x-mpegURL");
 }
 - (NSURL *)mediaURL {
     if (!_token.length || !_lanIP.length) return _playlistURL;
     if (_castPhotoMode) return [NSURL URLWithString:LPFmt("http://%@:%u/%@/photo.jpg?p=%llu", _lanIP, _port, _token, _photoRev)];
     if (_directFileMode) return [NSURL URLWithString:LPFmt("http://%@:%u/%@/media", _lanIP, _port, _token)];
-    return _playlistURL;
+    return [NSURL URLWithString:LPFmt("http://%@:%u/%@/cast.m3u8", _lanIP, _port, _token)];
 }
 - (NSURL *)artworkURL {
     if (!_artworkJPEG.length || !_token.length || !_lanIP.length) return nil;
@@ -2084,6 +2085,24 @@ LP_DIRECT_MEMBERS
         [master appendString:LPS(",URI=\"iframes.m3u8\"\n")];
     }
     _masterM3U8 = [master dataUsingEncoding:NSUTF8StringEncoding];
+
+    // Clean HLS master playlist for Google Cast (Shaka Player): no duplicate HLS subtitle group
+    // (Cast loads subtitles cleanly via external WebVTT tracks in LOAD) and no Apple I-frame trick play.
+    NSMutableString *cm = [NSMutableString stringWithCapacity:512];
+    [cm appendString:LPS("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n")];
+    if (_demuxedAudio && _audioTracks.count > 1) {
+        for (NSUInteger a = 0; a < _audioTracks.count; a++) {
+            LPHlsAudioTrack *at = _audioTracks[a];
+            [cm appendFormat:LPS("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"%@\",LANGUAGE=\"%@\","
+                                 "CHANNELS=\"%u\",DEFAULT=%s,AUTOSELECT=YES,URI=\"aud_%lu.m3u8\"\n"),
+             EscapeM3U8Attr(at.name), EscapeM3U8Attr(at.lang), at.channels ?: 2,
+             at.isDefault ? "YES" : "NO", (unsigned long)a];
+        }
+    }
+    [cm appendFormat:LPS("#EXT-X-STREAM-INF:BANDWIDTH=%llu,RESOLUTION=%ux%u,CODECS=\"%@\""), _bw, _rw, _rh, codecs];
+    if (_demuxedAudio && _audioTracks.count > 1) [cm appendString:LPS(",AUDIO=\"aud\"")];
+    [cm appendString:LPS("\nindex.m3u8\n")];
+    _castMasterM3U8 = [cm dataUsingEncoding:NSUTF8StringEncoding];
 }
 
 - (NSURL *)updateExternalSubs:(NSArray<LPSubCue *> *)extSubs
@@ -2986,6 +3005,10 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
                 __block NSData *m = nil;
                 LPRunSync(_muxThread, ^{ m = self->_masterM3U8; });
                 body = m; ctype = "application/vnd.apple.mpegurl";
+            } else if ([rel isEqualToString:LPS("cast.m3u8")]) {
+                __block NSData *m = nil;
+                LPRunSync(_muxThread, ^{ m = self->_castMasterM3U8 ?: self->_masterM3U8; });
+                body = m; ctype = "application/x-mpegURL";
             } else if ([rel isEqualToString:LPS("index.m3u8")]) {
                 __block NSData *ix = nil;
                 LPRunSync(_muxThread, ^{ ix = self->_indexM3U8; });
@@ -7460,7 +7483,7 @@ static NSString *CastMimeTypeForPath(NSString *path, BOOL *outUseHls) {
     if ([ext isEqualToString:LPS("wav")]) return LPS("audio/wav");
     if ([ext isEqualToString:LPS("ogg")] || [ext isEqualToString:LPS("opus")] || [ext isEqualToString:LPS("oga")]) return LPS("audio/ogg");
     if (outUseHls) *outUseHls = YES;
-    return LPS("application/x-mpegurl");
+    return LPS("application/x-mpegURL");
 }
 
 - (void)hitChromecastBtn:(id)sender {

@@ -9,7 +9,22 @@ static NSString *const kCastNSHeart    = @"urn:x-cast:com.google.cast.tp.heartbe
 static NSString *const kCastNSReceiver = @"urn:x-cast:com.google.cast.receiver";
 static NSString *const kCastNSMedia    = @"urn:x-cast:com.google.cast.media";
 static NSString *const kCastDefaultApp = @"CC1AD845";
-static NSString *const kCastSenderID   = @"sender-redroom";
+
+static NSDictionary *CastConnectPayload(void) {
+    return @{
+        LPS("type"): LPS("CONNECT"),
+        LPS("origin"): @{},
+        LPS("userAgent"): LPS("Redroom/1.15"),
+        LPS("senderInfo"): @{
+            LPS("sdkType"): @2,
+            LPS("version"): LPS("15.605.1.3"),
+            LPS("browserVersion"): LPS("44.0.2403.30"),
+            LPS("platform"): @4,
+            LPS("systemVersion"): LPS("Macintosh; Intel Mac OS X 10_15_7"),
+            LPS("connectionType"): @1,
+        },
+    };
+}
 
 NSNotificationName const LPCastDevicesDidChangeNotification = @"LPCastDevicesDidChangeNotification";
 
@@ -243,6 +258,7 @@ LP_DIRECT_MEMBERS
             const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
             char buf[INET_ADDRSTRLEN];
             if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+                if (strncmp(buf, "169.254.", 8) == 0) continue;
                 ip = LPS(buf);
                 if (sin->sin_port) port = ntohs(sin->sin_port);
                 break;
@@ -286,6 +302,7 @@ LP_DIRECT_MEMBERS
 
 @implementation LPCastSession {
     LPCastDevice *_device;
+    NSString *_senderId;
     nw_connection_t _conn;
     dispatch_queue_t _netQueue;
     NSMutableData *_rxBuf;
@@ -295,6 +312,7 @@ LP_DIRECT_MEMBERS
     NSInteger _reqId;
     BOOL _connected;
     BOOL _mediaConnected;
+    CFAbsoluteTime _mediaConnectedAt;
     BOOL _closed;
     BOOL _hadPlayingOrBuffering;
     NSDictionary *_pendingLoad;
@@ -315,6 +333,7 @@ LP_DIRECT_MEMBERS
 
 - (instancetype)init {
     if ((self = [super init])) {
+        _senderId = [NSString stringWithFormat:@"sender-%08x", arc4random()];
         _netQueue = dispatch_queue_create("app.redroom.cast.net", DISPATCH_QUEUE_SERIAL);
         _rxBuf = [NSMutableData dataWithCapacity:8192];
         _playerState = LPS("IDLE");
@@ -359,7 +378,7 @@ LP_DIRECT_MEMBERS
     if (!jdata.length) return;
     NSString *jstr = [[NSString alloc] initWithData:jdata encoding:NSUTF8StringEncoding];
     if (!jstr) return;
-    NSData *frame = LPCastEncodeMessage(kCastSenderID, dest, ns, jstr);
+    NSData *frame = LPCastEncodeMessage(_senderId, dest, ns, jstr);
     dispatch_data_t ddata = dispatch_data_create(frame.bytes, frame.length, _netQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     nw_connection_send(_conn, ddata, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t err) {
         (void)err;
@@ -457,7 +476,16 @@ LP_DIRECT_MEMBERS
         return;
     }
 
-    if ([ns isEqualToString:kCastNSReceiver] && [type isEqualToString:LPS("RECEIVER_STATUS")]) {
+    if ([ns isEqualToString:kCastNSReceiver]) {
+        if ([type isEqualToString:LPS("LAUNCH_ERROR")] || [type isEqualToString:LPS("INVALID_REQUEST")]) {
+            NSLog(@"Redroom Cast receiver error (%@): %@", type, json);
+            NSString *reason = [msg[LPS("reason")] isKindOfClass:NSString.class] ? msg[LPS("reason")] : type;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.onError) self.onError([LPS("Chromecast error: ") stringByAppendingString:reason]);
+            });
+            return;
+        }
+        if ([type isEqualToString:LPS("RECEIVER_STATUS")]) {
         NSDictionary *status = [msg[LPS("status")] isKindOfClass:NSDictionary.class] ? msg[LPS("status")] : nil;
         NSDictionary *vol = [status[LPS("volume")] isKindOfClass:NSDictionary.class] ? status[LPS("volume")] : nil;
         if (vol) {
@@ -479,12 +507,22 @@ LP_DIRECT_MEMBERS
                 _transportId = tid;
                 _sessionId = sid;
                 _mediaConnected = YES;
-                [self sendJSON:@{LPS("type"): LPS("CONNECT"), LPS("origin"): @{}} toDest:_transportId ns:kCastNSConn];
+                _mediaConnectedAt = CFAbsoluteTimeGetCurrent();
+                [self sendJSON:CastConnectPayload() toDest:_transportId ns:kCastNSConn];
                 if (_pendingLoad) {
                     NSMutableDictionary *load = [_pendingLoad mutableCopy];
-                    load[LPS("requestId")] = @([self nextReqId]);
                     _pendingLoad = nil;
-                    [self sendJSON:load toDest:_transportId ns:kCastNSMedia];
+                    NSString *targetTid = _transportId;
+                    NSString *targetSid = _sessionId;
+                    __weak LPCastSession *weakSelf = self;
+                    // Give Google TV's CAF receiver app 250ms to bind its media channel after CONNECT.
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), _netQueue, ^{
+                        LPCastSession *s = weakSelf;
+                        if (!s || s->_closed || ![s->_transportId isEqualToString:targetTid]) return;
+                        load[LPS("requestId")] = @([s nextReqId]);
+                        if (targetSid.length) load[LPS("sessionId")] = targetSid;
+                        [s sendJSON:load toDest:targetTid ns:kCastNSMedia];
+                    });
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self.onReady) self.onReady();
@@ -497,13 +535,21 @@ LP_DIRECT_MEMBERS
             if (self.onStatusUpdate) self.onStatusUpdate();
         });
         return;
+        }
     }
 
     if ([ns isEqualToString:kCastNSMedia]) {
         if ([type isEqualToString:LPS("LOAD_FAILED")] || [type isEqualToString:LPS("INVALID_REQUEST")]) {
-            NSString *reason = [msg[LPS("reason")] isKindOfClass:NSString.class] ? msg[LPS("reason")] : LPS("Chromecast couldn’t load this format");
+            NSLog(@"Redroom Cast media error (%@): %@", type, json);
+            NSString *reason = [msg[LPS("reason")] isKindOfClass:NSString.class] ? msg[LPS("reason")] : nil;
+            NSNumber *code = [msg[LPS("detailedErrorCode")] isKindOfClass:NSNumber.class] ? msg[LPS("detailedErrorCode")] : nil;
+            NSString *desc = reason.length
+                ? (code ? [NSString stringWithFormat:@"Chromecast: %@ (%@)", reason, code]
+                        : [NSString stringWithFormat:@"Chromecast: %@", reason])
+                : (code ? [NSString stringWithFormat:@"Chromecast couldn’t load media (code %@)", code]
+                        : LPS("Chromecast couldn’t load this format"));
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self.onError) self.onError(reason);
+                if (self.onError) self.onError(desc);
             });
             return;
         }
@@ -596,8 +642,7 @@ LP_DIRECT_MEMBERS
             s->_lastRxAt = CFAbsoluteTimeGetCurrent();
             [s startTimersOnNetQueue];
             [s scheduleReceiveOnNetQueue];
-            [s sendJSON:@{LPS("type"): LPS("CONNECT"), LPS("origin"): @{}} toDest:LPS("receiver-0") ns:kCastNSConn];
-            [s sendJSON:@{LPS("type"): LPS("GET_STATUS"), LPS("requestId"): @([s nextReqId])} toDest:LPS("receiver-0") ns:kCastNSReceiver];
+            [s sendJSON:CastConnectPayload() toDest:LPS("receiver-0") ns:kCastNSConn];
             [s sendJSON:@{LPS("type"): LPS("LAUNCH"), LPS("requestId"): @([s nextReqId]), LPS("appId"): kCastDefaultApp}
                  toDest:LPS("receiver-0") ns:kCastNSReceiver];
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -633,24 +678,17 @@ LP_DIRECT_MEMBERS
 
     NSMutableDictionary *media = [NSMutableDictionary dictionary];
     media[LPS("contentId")] = url.absoluteString;
-    media[LPS("contentType")] = contentType.length ? contentType : LPS("video/mp4");
+    media[LPS("contentType")] = contentType.length ? contentType : (isHls ? LPS("application/x-mpegURL") : LPS("video/mp4"));
     media[LPS("streamType")] = isPhoto ? LPS("NONE") : LPS("BUFFERED");
     media[LPS("metadata")] = meta;
-    if (duration > 0 && !isPhoto) media[LPS("duration")] = @(duration);
+    if (isfinite(duration) && duration > 0 && !isPhoto) media[LPS("duration")] = @(duration);
     if (isHls) {
-        media[LPS("hlsSegmentFormat")] = LPS("fmp4");
-        media[LPS("hlsVideoSegmentFormat")] = LPS("fmp4");
+        // Google Cast CAF enums MUST be uppercase "FMP4" (lowercase "fmp4" fails with INVALID_PARAMS!).
+        media[LPS("hlsSegmentFormat")] = LPS("FMP4");
+        media[LPS("hlsVideoSegmentFormat")] = LPS("FMP4");
     }
     if (tracks.count > 0 && !isPhoto && !isAudio) {
         media[LPS("tracks")] = tracks;
-        media[LPS("textTrackStyle")] = @{
-            LPS("backgroundColor"): LPS("#00000070"),
-            LPS("foregroundColor"): LPS("#FFFFFFFF"),
-            LPS("edgeType"): LPS("DROP_SHADOW"),
-            LPS("edgeColor"): LPS("#000000E0"),
-            LPS("fontGenericFamily"): LPS("SANS_SERIF"),
-            LPS("fontScale"): @1.05,
-        };
     }
 
     NSMutableDictionary *payload = [NSMutableDictionary dictionary];
@@ -658,7 +696,8 @@ LP_DIRECT_MEMBERS
     payload[LPS("media")] = media;
     payload[LPS("autoplay")] = @(autoplay);
     if (!isPhoto) {
-        payload[LPS("currentTime")] = @(MAX(0.0, startTime));
+        double safeStart = (isfinite(startTime) && startTime > 0) ? startTime : 0.0;
+        payload[LPS("currentTime")] = @(safeStart);
         float clampedRate = MAX(0.5f, MIN(2.0f, rate > 0 ? rate : 1.0f));
         if (fabsf(clampedRate - 1.0f) > 0.01f) payload[LPS("playbackRate")] = @(clampedRate);
         if (activeTrackIDs.count) payload[LPS("activeTrackIds")] = activeTrackIDs;
@@ -667,14 +706,30 @@ LP_DIRECT_MEMBERS
     dispatch_async(_netQueue, ^{
         if (self->_closed) return;
         self->_hadPlayingOrBuffering = NO;
-        self->_reportedTime = MAX(0.0, startTime);
-        self->_reportedDuration = duration > 0 ? duration : 0.0;
+        self->_reportedTime = (isfinite(startTime) && startTime > 0) ? startTime : 0.0;
+        self->_reportedDuration = (isfinite(duration) && duration > 0) ? duration : 0.0;
         self->_reportedAt = CFAbsoluteTimeGetCurrent();
         self->_playerState = isPhoto ? LPS("PLAYING") : LPS("BUFFERING");
         self->_activeTrackIDs = activeTrackIDs ?: @[];
         if (self->_mediaConnected && self->_transportId.length) {
-            payload[LPS("requestId")] = @([self nextReqId]);
-            [self sendJSON:payload toDest:self->_transportId ns:kCastNSMedia];
+            double age = CFAbsoluteTimeGetCurrent() - self->_mediaConnectedAt;
+            double wait = (age < 0.25) ? (0.25 - age) : 0.0;
+            NSString *targetTid = self->_transportId;
+            NSString *targetSid = self->_sessionId;
+            void (^sendLoad)(void) = ^{
+                if (self->_closed || ![self->_transportId isEqualToString:targetTid]) return;
+                payload[LPS("requestId")] = @([self nextReqId]);
+                if (targetSid.length) payload[LPS("sessionId")] = targetSid;
+                [self sendJSON:payload toDest:targetTid ns:kCastNSMedia];
+            };
+            if (wait > 0.005) {
+                __weak LPCastSession *weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), self->_netQueue, ^{
+                    if (weakSelf) sendLoad();
+                });
+            } else {
+                sendLoad();
+            }
         } else {
             self->_pendingLoad = payload;
         }
