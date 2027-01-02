@@ -250,16 +250,17 @@ static void CheckWindow(NSURL *folder) {
         CHECK(mkvThumb && mkvThumb.image.isValid && mkvThumb.pixels.width == 320 && mkvThumb.pixels.height == 180);
         LPOpen(@[mkvURL]);
         WAIT_FOR(host.pane.canvas.videoHost.playingVideo);
-        // Video mode keeps zoom active, hides slideshow, and shows PiP, AirPlay, and Compress.
-        CHECK(!host.toolbarItems[@"zoomOut"].hidden && !host.toolbarItems[@"zoom"].hidden && !host.toolbarItems[@"zoomIn"].hidden);
-        CHECK([host.buttons[@"zoom"].title isEqual:@"Fit"]);
-        CHECK(host.toolbarItems[@"play"].hidden);
-        CHECK(!host.toolbarItems[@"togglePiP"].hidden && !host.toolbarItems[@"airplayCast"].hidden && !host.toolbarItems[@"compress"].hidden);
-        // Exercise hardware video zoom (zoomIn -> 135%, fit -> 1.0x).
+        // Clean Apple-native video toolbar hides redundant zoom buttons, AirPlay (in HUD), Compress, and slideshow;
+        // keeps PiP, Share, and Info, revealing the zoom pill dynamically once zoomed > 100%.
+        CHECK(host.toolbarItems[@"zoomOut"].hidden && host.toolbarItems[@"zoom"].hidden && host.toolbarItems[@"zoomIn"].hidden);
+        CHECK(host.toolbarItems[@"play"].hidden && host.toolbarItems[@"airplayCast"].hidden && host.toolbarItems[@"compress"].hidden);
+        CHECK(!host.toolbarItems[@"togglePiP"].hidden && !host.toolbarItems[@"share"].hidden && !host.toolbarItems[@"info"].hidden);
+        // Exercise hardware video zoom (zoomIn -> 135% reveals zoom pill, fit -> 1.0x hides it again).
         CHECK(LPEvent(@"zoomIn", @"", 0));
         CHECK(host.pane.canvas.videoHost.zoomScale > 1.3);
-        CHECK([host.buttons[@"zoom"].title isEqual:@"135%"]);
+        CHECK(!host.toolbarItems[@"zoom"].hidden && [host.buttons[@"zoom"].title isEqual:@"135%"]);
         CHECK(LPEvent(@"fit", @"", 0));
+        CHECK(host.toolbarItems[@"zoom"].hidden);
         CHECK(fabs(host.pane.canvas.videoHost.zoomScale - 1.0) < 0.01);
         CHECK([host.buttons[@"zoom"].title isEqual:@"Fit"]);
         // Plain Up/Down arrows must pass through for folder navigation (not swallowed for volume).

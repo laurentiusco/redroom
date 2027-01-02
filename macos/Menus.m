@@ -109,17 +109,24 @@ void LPUpdateToolbarForContext(LPHost *target) {
     BOOL isVideo = (hasPhoto && LPIsVideoPath(target.current)) || (playingMedia && !isAudio);
     BOOL isMedia = isVideo || isAudio;
 
-    BOOL showGrid     = hasPhoto;
-    BOOL showZoom     = hasPhoto && (!isAudio || grid);
+    LPVideoHostView *vh = target.pane.canvas.videoHost;
+    BOOL casting = vh.isAirPlayCasting;
+    BOOL zoomedVideo = isVideo && !isAudio && vh && vh.zoomScale > 1.005;
+
+    BOOL showGrid     = hasPhoto && count > 1;
+    BOOL showZoomBtns = hasPhoto && !isMedia;
+    BOOL showZoomPill = hasPhoto && ((!isMedia) || grid || zoomedVideo);
     BOOL showPiP      = isVideo && !isAudio && !grid;
-    BOOL showAirPlay  = isMedia && !grid;
-    BOOL showCompress = hasPhoto && !isAudio && !isStream && !grid;
+    // On video, AirPlay lives directly in the bottom video HUD (no duplicate toolbar icon);
+    // on audio, keep AirPlay in the toolbar; on photos, show it only when actively casting or AirPlay TV detected.
+    BOOL showAirPlay  = hasPhoto && !grid && (isAudio || (!isVideo && vh && (casting || vh.hasAirPlayRoutes)));
+    BOOL showCompress = hasPhoto && !isMedia && !isStream && !grid;
     BOOL showPlay     = hasPhoto && !isMedia && !grid && count > 1;
     BOOL showShare    = hasPhoto && !isStream;
     BOOL showInfo     = hasPhoto && !isStream;
 
     const struct { const char *k; BOOL show; } vis[] = {
-        {"grid", showGrid}, {"zoomOut", showZoom}, {"zoom", showZoom}, {"zoomIn", showZoom},
+        {"grid", showGrid}, {"zoomOut", showZoomBtns}, {"zoom", showZoomPill}, {"zoomIn", showZoomBtns},
         {"togglePiP", showPiP}, {"airplayCast", showAirPlay}, {"compress", showCompress},
         {"play", showPlay}, {"share", showShare}, {"info", showInfo},
     };
@@ -133,10 +140,17 @@ void LPUpdateToolbarForContext(LPHost *target) {
         NSButton *btn = target.buttons[key];
         if (btn) btn.enabled = show;
     }
-    NSButton *airBtn = target.buttons[@"airplayCast"];
+    NSButton *airBtn = target.buttons[LPS("airplayCast")];
     if (airBtn) {
         airBtn.image = LPSymbol(LPS(isAudio ? "airplayaudio" : "airplayvideo"));
-        airBtn.contentTintColor = target.pane.canvas.videoHost.isAirPlayCasting ? NSColor.controlAccentColor : nil;
+        airBtn.contentTintColor = casting ? NSColor.controlAccentColor : nil;
+        airBtn.alphaValue = (casting || !vh || vh.hasAirPlayRoutes) ? 1.0 : 0.6;
+        NSString *airTip = LPS(casting ? "AirPlay active — click to switch or disconnect"
+                               : (isMedia ? "AirPlay / Cast" : "AirPlay Photo / Slideshow to TV"));
+        if (![airBtn.toolTip isEqualToString:airTip]) {
+            airBtn.toolTip = airTip;
+            target.toolbarItems[LPS("airplayCast")].toolTip = airTip;
+        }
     }
 }
 
@@ -402,18 +416,48 @@ NSMenu *LPContextMenu(NSString *path) {
     if (isVideo && LPIsDemuxedPath(path))
         AddItemC(menu, target, path, "Remux to MP4 (Lossless)", "remuxMP4", "film.stack");
     if (canStrip) AddItemC(menu, target, path, "Strip EXIF & GPS", "stripMeta", "location.slash");
+    if (isMedia) {
+        LPVideoHostView *vh = target.pane.canvas.videoHost;
+        if (vh && vh.playingVideo) {
+            NSMenu *spdMenu = [NSMenu new];
+            static const float kSpeeds[6] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+            static const char *const kSpeedLabels[6] = {"0.5×", "0.75×", "1× (Normal)", "1.25×", "1.5×", "2×"};
+            float curSpd = [vh currentSpeed];
+            for (int si = 0; si < 6; si++) {
+                NSMenuItem *sit = Command(LPS(kSpeedLabels[si]), LPS("setSpeed"), LPS(""), target);
+                sit.representedObject = @(kSpeeds[si]);
+                sit.state = (fabsf(curSpd - kSpeeds[si]) < 0.02f) ? NSControlStateValueOn : NSControlStateValueOff;
+                [spdMenu addItem:sit];
+            }
+            NSMenuItem *spdItem = [menu addItemWithTitle:LPS("Playback Speed") action:NULL keyEquivalent:LPS("")];
+            spdItem.image = LPSymbol(LPS("gauge.with.needle"));
+            spdItem.submenu = spdMenu;
+
+            NSMenuItem *loopIt = Command(LPS("Loop Playback"), LPS("toggleLoop"), LPS(""), target);
+            loopIt.image = LPSymbol(LPS("repeat"));
+            loopIt.state = [vh isLooping] ? NSControlStateValueOn : NSControlStateValueOff;
+            [menu addItem:loopIt];
+
+            if (isVideo) AddItemC(menu, target, path, "Picture in Picture", "togglePiP", "pip.enter");
+        }
+        AddItemC(menu, target, path, "AirPlay / Cast…", "airplayCast", "airplayvideo");
+        if (vh && vh.playingVideo && !isAudio && [vh hasActiveHlsOrAirPlay]) {
+            AddItemC(menu, target, path, "Reconnect AirPlay", "resetAirPlay", "arrow.clockwise");
+        }
+        AddSeparator(menu);
+    }
     if (isVideo) {
         AddItemC(menu, target, path, "Save Video Frame…", "grabFrame", "camera.aperture");
         AddItemC(menu, target, path, "Trim Video…", "trimVideo", "scissors");
-    }
-    if (isMedia) {
-        AddItemC(menu, target, path, "AirPlay / Cast…", "airplayCast", "airplayvideo");
     }
 
     AddSeparator(menu);
     if (canModify) AddItemC(menu, target, path, "Rename…", "rename", "pencil");
     AddItemC(menu, target, path, "Copy to Folder…", "copyTo", "folder.badge.plus");
     if (canModify) AddItemC(menu, target, path, "Move to Folder…", "moveTo", "folder.badge.gearshape");
+    if (!isMedia) {
+        AddItemC(menu, target, path, "AirPlay Photo to TV…", "airplayCast", "airplayvideo");
+    }
     if (!isMedia && !isSVG) AddItemC(menu, target, path, "Set as Wallpaper", "wallpaper", "desktopcomputer");
 
     if (canModify) {
@@ -551,7 +595,22 @@ void redroom_action(TEXT(action), TEXT(file)) {
         LPToastC(next ? "Auto-fetch online subtitles enabled" : "Auto-fetch online subtitles off");
         if (vh.playingVideo) [vh onOnlineSubtitlesToggled:next];
     } else if (CMD("searchSubtitles")) [vh presentOnlineSubtitleSearch];
-    else if (CMD("airplayCast")) [vh triggerAirPlayOrRemux];
+    else if (CMD("airplayCast")) {
+        if (vh.playingVideo) {
+            [vh triggerAirPlayOrRemux];
+        } else if (target.pane.canvas.photo.image) {
+            if (!target.pane.canvas.videoHost) {
+                LPVideoHostView *v = [[LPVideoHostView alloc] initWithFrame:target.pane.canvas.bounds];
+                v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                v.hidden = YES;
+                [target.pane.canvas addSubview:v];
+                target.pane.canvas.videoHost = v;
+            }
+            [target.pane.canvas.videoHost castPhotoImage:target.pane.canvas.photo.image path:target.current openPicker:YES];
+        }
+    }
+    else if (CMD("resetAirPlay")) [vh resetAirPlayConnection:nil];
+    else if (CMD("toggleLoop")) [vh toggleLoop:nil];
     else if (CMD("togglePiP")) [vh togglePictureInPicture];
     else if (CMD("abLoop")) [vh cycleABLoop];
     else if (CMD("videoAspect")) [vh cycleAspectRatio];

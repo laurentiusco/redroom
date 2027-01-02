@@ -206,6 +206,9 @@ static NSArray *Files(NSPasteboard *board) {
     id target = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
     if ([command isEqual:@"zoom"]) {
         [appDelegate.menus[@"zoom"] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+    } else if ([command isEqual:LPS("setSpeed")]) {
+        if ([target isKindOfClass:NSNumber.class]) [self.pane.canvas.videoHost setPlaybackSpeed:[target floatValue]];
+        return;
     } else if ([command isEqual:@"openWith"]) {
         [NSWorkspace.sharedWorkspace openURLs:@[target[0]] withApplicationAtURL:target[1]
             configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
@@ -510,7 +513,13 @@ static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeLis
         return !isAudio && !LPIsStreamURL(cur);
     }
     if (strcmp(cmd, "remuxMP4") == 0) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
-    if (CmdIn(cmd, "|airplayCast|abLoop|prevChapter|nextChapter|subDelayMinus|subDelayPlus|subSize|"))
+    if (strcmp(cmd, "airplayCast") == 0) return (hasPhoto || playingVid) && !inGrid;
+    if (strcmp(cmd, "resetAirPlay") == 0) return playingVid && !vh.isAudioOnly && !inGrid && [vh hasActiveHlsOrAirPlay];
+    if (strcmp(cmd, "toggleLoop") == 0) {
+        item.state = (playingVid && [vh isLooping]) ? NSControlStateValueOn : NSControlStateValueOff;
+        return playingVid && !inGrid;
+    }
+    if (CmdIn(cmd, "|abLoop|prevChapter|nextChapter|subDelayMinus|subDelayPlus|subSize|"))
         return playingVid && !inGrid;
     if (strcmp(cmd, "searchSubtitles") == 0)
         return playingVid && !vh.isAudioOnly && !inGrid && !LPIsPhotoURI(cur) && !LPIsStreamURL(cur);

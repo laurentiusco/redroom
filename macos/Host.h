@@ -166,7 +166,13 @@ LP_DIRECT_MEMBERS
 - (BOOL)handleKeyEvent:(NSEvent *)event;
 - (BOOL)loadSubtitleURL:(NSURL *)url;
 - (void)triggerAirPlayOrRemux;
+- (void)resetAirPlayConnection:(id)sender;
+- (BOOL)hasActiveHlsOrAirPlay;
 - (void)togglePictureInPicture;
+- (void)toggleLoop:(id)sender;
+- (BOOL)isLooping;
+- (float)currentSpeed;
+- (void)setPlaybackSpeed:(float)speed;
 - (void)cycleABLoop;
 - (void)cycleAspectRatio;
 - (void)rotatePreview90;
@@ -178,6 +184,9 @@ LP_DIRECT_MEMBERS
 - (void)presentOnlineSubtitleSearch;
 - (void)onOnlineSubtitlesToggled:(BOOL)enabled;
 - (BOOL)isAirPlayCasting;
+- (BOOL)hasAirPlayRoutes;
+- (void)castPhotoImage:(NSImage *)image path:(NSString *)path openPicker:(BOOL)openPicker;
+- (void)detachLocalVideoKeepingAirPlay;
 - (void)adjustZoom:(NSString *)command amount:(double)amount;
 - (void)setPlaybackPlaying:(BOOL)playing;
 - (void)setMutedState:(BOOL)muted;

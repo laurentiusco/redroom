@@ -196,9 +196,15 @@ LP_DIRECT_MEMBERS
     BOOL pathChanged = ![_path isEqual:path];
     BOOL reset = pathChanged || !NSEqualSizes(_photo.frame.size, image.pixels);
     [self stopFrameAnimation];
+    BOOL keepPhotoCast = (_videoHost && _videoHost.isAirPlayCasting);
     if (pathChanged) {
         [self stopLivePlayer];
-        [self stopVideoPlayer];
+        if (keepPhotoCast) {
+            [_videoHost detachLocalVideoKeepingAirPlay];
+            _videoHost.hidden = YES;
+        } else {
+            [self stopVideoPlayer];
+        }
     }
     BOOL keepZoom = _zoomLocked && reset && image && _photo.image && !_fitted && pathChanged;
     double savedMag = self.magnification;
@@ -219,6 +225,9 @@ LP_DIRECT_MEMBERS
     _path = path;
     _photo.image = image.image;
     if (!image) { LPZoomLabel(@"Fit"); return; }
+    if (keepPhotoCast && image.image) {
+        [_videoHost castPhotoImage:image.image path:path openPicker:NO];
+    }
     if (image.frames.count > 1 && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         _animFrames = image.frames;
         _animDelays = image.delays;

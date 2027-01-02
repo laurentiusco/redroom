@@ -4,12 +4,12 @@
 
 # Redroom
 
-**An 808 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
+**An 848 KB native macOS photo, video, and audio viewer written in [Blood](https://github.com/anomalyco/blood).**
 
-Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, compare or watch up to 4 items in a resizable split view, zoom and pan live video, compress images or 400 MB screen recordings to a target size (JPEG, HEIC, AVIF, JPEG XL, WebP, PNG, MP4) right from Redroom or Finder Quick Actions, cast MKV/TS/FLV/MP4 over AirPlay with native WebVTT subtitles and optional OpenSubtitles lookup, or browse your Apple Photos library.<br />
+Open a photo to flip through its folder, drop an MKV, WebM, TS, AVI, FLV, or FLAC file to play it on Apple hardware, compare or watch up to 4 items in a resizable split view, zoom and pan live video, compress images or 400 MB screen recordings to a target size (JPEG, HEIC, AVIF, JPEG XL, WebP, PNG, MP4) right from Redroom or Finder Quick Actions, AirPlay videos, photos, and slideshows with HDR10/HLG, Match Frame Rate, multi-track audio, scrub thumbnails, and live WebVTT subtitles, or browse your Apple Photos library.<br />
 Signed, Apple notarized, no catalog, no bundled FFmpeg or third-party runtimes.
 
-[Download v1.12.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
+[Download v1.13.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/redroom/releases/latest) · [Install with Homebrew](#install) · [Why Redroom](#why-redroom) · [Built with Blood](#built-with-blood) · [Controls](#controls)
 
 </div>
 
@@ -19,9 +19,9 @@ macOS still makes browsing local media harder than it should be. Preview opens o
 
 Redroom opens photos, videos, and audio straight from disk and stays out of your way. Double-click one image in a 10,000-photo folder and pixels hit the screen in 29 ms while the rest of the folder scans in the background. Press `G` for a contact-sheet grid, `⌘F` to filter across filenames and folders, `⇧⌘L` to lock zoom across burst shots, or `⇧⌘P` to browse your Apple Photos library without touching Photos unless you ask.
 
-For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, zero-disk AirPlay casting via an in-process fMP4 HLS server (with HTTP/1.1 Keep-Alive, AudioToolbox AAC transcoding for FLAC/Opus audio, automatic TV stall recovery, and native WebVTT AirPlay subtitles for both embedded MKV tracks and external `.srt`/`.vtt`/`.ass` files), optional Plex-style OpenSubtitles lookup (off by default), Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, HLS network streams, and on-device Compress to Target Size (`⇧⌥⌘E`) so a 400 MB screen recording or iPhone clip fits under 8 MB, 10 MB, 25 MB, or 100 MB for Discord, Slack, or email without uploading private footage or wrestling with HandBrake.
+For video and audio, Redroom ships five container demuxers written in Blood (Matroska/WebM, MPEG-TS, AVI, FLV, and Ogg) feeding macOS VideoToolbox and AudioToolbox directly. You get hardware H.264, HEVC, VP9, AV1, ProRes, and MJPEG playback, zero-disk AirPlay casting via an in-process fMP4 HLS server (continuous casting across episodes and mixed photo/video folders, HDR10/HLG and Match Frame Rate signaling, multi-track audio switching on Apple TV, I-frame scrub preview thumbnails, chapter markers, sample-locked A/V and live WebVTT subtitles, and AirPlay for photos and slideshows), optional Plex-style OpenSubtitles lookup (off by default), macOS Accessibility Captions styling, headphone-disconnect and screen-lock auto-pause, Picture-in-Picture, 200% volume boost, chapters, subtitle sync, A-B loop, Float-on-Top, HLS network streams, and on-device Compress to Target Size (`⇧⌥⌘E`) so a 400 MB screen recording or iPhone clip fits under 8 MB, 10 MB, 25 MB, or 100 MB for Discord, Slack, or email without uploading private footage or wrestling with HandBrake.
 
-The signed, Apple-notarized `Redroom.app` bundle is 808 KB (407 KB zipped).
+The signed, Apple-notarized `Redroom.app` bundle is 848 KB (427 KB zipped).
 
 ## Why Redroom
 
@@ -39,10 +39,10 @@ The signed, Apple-notarized `Redroom.app` bundle is 808 KB (407 KB zipped).
 | Compress to Target Size & Finder Quick Actions (single file, multi-select, or entire folder) | Yes | No | No | No |
 | Apple Vision OCR (`Copy Text`) & Background Removal (`Copy Subject`) | Yes | Partial | No | No |
 | MKV, WebM, MPEG-TS, AVI, FLV, Ogg, Opus, FLAC playback + live video zoom (up to 8×) | Yes | No | No | Yes |
-| AirPlay casting (MKV/TS/FLV/MP4 with zero-disk HLS, WebVTT subtitles, stall recovery) | Yes | No | MP4/MOV only | No |
+| AirPlay casting (MKV/TS/FLV/MP4, photos & slideshows, HDR10/HLG, Match Frame Rate, multi-audio, I-frame scrub previews, WebVTT subtitles) | Yes | No | MP4/MOV only | No |
 | Picture-in-Picture (`⌃⌘P`), Float-on-Top (`⌃⌘T`), 200% boost | Yes | No | PiP & Float | Partial |
-| Chapters, SRT/VTT/ASS subtitles, opt-in OpenSubtitles search (`⇧⌘S`), A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
-| Signed & notarized bundle size | **808 KB** | System app | System app | ~120 MB+ |
+| Chapters, SRT/VTT/ASS subtitles, Accessibility Captions, opt-in OpenSubtitles (`⇧⌘S`), A-B loop, HLS URLs (`⌘U`) | Yes | No | Limited | Yes |
+| Signed & notarized bundle size | **848 KB** | System app | System app | ~120 MB+ |
 
 Redroom talks directly to AppKit, ImageIO, VideoToolbox, AudioToolbox, AVKit, and PhotoKit. Trackpad gestures (pinch-to-zoom, two-finger double-tap, horizontal swipe, inertial pan), AirPlay, Picture-in-Picture, and HDR output work natively instead of through a cross-platform wrapper.
 
@@ -58,11 +58,11 @@ brew install --cask laurentiusco/tap/redroom
 
 ### Direct download
 
-Download `Redroom-1.12.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
+Download `Redroom-1.13.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/redroom/releases/latest), unzip `Redroom.app`, and drag it to `Applications`.
 
 ### Build from source
 
-Install Xcode Command Line Tools and [Blood 0.0.27](https://github.com/anomalyco/blood) (pinned in `package.blood`), then build:
+Install Xcode Command Line Tools and [Blood 0.0.30](https://github.com/anomalyco/blood) (pinned in `package.blood`), then build:
 
 ```bash
 git clone https://github.com/laurentiusco/redroom.git
@@ -95,9 +95,9 @@ Image compression and conversion natively support JPEG, HEIC, AVIF, PNG, JPEG 20
 
 ## Built with Blood
 
-Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
+Redroom's application logic and container demuxers are written in [Blood](https://github.com/anomalyco/blood) (`0.0.30`), a compiled systems language with explicit ownership, algebraic effect tracking, and direct C FFI, paired with a thin Objective-C host over AppKit and Apple's media frameworks.
 
-- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling the Blood core with `--opt z --lto full` alongside a full-LTO Objective-C unity build keeps the notarized `Redroom.app` bundle at 808 KB (771 KB signed Mach-O binary), including five container demuxers, subtitle parsers, an HTTP/1.1 fMP4 HLS AirPlay server with WebVTT subtitles, target-size compression planner, and Vision tools.
+- **Tiny ahead-of-time arm64 binary.** No garbage collector, no VM, and no bundled frameworks. Compiling the Blood core with `--opt z --lto full` alongside a full-LTO Objective-C unity build keeps the notarized `Redroom.app` bundle at 848 KB (808 KB signed Mach-O binary), including five container demuxers, subtitle parsers, an HTTP/1.1 fMP4 HLS AirPlay server with HDR10/HLG, multi-audio, I-frame trick play, photo casting, and live WebVTT subtitles, target-size compression planner, and Vision tools.
 - **Explicit OS boundary (`needs { Mac }`).** Every platform call (AppKit views, ImageIO, PhotoKit, AVKit, FSEvents, Finder operations, preferences) crosses one `extern service Mac` interface in `src/platform.blood`. Album grouping, natural sorting, filtering, zoom math, loading tickets, and EXIF formatting stay pure and unit-tested without launching a window.
 - **Direct C ABI and zero-copy slices.** `@repr(C)` structs (`Lens`, `MkvPacket`) and borrowed `[u8]` slices pass directly between Blood and Objective-C. Folder scans, Photos fetches, track metadata, and EXIF data move as packed little-endian byte buffers instead of JSON.
 - **Five pure-Blood container demuxers.** `src/mkv.blood`, `src/demux.blood`, and `src/subtitles.blood` parse Matroska/WebM (tracks, `SeekHead`, `Cues`, clusters, chapters, Xiph/Fixed/EBML lacing), MPEG-TS/BDAV (`PAT`/`PMT`/`PES`, Annex-B to `avcC`/`hvcC`, ADTS to AAC), RIFF AVI (`hdrl`/`strl`/`movi`/`idx1`), FLV (AVC/AAC/MP3), Ogg (OpusHead, 3-header Vorbis Xiph, OggFLAC), and SRT/WebVTT/ASS subtitles straight off an `mmap`'d file. Compressed packets go directly into macOS `VideoToolbox` (H.264, HEVC, VP9, AV1, ProRes, MPEG-2, MJPEG) and `AudioToolbox` (AAC, Opus, Vorbis, FLAC, MP3, AC-3, E-AC-3, ALAC, PCM). No FFmpeg, no `libmpv`, no external codecs.
@@ -108,8 +108,8 @@ Measured on an Apple silicon Mac against a 10,000-photo folder tree (20 subfolde
 
 | Metric | Result |
 | --- | --- |
-| Signed & notarized `Redroom.app` bundle | **808 KB** (407 KB zip download) |
-| Signed arm64 executable | **771 KB** (789,648 bytes) |
+| Signed & notarized `Redroom.app` bundle | **848 KB** (427 KB zip download) |
+| Signed arm64 executable | **808 KB** (827,584 bytes) |
 | On-the-fly MKV AirPlay HLS start (H.264+AAC / HEVC+FLAC + WebVTT) | **17.7 ms** server start (**0 bytes** written to disk) |
 | 5,000-file APFS folder tree scan (`getattrlistbulk`) | **12.5 ms** (**2.5×** faster than `NSDirectoryEnumerator`) |
 | MKV 1080p60 demux (38.3 MB) | **0.006 ms** open, **0.86 ms** full scan (**41.6 GB/s**) |
@@ -140,7 +140,7 @@ How it stays fast:
 - **Network streams:** Press `⌘U` (`File -> Open Network URL…`) to play HTTP/HTTPS video or HLS (`.m3u8`) streams directly in Redroom.
 - **Apple Photos library:** Press `⇧⌘P`, open `File -> Photos Library` (All Photos, Favorites, Screenshots, or any album), click **Photos Library** on the start screen, or drop a `.photoslibrary` bundle onto the window. All Photos, Favorites, and Screenshots group newest-first under sticky month headers, fetch iCloud originals on demand, play Live Photos and videos inline, toggle Favorites with `.`, and refresh live via PhotoKit.
 
-Opening a single file automatically hides the sidebar for edge-to-edge viewing (press `⌃⌘S` or click the sidebar button to reveal it anytime, and `↑`/`↓` or `←`/`→` still flips through sibling files). By default, opening a new video from Finder replaces the active player in the same window; enable `Playback -> Allow Multiple Video Players` if you want additional videos to auto-open in separate windows or side-by-side split view. You can also right-click any item or selection and choose **Open in New Window** (`⇧⌘N`) or **Compare / Watch Side by Side** (`⇧C`, with hover-only filenames, per-pane Close / Keep Only This / Pop Out controls, draggable split dividers, and right-click split actions). Opening a folder, multi-file selection, or Apple Photos library shows the sidebar automatically, and right-clicking a folder header lets you compress or convert the whole folder in one step. The top toolbar adapts to what is open: photos show zoom, compress, and slideshow controls, videos keep zoom active alongside Picture-in-Picture, AirPlay, and Compress to Size, and audio shows AirPlay without disabled placeholders. Opening a disk folder includes its subfolders by default (toggle with `View -> Include Subfolders`). Redroom remembers window size and position, sidebar state, background preference, sort order, playback resume positions (for media over 60 seconds), and your last open folder/file.
+Opening a single file automatically hides the sidebar for edge-to-edge viewing (press `⌃⌘S` or click the sidebar button to reveal it anytime, and `↑`/`↓` or `←`/`→` still flips through sibling files). By default, opening a new video from Finder replaces the active player in the same window; enable `Playback -> Allow Multiple Video Players` if you want additional videos to auto-open in separate windows or side-by-side split view. You can also right-click any item or selection and choose **Open in New Window** (`⇧⌘N`) or **Compare / Watch Side by Side** (`⇧C`, with hover-only filenames, per-pane Close / Keep Only This / Pop Out controls, draggable split dividers, and right-click split actions). Opening a folder, multi-file selection, or Apple Photos library shows the sidebar automatically, and right-clicking a folder header lets you compress or convert the whole folder in one step. The top toolbar adapts to what is open: photos show zoom, compress, and slideshow controls (plus AirPlay when a TV is detected), videos keep the top bar quiet with Picture-in-Picture, Share, and Info (showing the zoom pill only while zoomed and keeping playback controls in the floating player capsule and context menu), and audio shows AirPlay without disabled placeholders. Opening a disk folder includes its subfolders by default (toggle with `View -> Include Subfolders`). Redroom remembers window size and position, sidebar state, background preference, sort order, playback resume positions (for media over 60 seconds), and your last open folder/file.
 
 ## Controls
 

@@ -35,7 +35,7 @@ cat > build/stage/package.blood <<'EOF'
 Package {
     name: "redroom"
     entry: "redroom.main"
-    toolchain: "0.0.27"
+    toolchain: "0.0.30"
     ffi: Ffi {
         symbols: ["redroom_*"]
     }
@@ -53,6 +53,7 @@ clang -arch arm64 -mmacosx-version-min=15.0 \
   -framework CoreServices -framework QuartzCore -framework UniformTypeIdentifiers -framework Vision \
   -framework Photos -framework CoreLocation -framework AVFoundation -framework AVKit -framework CoreMedia \
   -framework VideoToolbox -framework AudioToolbox -framework MediaToolbox -framework MediaPlayer -framework IOKit \
+  -framework MediaAccessibility -framework CoreAudio \
   -o build/Redroom
 strip -x build/Redroom
 strip build/Redroom
