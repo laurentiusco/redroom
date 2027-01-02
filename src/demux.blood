@@ -1343,6 +1343,27 @@ pub fn media_seek_ffi(handle: u64, data: [u8], target_ns: i64) -> i64 {
     landed
 }
 
+@export("redroom_media_cues")
+pub fn media_cues_ffi(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(m) = std.hot.try_box_take<MediaDemuxer>(handle) else { return 0 }
+    let packed = std.bytes.Bytes.with_capacity(256)
+    match m {
+        .Mkv(d) => {
+            for c in d.cues { packed.push_u64_le(c.time_ns.to_u64()) }
+        },
+        .Flv(d) => {
+            for s in d.packets { if s.keyframe { packed.push_u64_le(s.pts_ns.to_u64()) } }
+        },
+        _ => {},
+    }
+    let _ = std.hot.try_box_put(handle, move m)
+    let v = std.bytes.Bytes.into_vec(move packed)
+    if v.len() <= out.len() {
+        fast_copy_to_slice(v.view_of(), mut out, v.len())
+    }
+    v.len()
+}
+
 @export("redroom_media_drop")
 pub fn media_drop_ffi(handle: u64) {
     let _ = std.hot.try_box_drop<MediaDemuxer>(handle)

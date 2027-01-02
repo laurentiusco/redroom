@@ -60,6 +60,7 @@ extern uint64_t redroom_media_open(const uint8_t *data, size_t dataLength);
 extern uint64_t redroom_media_info(uint64_t handle, const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
 extern bool redroom_media_next(uint64_t handle, const uint8_t *data, size_t dataLength, LPMkvPacket *pkt, uint8_t *scratch, size_t scratchLength);
 extern int64_t redroom_media_seek(uint64_t handle, const uint8_t *data, size_t dataLength, int64_t target_ns);
+extern uint64_t redroom_media_cues(uint64_t handle, uint8_t *out, size_t outLength);
 extern void redroom_media_drop(uint64_t handle);
 extern uint64_t redroom_parse_subtitles(const uint8_t *data, size_t dataLength, uint8_t *out, size_t outLength);
 extern uint64_t redroom_clean_subtitle(const uint8_t *raw, size_t rawLength, bool is_ass, uint8_t *out, size_t outLength);

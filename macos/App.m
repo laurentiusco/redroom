@@ -251,6 +251,14 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)applicationWillFinishLaunching:(NSNotification *)note {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{LPS("NSInitialToolTipDelay"): @350}];
     NSApp.servicesProvider = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        NSString *tmp = NSTemporaryDirectory();
+        NSFileManager *fm = NSFileManager.defaultManager;
+        for (NSString *f in [fm contentsOfDirectoryAtPath:tmp error:nil]) {
+            if ([f hasPrefix:LPS("redroom-airplay-")] || [f hasPrefix:LPS("redroom-live-")])
+                [fm removeItemAtPath:[tmp stringByAppendingPathComponent:f] error:nil];
+        }
+    });
 }
 
 static BOOL AllDiskVideos(NSArray<NSURL *> *urls) {

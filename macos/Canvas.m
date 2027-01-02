@@ -147,6 +147,10 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)showVideo:(NSString *)path {
+    if (_videoHost && !_videoHost.hidden && [_videoHost.currentPath isEqualToString:path] && _videoHost.playingVideo) {
+        LPUpdateToolbarForContext(host);
+        return;
+    }
     [self stopFrameAnimation];
     [self stopLivePlayer];
     _path = path;

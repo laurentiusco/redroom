@@ -274,6 +274,16 @@ static void CheckWindow(NSURL *folder) {
         CGImageRef frame = [host.pane.canvas.videoHost copyCurrentFrameImage];
         CHECK(frame != NULL && CGImageGetWidth(frame) == 320 && CGImageGetHeight(frame) == 180);
         CGImageRelease(frame);
+        // Pause must stay paused through instant on-the-fly HLS AirPlay switch, with zero temp MP4 written.
+        [host.pane.canvas.videoHost setPlaybackPlaying:NO];
+        CHECK(![host.pane.canvas.videoHost isPlayingState]);
+        [host.pane.canvas.videoHost triggerAirPlayOrRemux];
+        // Wait for HLS server to start and swap to AVPlayer (keeping paused state!)
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+        CHECK(![host.pane.canvas.videoHost isPlayingState]);
+        for (NSString *tf in [NSFileManager.defaultManager contentsOfDirectoryAtPath:NSTemporaryDirectory() error:nil]) {
+            CHECK(![tf hasPrefix:@"redroom-airplay-"]);
+        }
         [host.pane.canvas stopMedia];
     }
     NSURL *webmURL = [mediaDir URLByAppendingPathComponent:@"clip.webm"];
