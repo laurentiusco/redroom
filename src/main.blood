@@ -213,9 +213,9 @@ priv fn dispatch(mut v: Viewer, cmd: str, data: [u8], number: i64) -> bool needs
         },
         "zoomIn" | "zoomOut" | "fit" | "25" | "50" | "100" | "200" | "400" |
         "sidebar" | "fullscreen" | "floatTop" | "openPanel" | "openURL" | "newWindow" | "setDefaultViewer" | "installQuickActions" |
-        "search" | "selectAll" | "airplayCast" | "togglePiP" | "autoPlayNext" | "multiPlayer" |
+        "search" | "selectAll" | "airplayCast" | "togglePiP" | "autoPlayNext" | "multiPlayer" | "onlineSubtitles" |
         "abLoop" | "videoAspect" | "videoRotate" | "fitVideoWindow" | "prevChapter" | "nextChapter" |
-        "subDelayMinus" | "subDelayPlus" | "subSize" => Mac.action(cmd, ""),
+        "searchSubtitles" | "subDelayMinus" | "subDelayPlus" | "subSize" => Mac.action(cmd, ""),
         _ => {
             if !cmd.starts_with("recent") || cmd.len() != 7 { return false }
             let digit = cmd.byte(6)

@@ -9,6 +9,7 @@
 #import <sys/stat.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
@@ -1247,14 +1248,100 @@ static NSString *FindLANIPv4(void) {
     return best ?: LPS("127.0.0.1");
 }
 
-static void SendAllBytes(int fd, const void *buf, size_t len) {
+static NSString *LPFmt(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:LPS(fmt) arguments:ap];
+    va_end(ap);
+    return s;
+}
+
+static BOOL SendAllBytes(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     while (len > 0) {
         ssize_t n = send(fd, p, len, 0);
-        if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return NO; }
         p += n; len -= (size_t)n;
     }
+    return YES;
 }
+
+// Patch moof/mfhd sequence_number (4-byte BE uint32 at mfhd+12) so every fMP4 segment has monotonic CMAF numbering.
+static void PatchMoofSequenceNumber(NSMutableData *seg, uint32_t seqNum) {
+    uint8_t *b = seg.mutableBytes;
+    size_t len = seg.length, off = 0;
+    while (off + 8 <= len) {
+        uint32_t sz = ((uint32_t)b[off] << 24) | ((uint32_t)b[off + 1] << 16) | ((uint32_t)b[off + 2] << 8) | b[off + 3];
+        if (sz < 8 || off + sz > len) break;
+        if (memcmp(b + off + 4, "moof", 4) == 0) {
+            size_t c = off + 8, end = off + sz;
+            while (c + 8 <= end) {
+                uint32_t csz = ((uint32_t)b[c] << 24) | ((uint32_t)b[c + 1] << 16) | ((uint32_t)b[c + 2] << 8) | b[c + 3];
+                if (csz < 8 || c + csz > end) break;
+                if (memcmp(b + c + 4, "mfhd", 4) == 0 && csz >= 16) {
+                    b[c + 12] = (uint8_t)(seqNum >> 24);
+                    b[c + 13] = (uint8_t)(seqNum >> 16);
+                    b[c + 14] = (uint8_t)(seqNum >> 8);
+                    b[c + 15] = (uint8_t)(seqNum & 0xFF);
+                    return;
+                }
+                c += csz;
+            }
+        }
+        off += sz;
+    }
+}
+
+static BOOL IsTextSubtitleCodec(NSString *codecID) {
+    if (!codecID.length) return NO;
+    return [codecID isEqualToString:LPS("S_TEXT/UTF8")] ||
+           [codecID isEqualToString:LPS("S_TEXT/ASS")] ||
+           [codecID isEqualToString:LPS("S_TEXT/SSA")] ||
+           [codecID isEqualToString:LPS("S_TEXT/WEBVTT")] ||
+           [codecID isEqualToString:LPS("S_TEXT/ASCII")];
+}
+
+static void FormatVttMs(int64_t ms, char *out, size_t cap) {
+    if (ms < 0) ms = 0;
+    long long h = ms / 3600000LL;
+    long long m = (ms / 60000LL) % 60LL;
+    long long s = (ms / 1000LL) % 60LL;
+    long long r = ms % 1000LL;
+    snprintf(out, cap, "%02lld:%02lld:%02lld.%03lld", h, m, s, r);
+}
+
+static NSData *BuildWebVttData(NSArray<LPSubCue *> *cues, int64_t segStartMs, int64_t segEndMs, double delaySec) {
+    NSMutableString *vtt = [NSMutableString stringWithCapacity:512];
+    [vtt appendString:LPS("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n")];
+    int64_t delayMs = (int64_t)llround(delaySec * 1000.0);
+    char sBuf[32], eBuf[32];
+    for (LPSubCue *c in cues) {
+        int64_t cs = c.startMs + delayMs;
+        int64_t ce = c.endMs + delayMs;
+        if (ce <= segStartMs || cs >= segEndMs) continue;
+        if (cs < 0) cs = 0;
+        if (ce <= cs) ce = cs + 500;
+        FormatVttMs(cs, sBuf, sizeof(sBuf));
+        FormatVttMs(ce, eBuf, sizeof(eBuf));
+        NSString *txt = [c.text stringByReplacingOccurrencesOfString:LPS("-->") withString:LPS("->")];
+        if (!txt.length) continue;
+        [vtt appendFormat:LPS("%s --> %s\n%@\n\n"), sBuf, eBuf, txt];
+    }
+    return [vtt dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+LP_DIRECT_MEMBERS
+@interface LPHlsSubTrack : NSObject
+@property (nonatomic) BOOL isExternal;
+@property (nonatomic) uint64_t trackNum;
+@property (nonatomic) BOOL isAss;
+@property (nonatomic) BOOL isDefault;
+@property (nonatomic) NSString *name;
+@property (nonatomic) NSString *lang;
+@property (nonatomic) NSArray<LPSubCue *> *cues;
+@end
+@implementation LPHlsSubTrack
+@end
 
 LP_DIRECT_MEMBERS
 @interface LPHlsSegCollector : NSObject <AVAssetWriterDelegate>
@@ -1275,9 +1362,22 @@ LP_DIRECT_MEMBERS
 @interface LPHlsServer : NSObject
 @property (nonatomic, readonly) NSURL *playlistURL;
 @property (nonatomic, readonly) NSString *rejectReason;
-- (BOOL)startWithPath:(NSString *)path;
+@property (nonatomic, readonly) BOOL isLocalhostOnly;
+@property (nonatomic, readonly) NSUInteger subtitleTrackCount;
+- (BOOL)startWithPath:(NSString *)path
+  preferredAudioTrack:(uint64_t)prefAudio
+       activeSubTrack:(uint64_t)activeSub
+         externalSubs:(NSArray<LPSubCue *> *)extSubs
+      externalSubName:(NSString *)extName
+      externalSubLang:(NSString *)extLang
+  externalSubsEnabled:(BOOL)extEnabled
+          subDelaySec:(double)subDelay
+           initialSec:(double)initialSec;
+- (void)setSubDelaySec:(double)delay;
 - (void)stop;
 - (NSData *)buildSegmentAtIndex:(NSUInteger)idx;
+- (NSData *)buildVttForTrack:(NSUInteger)tIdx segment:(NSUInteger)segIdx;
+- (void)prefetchSegmentAtIndex:(NSUInteger)idx;
 - (void)handleClient:(int)cfd;
 @end
 
@@ -1296,6 +1396,13 @@ LP_DIRECT_MEMBERS
     CMAudioFormatDescriptionRef _srcAudioFmt;
     BOOL _transcodeAudio;
 
+    // AVURLAsset passthrough mode (used for MP4/M4V/MOV when streaming external WebVTT subs to AirPlay)
+    BOOL _avAssetMode;
+    AVURLAsset *_avAsset;
+    AVAssetTrack *_avVTrack;
+    AVAssetTrack *_avATrack;
+    NSString *_title;
+
     int64_t *_segStartsNs;
     double *_segDursSec;
     NSUInteger _segCount;
@@ -1304,13 +1411,19 @@ LP_DIRECT_MEMBERS
     BOOL _initHasAudio;
     NSData *_masterM3U8;
     NSData *_indexM3U8;
+    NSMutableArray<LPHlsSubTrack *> *_subTracks;
+    NSMutableArray<NSData *> *_subPlaylists;
+    double _subDelaySec;
     NSMutableDictionary<NSNumber *, NSData *> *_segCache;
     NSMutableArray<NSNumber *> *_segOrder;
+    NSMutableDictionary<NSNumber *, NSData *> *_vttCache;
+    NSMutableArray<NSNumber *> *_vttOrder;
 
     int _listenFd;
     NSString *_token;
     dispatch_queue_t _muxQueue;
     dispatch_queue_t _acceptQueue;
+    dispatch_queue_t _prefetchQueue;
     _Atomic BOOL _stopped;
 }
 
@@ -1320,10 +1433,15 @@ LP_DIRECT_MEMBERS
         _listenFd = -1;
         _scratchCap = 2 * 1024 * 1024;
         _scratch = malloc(_scratchCap);
-        _segCache = [NSMutableDictionary dictionaryWithCapacity:8];
-        _segOrder = [NSMutableArray arrayWithCapacity:8];
+        _segCache = [NSMutableDictionary dictionaryWithCapacity:12];
+        _segOrder = [NSMutableArray arrayWithCapacity:12];
+        _vttCache = [NSMutableDictionary dictionaryWithCapacity:32];
+        _vttOrder = [NSMutableArray arrayWithCapacity:32];
+        _subTracks = [NSMutableArray array];
+        _subPlaylists = [NSMutableArray array];
         _muxQueue = dispatch_queue_create("app.redroom.hls.mux", DISPATCH_QUEUE_SERIAL);
         _acceptQueue = dispatch_queue_create("app.redroom.hls.accept", DISPATCH_QUEUE_SERIAL);
+        _prefetchQueue = dispatch_queue_create("app.redroom.hls.prefetch", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -1335,16 +1453,196 @@ LP_DIRECT_MEMBERS
     free(_segDursSec);
 }
 
+- (NSUInteger)subtitleTrackCount { return _subTracks.count; }
+
+- (void)setSubDelaySec:(double)delay {
+    dispatch_async(_muxQueue, ^{
+        self->_subDelaySec = delay;
+        [self->_vttCache removeAllObjects];
+        [self->_vttOrder removeAllObjects];
+    });
+}
+
+- (void)prefetchSegmentAtIndex:(NSUInteger)idx {
+    if (idx >= _segCount || atomic_load(&_stopped)) return;
+    __weak LPHlsServer *weakSelf = self;
+    dispatch_async(_prefetchQueue, ^{
+        LPHlsServer *s = weakSelf;
+        if (!s || atomic_load(&s->_stopped)) return;
+        [s buildSegmentAtIndex:idx];
+    });
+}
+
+static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
+    CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    if (!att || CFArrayGetCount(att) == 0) return YES;
+    CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(att, 0);
+    return !d || CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue;
+}
+
+- (NSData *)buildAVAssetSegmentAtIndex:(NSUInteger)idx {
+    int64_t startNs = _segStartsNs[idx];
+    BOOL isLast = (idx + 1 >= _segCount);
+    int64_t endNs = isLast ? (_durNs + 10000000000LL) : _segStartsNs[idx + 1];
+
+    NSError *err = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:_avAsset error:&err];
+    if (!reader) return nil;
+    int64_t readStartNs = MAX((int64_t)0, startNs - 100000000LL);
+    int64_t readDurNs = isLast ? (_durNs - readStartNs + 10000000000LL) : ((endNs - readStartNs) + 12000000000LL);
+    reader.timeRange = CMTimeRangeMake(CMTimeMake(readStartNs, 1000000000), CMTimeMake(MAX((int64_t)1000000000LL, readDurNs), 1000000000));
+
+    AVAssetReaderTrackOutput *vOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:_avVTrack outputSettings:nil];
+    vOut.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:vOut]) return nil;
+    [reader addOutput:vOut];
+
+    AVAssetReaderTrackOutput *aOut = nil;
+    if (_avATrack) {
+        aOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:_avATrack outputSettings:nil];
+        aOut.alwaysCopiesSampleData = NO;
+        if ([reader canAddOutput:aOut]) [reader addOutput:aOut]; else aOut = nil;
+    }
+    if (![reader startReading]) return nil;
+
+    // Collect keyframe-aligned video buffers [firstSync >= startNs, firstSync >= endNs)
+    NSMutableArray *vBufs = [NSMutableArray arrayWithCapacity:256];
+    BOOL sawStart = NO;
+    int64_t firstPtsNs = -1, cutPtsNs = endNs;
+    for (;;) {
+        CMSampleBufferRef sb = [vOut copyNextSampleBuffer];
+        if (!sb) break;
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+        int64_t ptsNs = CMTIME_IS_NUMERIC(pts) ? (int64_t)llround(CMTimeGetSeconds(pts) * 1e9) : 0;
+        BOOL isSync = SampleBufferIsSync(sb);
+        if (!sawStart) {
+            if (isSync && (idx == 0 || ptsNs >= startNs - 10000000LL)) {
+                sawStart = YES;
+                firstPtsNs = ptsNs;
+                [vBufs addObject:(__bridge_transfer id)sb];
+            } else {
+                CFRelease(sb);
+            }
+        } else {
+            if (!isLast && isSync && ptsNs >= endNs - 10000000LL) {
+                cutPtsNs = ptsNs;
+                CFRelease(sb);
+                break;
+            }
+            [vBufs addObject:(__bridge_transfer id)sb];
+        }
+    }
+
+    NSMutableArray *aBufs = [NSMutableArray arrayWithCapacity:512];
+    if (aOut && vBufs.count > 0) {
+        int64_t aMinNs = (firstPtsNs >= 0 ? firstPtsNs : startNs) - 40000000LL;
+        for (;;) {
+            CMSampleBufferRef sb = [aOut copyNextSampleBuffer];
+            if (!sb) break;
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+            int64_t ptsNs = CMTIME_IS_NUMERIC(pts) ? (int64_t)llround(CMTimeGetSeconds(pts) * 1e9) : 0;
+            if (ptsNs < aMinNs) { CFRelease(sb); continue; }
+            if (!isLast && ptsNs >= cutPtsNs) { CFRelease(sb); break; }
+            [aBufs addObject:(__bridge_transfer id)sb];
+        }
+    }
+    [reader cancelReading];
+    if (!vBufs.count) return nil;
+
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithContentType:UTTypeMPEG4Movie];
+    writer.outputFileTypeProfile = AVFileTypeProfileMPEG4AppleHLS;
+    writer.preferredOutputSegmentInterval = kCMTimeIndefinite;
+    if (_title.length) {
+        AVMutableMetadataItem *tm = [AVMutableMetadataItem metadataItem];
+        tm.keySpace = AVMetadataKeySpaceCommon;
+        tm.key = AVMetadataCommonKeyTitle;
+        tm.value = _title;
+        writer.metadata = @[tm];
+    }
+    LPHlsSegCollector *col = [LPHlsSegCollector new];
+    writer.delegate = col;
+
+    AVAssetWriterInput *vIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                                 outputSettings:nil sourceFormatHint:_vFmt];
+    vIn.expectsMediaDataInRealTime = NO;
+    vIn.transform = _avVTrack.preferredTransform;
+    if (![writer canAddInput:vIn]) return nil;
+    [writer addInput:vIn];
+
+    AVAssetWriterInput *aIn = nil;
+    if (_aFmt && aBufs.count > 0) {
+        aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                 outputSettings:nil sourceFormatHint:_aFmt];
+        aIn.expectsMediaDataInRealTime = NO;
+        if ([writer canAddInput:aIn]) [writer addInput:aIn]; else aIn = nil;
+    }
+    if (![writer startWriting]) return nil;
+
+    CMTime sess = CMSampleBufferGetDecodeTimeStamp((__bridge CMSampleBufferRef)vBufs[0]);
+    if (!CMTIME_IS_NUMERIC(sess)) sess = CMSampleBufferGetPresentationTimeStamp((__bridge CMSampleBufferRef)vBufs[0]);
+    if (aIn && aBufs.count > 0) {
+        CMTime a0 = CMSampleBufferGetPresentationTimeStamp((__bridge CMSampleBufferRef)aBufs[0]);
+        if (CMTIME_IS_NUMERIC(a0) && CMTimeCompare(a0, sess) < 0) sess = a0;
+    }
+    [writer startSessionAtSourceTime:sess];
+
+    NSUInteger vi = 0, ai = 0;
+    BOOL vDone = NO, aDone = (aIn == nil || aBufs.count == 0);
+    while (writer.status == AVAssetWriterStatusWriting && (!vDone || !aDone)) {
+        BOOL progressed = NO;
+        if (!vDone && vIn.isReadyForMoreMediaData) {
+            [vIn appendSampleBuffer:(__bridge CMSampleBufferRef)vBufs[vi++]];
+            progressed = YES;
+            if (vi >= vBufs.count) { [vIn markAsFinished]; vDone = YES; }
+        }
+        if (!aDone && aIn.isReadyForMoreMediaData) {
+            [aIn appendSampleBuffer:(__bridge CMSampleBufferRef)aBufs[ai++]];
+            progressed = YES;
+            if (ai >= aBufs.count) { [aIn markAsFinished]; aDone = YES; }
+        }
+        if (!progressed) usleep(100);
+    }
+    if (!vDone) [vIn markAsFinished];
+    if (aIn && !aDone) [aIn markAsFinished];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+
+    if (writer.status == AVAssetWriterStatusCompleted && col.mediaData.length > 0) {
+        PatchMoofSequenceNumber(col.mediaData, (uint32_t)(idx + 1));
+        if (!_initData && col.headerData.length > 0) {
+            _initData = col.headerData;
+            _initHasAudio = (aIn != nil);
+        }
+        return col.mediaData;
+    }
+    return nil;
+}
+
 - (NSData *)buildSegmentAtIndex:(NSUInteger)idx {
     if (idx >= _segCount) return nil;
     __block NSData *result = nil;
     dispatch_sync(_muxQueue, ^{
-        if (atomic_load(&self->_stopped) || !self->_bytes) return;
+        if (atomic_load(&self->_stopped)) return;
         NSNumber *key = @(idx);
         NSData *cached = self->_segCache[key];
         if (cached) { result = cached; return; }
 
         @autoreleasepool {
+            if (self->_avAssetMode) {
+                result = [self buildAVAssetSegmentAtIndex:idx];
+                if (result.length > 0) {
+                    self->_segCache[key] = result;
+                    [self->_segOrder addObject:key];
+                    while (self->_segOrder.count > 10) {
+                        NSNumber *evict = self->_segOrder.firstObject;
+                        [self->_segOrder removeObjectAtIndex:0];
+                        [self->_segCache removeObjectForKey:evict];
+                    }
+                }
+                return;
+            }
+            if (!self->_bytes) return;
             uint64_t demux = redroom_media_open(self->_bytes, self->_fileLen);
             if (!demux) return;
             int64_t startNs = self->_segStartsNs[idx];
@@ -1378,6 +1676,7 @@ LP_DIRECT_MEMBERS
                 if (pkt.track_num == self->_vTrack.number) {
                     if (!sawFirstKey) {
                         if (!isKey) continue;
+                        if (idx > 0 && pkt.pts_ns < startNs - 20000000LL) continue;
                         sawFirstKey = YES;
                         firstVPtsNs = MAX((int64_t)0, pkt.pts_ns);
                     } else if (!isLast && isKey && pkt.pts_ns >= endNs - 20000000LL) {
@@ -1388,15 +1687,26 @@ LP_DIRECT_MEMBERS
                     vPkts[vCount++] = (LPHlsRawPkt){ keepPtr, (size_t)pkt.length, MAX((int64_t)0, pkt.pts_ns), pkt.duration_ns, isKey };
                 } else if (self->_aTrack && self->_aFmt && pkt.track_num == self->_aTrack.number) {
                     int64_t ap = MAX((int64_t)0, pkt.pts_ns);
-                    if (ap + 80000000LL < (firstVPtsNs >= 0 ? firstVPtsNs : landed)) continue;
+                    int64_t aFloor = (firstVPtsNs >= 0) ? firstVPtsNs : ((idx > 0) ? (startNs - 20000000LL) : 0);
+                    if (idx > 0 && ap < aFloor) continue;
                     if (!isLast && ap >= cutPtsNs) continue;
                     if (aCount >= aCap) { aCap *= 2; aPkts = realloc(aPkts, aCap * sizeof(LPHlsRawPkt)); }
                     aPkts[aCount++] = (LPHlsRawPkt){ keepPtr, (size_t)pkt.length, ap, pkt.duration_ns, YES };
                 }
             }
 
+            // Trim any audio packets outside exact [firstVPtsNs, cutPtsNs) so consecutive segments never overlap audio.
+            if (aCount > 0 && firstVPtsNs >= 0) {
+                size_t kept = 0;
+                for (size_t i = 0; i < aCount; i++) {
+                    if (idx > 0 && aPkts[i].ptsNs < firstVPtsNs) continue;
+                    if (!isLast && aPkts[i].ptsNs >= cutPtsNs) continue;
+                    aPkts[kept++] = aPkts[i];
+                }
+                aCount = kept;
+            }
+
             if (vCount > 0) {
-                // Compute monotonic per-segment DTS while keeping exact PTS (zero timeline drift across segments).
                 int64_t *vSorted = malloc(vCount * sizeof(int64_t));
                 for (size_t i = 0; i < vCount; i++) vSorted[i] = vPkts[i].ptsNs;
                 qsort(vSorted, vCount, sizeof(int64_t), CompareI64);
@@ -1406,7 +1716,6 @@ LP_DIRECT_MEMBERS
                     if (lag > maxLagNs) maxLagNs = lag;
                 }
 
-                // Optional on-the-fly Opus/FLAC/PCM -> AAC-LC transcode for this 6s slice
                 NSArray<NSData *> *aacPkts = nil;
                 int64_t aacStartNs = aCount > 0 ? aPkts[0].ptsNs : (firstVPtsNs >= 0 ? firstVPtsNs : landed);
                 if (self->_transcodeAudio && aCount > 0) {
@@ -1416,12 +1725,21 @@ LP_DIRECT_MEMBERS
                 AVAssetWriter *writer = [[AVAssetWriter alloc] initWithContentType:UTTypeMPEG4Movie];
                 writer.outputFileTypeProfile = AVFileTypeProfileMPEG4AppleHLS;
                 writer.preferredOutputSegmentInterval = kCMTimeIndefinite;
+                writer.movieTimeScale = 90000;
+                if (self->_title.length) {
+                    AVMutableMetadataItem *tm = [AVMutableMetadataItem metadataItem];
+                    tm.keySpace = AVMetadataKeySpaceCommon;
+                    tm.key = AVMetadataCommonKeyTitle;
+                    tm.value = self->_title;
+                    writer.metadata = @[tm];
+                }
                 LPHlsSegCollector *col = [LPHlsSegCollector new];
                 writer.delegate = col;
 
                 AVAssetWriterInput *vIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                                              outputSettings:nil sourceFormatHint:self->_vFmt];
                 vIn.expectsMediaDataInRealTime = NO;
+                vIn.mediaTimeScale = 90000;
                 BOOL addedV = [writer canAddInput:vIn];
                 if (addedV) [writer addInput:vIn];
 
@@ -1459,6 +1777,8 @@ LP_DIRECT_MEMBERS
                             int64_t dur90 = 0;
                             if (vi + 1 < vCount && vSorted[vi + 1] > vSorted[vi])
                                 dur90 = (int64_t)llround((double)(vSorted[vi + 1] - vSorted[vi]) * 90000.0 / 1e9);
+                            else if (!isLast && cutPtsNs > vSorted[vi])
+                                dur90 = MAX((int64_t)1, (int64_t)llround((double)(cutPtsNs - vSorted[vi]) * 90000.0 / 1e9));
                             else if (vPkts[vi].durNs > 0)
                                 dur90 = (int64_t)llround((double)vPkts[vi].durNs * 90000.0 / 1e9);
                             else if (self->_vTrack.defaultDurationNs > 0)
@@ -1532,6 +1852,7 @@ LP_DIRECT_MEMBERS
                     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
 
                     if (writer.status == AVAssetWriterStatusCompleted && col.mediaData.length > 0) {
+                        PatchMoofSequenceNumber(col.mediaData, (uint32_t)(idx + 1));
                         if (!self->_initData && col.headerData.length > 0) {
                             self->_initData = col.headerData;
                             self->_initHasAudio = (aIn != nil);
@@ -1539,7 +1860,7 @@ LP_DIRECT_MEMBERS
                         result = col.mediaData;
                         self->_segCache[key] = result;
                         [self->_segOrder addObject:key];
-                        while (self->_segOrder.count > 6) {
+                        while (self->_segOrder.count > 10) {
                             NSNumber *evict = self->_segOrder.firstObject;
                             [self->_segOrder removeObjectAtIndex:0];
                             [self->_segCache removeObjectForKey:evict];
@@ -1556,171 +1877,378 @@ LP_DIRECT_MEMBERS
     return result;
 }
 
+- (NSData *)buildVttForTrack:(NSUInteger)tIdx segment:(NSUInteger)segIdx {
+    if (tIdx >= _subTracks.count || segIdx >= _segCount) return nil;
+    __block NSData *result = nil;
+    dispatch_sync(_muxQueue, ^{
+        if (atomic_load(&self->_stopped)) return;
+        NSNumber *key = @(((uint64_t)tIdx << 24) | (uint64_t)segIdx);
+        NSData *cached = self->_vttCache[key];
+        if (cached) { result = cached; return; }
+
+        @autoreleasepool {
+            LPHlsSubTrack *st = self->_subTracks[tIdx];
+            int64_t startNs = self->_segStartsNs[segIdx];
+            BOOL isLast = (segIdx + 1 >= self->_segCount);
+            int64_t endNs = isLast ? (self->_durNs + 10000000000LL) : self->_segStartsNs[segIdx + 1];
+            int64_t startMs = startNs / 1000000LL;
+            int64_t endMs = endNs / 1000000LL;
+
+            if (st.isExternal) {
+                result = BuildWebVttData(st.cues ?: @[], startMs, endMs, self->_subDelaySec);
+            } else if (self->_bytes) {
+                NSMutableArray<LPSubCue *> *cues = [NSMutableArray array];
+                uint64_t demux = redroom_media_open(self->_bytes, self->_fileLen);
+                if (demux) {
+                    int64_t seekNs = MAX((int64_t)0, startNs - 8000000000LL);
+                    redroom_media_seek(demux, self->_bytes, self->_fileLen, seekNs);
+                    LPMkvPacket pkt;
+                    while (redroom_media_next(demux, self->_bytes, self->_fileLen, &pkt, self->_scratch, self->_scratchCap)) {
+                        if (!isLast && pkt.pts_ns >= endNs + 1000000000LL) break;
+                        if (pkt.track_num != st.trackNum || !pkt.length) continue;
+                        const uint8_t *p = PacketPtr(&pkt, self->_bytes, self->_fileLen, self->_scratch, self->_scratchCap);
+                        if (!p) continue;
+                        NSString *txt = CleanSubtitleBytes(p, (size_t)pkt.length, st.isAss);
+                        if (!txt.length) continue;
+                        int64_t sMs = MAX((int64_t)0, pkt.pts_ns / 1000000LL);
+                        int64_t dMs = pkt.duration_ns > 0 ? (pkt.duration_ns / 1000000LL) : 3000LL;
+                        if (sMs + dMs <= startMs || sMs >= endMs) continue;
+                        LPSubCue *cue = [LPSubCue new];
+                        cue.startMs = sMs; cue.endMs = sMs + dMs; cue.text = txt;
+                        [cues addObject:cue];
+                    }
+                    redroom_media_drop(demux);
+                }
+                result = BuildWebVttData(cues, startMs, endMs, self->_subDelaySec);
+            }
+            if (result) {
+                self->_vttCache[key] = result;
+                [self->_vttOrder addObject:key];
+                while (self->_vttOrder.count > 48) {
+                    NSNumber *ev = self->_vttOrder.firstObject;
+                    [self->_vttOrder removeObjectAtIndex:0];
+                    [self->_vttCache removeObjectForKey:ev];
+                }
+            }
+        }
+    });
+    return result;
+}
+
 - (void)handleClient:(int)cfd {
     int one = 1;
     setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval rto = {5, 0}, sto = {15, 0};
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval rto = {10, 0}, sto = {15, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof(sto));
 
-    char req[4096];
-    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
-    if (n <= 0) { close(cfd); return; }
-    req[n] = '\0';
+    char req[8192];
+    size_t buffered = 0;
 
-    BOOL isHead = (strncmp(req, "HEAD ", 5) == 0);
-    BOOL isGet  = (strncmp(req, "GET ", 4) == 0);
-    if (!isGet && !isHead) {
-        const char *r = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        SendAllBytes(cfd, r, strlen(r));
-        close(cfd);
-        return;
-    }
+    for (int reqNum = 0; reqNum < 64 && !atomic_load(&_stopped); reqNum++) {
+        char *hdrEnd = NULL;
+        while (buffered < sizeof(req) - 1) {
+            req[buffered] = '\0';
+            hdrEnd = strstr(req, "\r\n\r\n");
+            if (hdrEnd) break;
+            ssize_t n = recv(cfd, req + buffered, sizeof(req) - 1 - buffered, 0);
+            if (n <= 0) { close(cfd); return; }
+            buffered += (size_t)n;
+        }
+        if (!hdrEnd) { close(cfd); return; }
+        size_t reqLen = (size_t)(hdrEnd - req) + 4;
+        *hdrEnd = '\0'; // terminate headers cleanly for parsing
 
-    const char *pStart = req + (isHead ? 5 : 4);
-    const char *pEnd = strchr(pStart, ' ');
-    if (!pEnd || pEnd <= pStart) { close(cfd); return; }
-    NSString *urlPath = [[NSString alloc] initWithBytes:pStart length:(size_t)(pEnd - pStart) encoding:NSUTF8StringEncoding];
-    NSRange qpos = [urlPath rangeOfString:LPS("?")];
-    if (qpos.location != NSNotFound) urlPath = [urlPath substringToIndex:qpos.location];
+        BOOL isHead = (strncmp(req, "HEAD ", 5) == 0);
+        BOOL isGet  = (strncmp(req, "GET ", 4) == 0);
+        if (!isGet && !isHead) {
+            const char *r = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            SendAllBytes(cfd, r, strlen(r));
+            close(cfd);
+            return;
+        }
 
-    NSString *prefix = [NSString stringWithFormat:@"/%@/", _token];
-    NSData *body = nil;
-    const char *ctype = "application/octet-stream";
+        const char *pStart = req + (isHead ? 5 : 4);
+        const char *pEnd = strchr(pStart, ' ');
+        if (!pEnd || pEnd <= pStart) { close(cfd); return; }
+        const char *ver = pEnd + 1;
+        BOOL isHTTP11 = (strncmp(ver, "HTTP/1.1", 8) == 0);
+        BOOL keepAlive = isHTTP11 && (strcasestr(req, "\r\nConnection: close") == NULL);
 
-    if ([urlPath hasPrefix:prefix]) {
-        NSString *rel = [urlPath substringFromIndex:prefix.length];
-        if ([rel isEqualToString:LPS("master.m3u8")]) {
-            body = _masterM3U8; ctype = "application/vnd.apple.mpegurl";
-        } else if ([rel isEqualToString:LPS("index.m3u8")]) {
-            body = _indexM3U8; ctype = "application/vnd.apple.mpegurl";
-        } else if ([rel isEqualToString:LPS("init.mp4")]) {
-            if (!_initData) [self buildSegmentAtIndex:0];
-            body = _initData; ctype = "video/mp4";
-        } else if ([rel hasPrefix:LPS("seg_")] && [rel hasSuffix:LPS(".m4s")]) {
-            NSInteger idx = [[rel substringWithRange:NSMakeRange(4, rel.length - 8)] integerValue];
-            if (idx >= 0 && (NSUInteger)idx < _segCount) {
-                body = [self buildSegmentAtIndex:(NSUInteger)idx];
-                ctype = "video/iso.segment";
+        NSString *urlPath = [[NSString alloc] initWithBytes:pStart length:(size_t)(pEnd - pStart) encoding:NSUTF8StringEncoding];
+        NSRange qpos = [urlPath rangeOfString:LPS("?")];
+        if (qpos.location != NSNotFound) urlPath = [urlPath substringToIndex:qpos.location];
+
+        NSString *prefix = LPFmt("/%@/", _token);
+        NSData *body = nil;
+        const char *ctype = "application/octet-stream";
+
+        if ([urlPath hasPrefix:prefix]) {
+            NSString *rel = [urlPath substringFromIndex:prefix.length];
+            if ([rel isEqualToString:LPS("master.m3u8")]) {
+                body = _masterM3U8; ctype = "application/vnd.apple.mpegurl";
+            } else if ([rel isEqualToString:LPS("index.m3u8")]) {
+                body = _indexM3U8; ctype = "application/vnd.apple.mpegurl";
+            } else if ([rel isEqualToString:LPS("init.mp4")]) {
+                if (!_initData) [self buildSegmentAtIndex:0];
+                body = _initData; ctype = "video/mp4";
+            } else if ([rel hasPrefix:LPS("seg_")] && [rel hasSuffix:LPS(".m4s")]) {
+                NSInteger idx = [[rel substringWithRange:NSMakeRange(4, rel.length - 8)] integerValue];
+                if (idx >= 0 && (NSUInteger)idx < _segCount) {
+                    body = [self buildSegmentAtIndex:(NSUInteger)idx];
+                    ctype = "video/iso.segment";
+                    if ((NSUInteger)idx + 1 < _segCount) [self prefetchSegmentAtIndex:(NSUInteger)idx + 1];
+                }
+            } else if ([rel hasPrefix:LPS("sub_")] && [rel hasSuffix:LPS(".m3u8")]) {
+                NSInteger tIdx = [[rel substringWithRange:NSMakeRange(4, rel.length - 9)] integerValue];
+                if (tIdx >= 0 && (NSUInteger)tIdx < _subPlaylists.count) {
+                    body = _subPlaylists[(NSUInteger)tIdx];
+                    ctype = "application/vnd.apple.mpegurl";
+                }
+            } else if ([rel hasPrefix:LPS("sub_")] && [rel hasSuffix:LPS(".vtt")]) {
+                NSString *mid = [rel substringWithRange:NSMakeRange(4, rel.length - 8)];
+                NSRange us = [mid rangeOfString:LPS("_")];
+                if (us.location != NSNotFound) {
+                    NSInteger tIdx = [[mid substringToIndex:us.location] integerValue];
+                    NSInteger sIdx = [[mid substringFromIndex:us.location + 1] integerValue];
+                    if (tIdx >= 0 && (NSUInteger)tIdx < _subTracks.count && sIdx >= 0 && (NSUInteger)sIdx < _segCount) {
+                        body = [self buildVttForTrack:(NSUInteger)tIdx segment:(NSUInteger)sIdx];
+                        ctype = "text/vtt; charset=utf-8";
+                    }
+                }
             }
         }
-    }
 
-    if (!body) {
-        const char *r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        SendAllBytes(cfd, r, strlen(r));
-        close(cfd);
-        return;
-    }
-
-    size_t total = body.length;
-    size_t rStart = 0, rEnd = total > 0 ? (total - 1) : 0;
-    BOOL partial = NO;
-    const char *rng = strcasestr(req, "\r\nRange: bytes=");
-    if (rng && total > 0) {
-        rng += 15;
-        char *dash = NULL;
-        unsigned long long s = strtoull(rng, &dash, 10);
-        if (dash && *dash == '-') {
-            unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
-            if (s < total) {
-                rStart = (size_t)s;
-                rEnd = (size_t)MIN((unsigned long long)(total - 1), MAX(s, e));
-                partial = YES;
+        const char *connHdr = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64" : "Connection: close";
+        BOOL okSend = YES;
+        if (!body) {
+            char r[256];
+            int rlen = snprintf(r, sizeof(r), "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n%s\r\n\r\n", connHdr);
+            okSend = SendAllBytes(cfd, r, (size_t)rlen);
+        } else {
+            size_t total = body.length;
+            size_t rStart = 0, rEnd = total > 0 ? (total - 1) : 0;
+            BOOL partial = NO;
+            const char *rng = strcasestr(req, "\r\nRange: bytes=");
+            if (rng && total > 0) {
+                rng += 15;
+                char *dash = NULL;
+                unsigned long long s = strtoull(rng, &dash, 10);
+                if (dash && *dash == '-') {
+                    unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
+                    if (s < total) {
+                        rStart = (size_t)s;
+                        rEnd = (size_t)MIN((unsigned long long)(total - 1), MAX(s, e));
+                        partial = YES;
+                    }
+                }
             }
+
+            size_t sendLen = total > 0 ? (rEnd - rStart + 1) : 0;
+            char hdr[512];
+            int hlen;
+            if (partial) {
+                hlen = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+                    "Content-Range: bytes %zu-%zu/%zu\r\nContent-Length: %zu\r\n"
+                    "Access-Control-Allow-Origin: *\r\n%s\r\n\r\n",
+                    ctype, rStart, rEnd, total, sendLen, connHdr);
+            } else {
+                hlen = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+                    "Content-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\n%s\r\n\r\n",
+                    ctype, sendLen, connHdr);
+            }
+            okSend = SendAllBytes(cfd, hdr, (size_t)hlen);
+            if (okSend && !isHead && sendLen > 0)
+                okSend = SendAllBytes(cfd, (const uint8_t *)body.bytes + rStart, sendLen);
+        }
+
+        if (!okSend || !keepAlive) break;
+        if (buffered > reqLen) {
+            memmove(req, req + reqLen, buffered - reqLen);
+            buffered -= reqLen;
+        } else {
+            buffered = 0;
         }
     }
-
-    size_t sendLen = total > 0 ? (rEnd - rStart + 1) : 0;
-    char hdr[512];
-    int hlen;
-    if (partial) {
-        hlen = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
-            "Content-Range: bytes %zu-%zu/%zu\r\nContent-Length: %zu\r\n"
-            "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            ctype, rStart, rEnd, total, sendLen);
-    } else {
-        hlen = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
-            "Content-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            ctype, sendLen);
-    }
-    SendAllBytes(cfd, hdr, (size_t)hlen);
-    if (!isHead && sendLen > 0) SendAllBytes(cfd, (const uint8_t *)body.bytes + rStart, sendLen);
     close(cfd);
 }
 
-- (BOOL)startWithPath:(NSString *)path {
-    if (!MMapFile(path, &_fd, &_bytes, &_fileLen)) return NO;
-    _demux = redroom_media_open(_bytes, _fileLen);
-    if (!_demux) { [self stop]; return NO; }
+static NSString *EscapeM3U8Attr(NSString *s) {
+    if (!s.length) return LPS("Subtitles");
+    NSString *c = [s stringByReplacingOccurrencesOfString:LPS("\"") withString:LPS("'")];
+    c = [c stringByReplacingOccurrencesOfString:LPS("\n") withString:LPS(" ")];
+    return c;
+}
 
-    NSArray<LPMediaTrackInfo *> *tracks = ReadMediaInfo(_demux, _bytes, _fileLen, &_durNs, NULL);
-    for (LPMediaTrackInfo *t in tracks) {
-        if (t.kind == 1 && (!_vTrack || t.isDefault)) _vTrack = t;
-        else if (t.kind == 2 && (!_aTrack || t.isDefault)) _aTrack = t;
-    }
-    BOOL isAVC  = [_vTrack.codecID isEqualToString:LPS("V_MPEG4/ISO/AVC")];
-    BOOL isHEVC = [_vTrack.codecID isEqualToString:LPS("V_MPEGH/ISO/HEVC")];
-    if (!_vTrack || (!isAVC && !isHEVC)) {
-        _rejectReason = LPS("AirPlay requires H.264 or HEVC — use Screen Mirroring for this codec");
-        [self stop];
-        return NO;
-    }
-    _vFmt = CreateVideoFormat(_vTrack, NULL, 0);
-    if (!_vFmt) { [self stop]; return NO; }
+- (BOOL)startWithPath:(NSString *)path
+  preferredAudioTrack:(uint64_t)prefAudio
+       activeSubTrack:(uint64_t)activeSub
+         externalSubs:(NSArray<LPSubCue *> *)extSubs
+      externalSubName:(NSString *)extName
+      externalSubLang:(NSString *)extLang
+  externalSubsEnabled:(BOOL)extEnabled
+          subDelaySec:(double)subDelay
+           initialSec:(double)initialSec {
+    _subDelaySec = subDelay;
+    _title = path.lastPathComponent.stringByDeletingPathExtension;
+    BOOL isHEVC = NO;
+    BOOL isAVC = NO;
+    uint32_t rw = 1920, rh = 1080;
+    NSString *vCodecStr = LPS("avc1.640028");
+    NSString *aCodecStr = nil;
+    uint64_t fileSizeBytes = 0;
 
-    if (_aTrack) {
-        if (IsMP4PassthroughAudio(_aTrack.codecID)) {
-            _aFmt = CreateAudioFormat(_aTrack);
-            _transcodeAudio = NO;
-        } else {
-            _srcAudioFmt = CreateAudioFormat(_aTrack);
-            if (_srcAudioFmt) {
-                _aFmt = CreateAAC48kStereoFormat();
-                _transcodeAudio = (_aFmt != NULL);
-            }
-        }
+    if (extSubs.count > 0) {
+        LPHlsSubTrack *ext = [LPHlsSubTrack new];
+        ext.isExternal = YES;
+        ext.isDefault = extEnabled;
+        ext.name = extName.length ? extName : LPS("External Subtitles");
+        ext.lang = extLang.length ? extLang : LPS("en");
+        ext.cues = extSubs;
+        [_subTracks addObject:ext];
     }
 
-    // Build keyframe-aligned ~6s VOD segments instantly from MKV/FLV cues (<1 ms even on 50 GB files).
-    uint64_t cueBytes = redroom_media_cues(_demux, NULL, 0);
+    BOOL openedDemux = NO;
+    BOOL hadExactCues = NO;
+    if (MMapFile(path, &_fd, &_bytes, &_fileLen)) {
+        fileSizeBytes = _fileLen;
+        _demux = redroom_media_open(_bytes, _fileLen);
+        openedDemux = (_demux != 0);
+    }
+
     NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
-    if (cueBytes >= 16) {
-        size_t nCues = (size_t)(cueBytes / 8);
-        int64_t *rawCues = malloc(nCues * sizeof(int64_t));
-        redroom_media_cues(_demux, (uint8_t *)rawCues, cueBytes);
-        qsort(rawCues, nCues, sizeof(int64_t), CompareI64);
-        int64_t lastStart = -1;
-        for (size_t i = 0; i < nCues; i++) {
-            int64_t t = MAX((int64_t)0, rawCues[i]);
-            if (lastStart < 0) {
-                [starts addObject:@(0LL)];
-                lastStart = 0;
-            } else if (t >= lastStart + 5000000000LL && (_durNs <= 0 || _durNs - t >= 1500000000LL)) {
-                [starts addObject:@(t)];
-                lastStart = t;
+    if (openedDemux) {
+        NSArray<LPMediaTrackInfo *> *tracks = ReadMediaInfo(_demux, _bytes, _fileLen, &_durNs, NULL);
+        for (LPMediaTrackInfo *t in tracks) {
+            if (t.kind == 1 && (!_vTrack || t.isDefault)) _vTrack = t;
+            else if (t.kind == 2) {
+                if (prefAudio && t.number == prefAudio) _aTrack = t;
+                else if (!_aTrack || (!prefAudio && t.isDefault)) _aTrack = t;
+            } else if (t.kind == 17 && IsTextSubtitleCodec(t.codecID)) {
+                LPHlsSubTrack *st = [LPHlsSubTrack new];
+                st.isExternal = NO;
+                st.trackNum = t.number;
+                st.isAss = [t.codecID containsString:LPS("ASS")] || [t.codecID containsString:LPS("SSA")];
+                st.isDefault = (!extEnabled && activeSub != 0 && t.number == activeSub);
+                st.lang = (t.language.length && ![t.language isEqualToString:LPS("und")]) ? t.language : LPS("und");
+                st.name = t.name.length ? t.name : (t.language.length ? t.language.uppercaseString : LPFmt("Subtitle %llu", t.number));
+                [_subTracks addObject:st];
             }
         }
-        free(rawCues);
-    }
-    if (!starts.count) {
-        int64_t totalNs = _durNs > 0 ? _durNs : 6000000000LL;
-        for (int64_t t = 0; t < totalNs; t += 6000000000LL) {
-            if (t > 0 && totalNs - t < 1500000000LL) break;
+        isAVC  = [_vTrack.codecID isEqualToString:LPS("V_MPEG4/ISO/AVC")];
+        isHEVC = [_vTrack.codecID isEqualToString:LPS("V_MPEGH/ISO/HEVC")];
+        if (!_vTrack || (!isAVC && !isHEVC)) {
+            _rejectReason = LPS("AirPlay requires H.264 or HEVC — use Screen Mirroring for this codec");
+            [self stop];
+            return NO;
+        }
+        _vFmt = CreateVideoFormat(_vTrack, NULL, 0);
+        if (!_vFmt) { [self stop]; return NO; }
+
+        if (_aTrack) {
+            if (IsMP4PassthroughAudio(_aTrack.codecID)) {
+                _aFmt = CreateAudioFormat(_aTrack);
+                _transcodeAudio = NO;
+            } else {
+                _srcAudioFmt = CreateAudioFormat(_aTrack);
+                if (_srcAudioFmt) {
+                    _aFmt = CreateAAC48kStereoFormat();
+                    _transcodeAudio = (_aFmt != NULL);
+                }
+            }
+        }
+
+        uint64_t cueBytes = redroom_media_cues(_demux, NULL, 0);
+        if (cueBytes >= 16) {
+            hadExactCues = YES;
+            size_t nCues = (size_t)(cueBytes / 8);
+            int64_t *rawCues = malloc(nCues * sizeof(int64_t));
+            redroom_media_cues(_demux, (uint8_t *)rawCues, cueBytes);
+            qsort(rawCues, nCues, sizeof(int64_t), CompareI64);
+            int64_t lastStart = -1;
+            for (size_t i = 0; i < nCues; i++) {
+                int64_t t = MAX((int64_t)0, rawCues[i]);
+                if (lastStart < 0) {
+                    [starts addObject:@(0LL)];
+                    lastStart = 0;
+                } else if (t >= lastStart + 5000000000LL && (_durNs <= 0 || _durNs - t >= 1500000000LL)) {
+                    [starts addObject:@(t)];
+                    lastStart = t;
+                }
+            }
+            free(rawCues);
+        }
+        if (!starts.count) {
+            int64_t totalNs = _durNs > 0 ? _durNs : 6000000000LL;
+            for (int64_t t = 0; t < totalNs; t += 6000000000LL) {
+                if (t > 0 && totalNs - t < 1500000000LL) break;
+                [starts addObject:@(t)];
+            }
+        }
+        rw = _vTrack.displayWidth ?: (_vTrack.width ?: 1920);
+        rh = _vTrack.displayHeight ?: (_vTrack.height ?: 1080);
+        vCodecStr = isHEVC ? LPS("hvc1.1.6.L120.90") : LPS("avc1.640028");
+        if (isAVC && _vTrack.codecPrivate.length >= 4) {
+            const uint8_t *cp = _vTrack.codecPrivate.bytes;
+            vCodecStr = LPFmt("avc1.%02x%02x%02x", cp[1], cp[2], cp[3]);
+        } else if (isHEVC && _vTrack.codecPrivate.length >= 13) {
+            const uint8_t *cp = _vTrack.codecPrivate.bytes;
+            unsigned prof = cp[1] & 0x1F;
+            unsigned level = cp[12];
+            vCodecStr = LPFmt("hvc1.%u.4.L%u.B0", prof ?: 1, level ?: 120);
+        }
+    } else {
+        // Fallback: AVURLAsset passthrough mode (MP4/M4V/MOV with external WebVTT subtitles)
+        if (_bytes) { munmap((void *)_bytes, _fileLen); _bytes = NULL; _fileLen = 0; }
+        if (_fd >= 0) { close(_fd); _fd = -1; }
+        struct stat st;
+        if (stat(path.fileSystemRepresentation, &st) == 0) fileSizeBytes = (uint64_t)st.st_size;
+        _avAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+        _avVTrack = [_avAsset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        _avATrack = [_avAsset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+        if (!_avVTrack) {
+            _rejectReason = LPS("No video track found for AirPlay");
+            [self stop];
+            return NO;
+        }
+        double dSec = CMTimeGetSeconds(_avAsset.duration);
+        _durNs = (isfinite(dSec) && dSec > 0) ? (int64_t)llround(dSec * 1e9) : 6000000000LL;
+        CMFormatDescriptionRef vf = (__bridge CMFormatDescriptionRef)_avVTrack.formatDescriptions.firstObject;
+        if (!vf) { [self stop]; return NO; }
+        FourCharCode sub = CMFormatDescriptionGetMediaSubType(vf);
+        isAVC = (sub == kCMVideoCodecType_H264);
+        isHEVC = (sub == kCMVideoCodecType_HEVC || sub == 'hev1');
+        if (!isAVC && !isHEVC) {
+            _rejectReason = LPS("AirPlay subtitles require H.264 or HEVC");
+            [self stop];
+            return NO;
+        }
+        _vFmt = (CMVideoFormatDescriptionRef)CFRetain(vf);
+        if (_avATrack) {
+            CMFormatDescriptionRef af = (__bridge CMFormatDescriptionRef)_avATrack.formatDescriptions.firstObject;
+            if (af) _aFmt = (CMAudioFormatDescriptionRef)CFRetain(af);
+        }
+        _avAssetMode = YES;
+        CGSize nat = CGSizeApplyAffineTransform(_avVTrack.naturalSize, _avVTrack.preferredTransform);
+        rw = (uint32_t)MAX(1.0, fabs(nat.width));
+        rh = (uint32_t)MAX(1.0, fabs(nat.height));
+        vCodecStr = isHEVC ? LPS("hvc1.1.6.L120.90") : LPS("avc1.640028");
+        int64_t stepNs = 8000000000LL;
+        for (int64_t t = 0; t < _durNs; t += stepNs) {
+            if (t > 0 && _durNs - t < 2000000000LL) break;
             [starts addObject:@(t)];
         }
     }
-    if (!starts.count) [starts addObject:@(0LL)];
 
+    if (!starts.count) [starts addObject:@(0LL)];
     _segCount = starts.count;
     _segStartsNs = malloc(_segCount * sizeof(int64_t));
     _segDursSec  = malloc(_segCount * sizeof(double));
     double maxDur = 6.0;
-    for (NSUInteger i = 0; i < _segCount; i++) {
-        _segStartsNs[i] = starts[i].longLongValue;
-    }
+    for (NSUInteger i = 0; i < _segCount; i++) _segStartsNs[i] = starts[i].longLongValue;
     for (NSUInteger i = 0; i < _segCount; i++) {
         int64_t nextNs = (i + 1 < _segCount) ? _segStartsNs[i + 1] : MAX(_durNs, _segStartsNs[i] + 1000000000LL);
         double d = MAX(0.5, (double)(nextNs - _segStartsNs[i]) / 1e9);
@@ -1728,53 +2256,73 @@ LP_DIRECT_MEMBERS
         if (d > maxDur) maxDur = d;
     }
 
-    // Pre-generate segment 0 (~15 ms) to capture init.mp4 and verify codec muxing immediately.
+    // Pre-warm segment 0 (for init.mp4) and, if starting mid-movie, the current segment too!
     if (![self buildSegmentAtIndex:0] || !_initData.length) {
         _rejectReason = LPS("Couldn’t prepare HLS AirPlay stream — use Screen Mirroring");
         [self stop];
         return NO;
     }
+    if (initialSec > 1.0 && _segCount > 1) {
+        int64_t initNs = (int64_t)(initialSec * 1e9);
+        NSUInteger curIdx = 0;
+        for (NSUInteger i = 1; i < _segCount; i++) {
+            if (_segStartsNs[i] <= initNs) curIdx = i; else break;
+        }
+        if (curIdx > 0) [self buildSegmentAtIndex:curIdx];
+    }
 
-    // Build HLS v7 fMP4 VOD playlists in memory.
+    int targetDur = (int)ceil(maxDur) + 2;
+    if (_avAssetMode && targetDur < 14) targetDur = 14;
+    if (openedDemux && !hadExactCues && targetDur < 16) targetDur = 16;
+    if (openedDemux && _segCount > 1 && targetDur < 10) targetDur = 10;
     NSMutableString *idxPl = [NSMutableString stringWithCapacity:_segCount * 36 + 256];
-    [idxPl appendFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n"
-                         "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
-                         "#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n",
-                         (int)ceil(maxDur)];
+    [idxPl appendFormat:LPS("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n"
+                            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                            "#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n"), targetDur];
     for (NSUInteger i = 0; i < _segCount; i++) {
-        [idxPl appendFormat:@"#EXTINF:%.3f,\nseg_%lu.m4s\n", _segDursSec[i], (unsigned long)i];
+        [idxPl appendFormat:LPS("#EXTINF:%.3f,\nseg_%lu.m4s\n"), _segDursSec[i], (unsigned long)i];
     }
     [idxPl appendString:LPS("#EXT-X-ENDLIST\n")];
     _indexM3U8 = [idxPl dataUsingEncoding:NSUTF8StringEncoding];
 
-    NSString *vCodecStr = isHEVC ? LPS("hvc1.1.6.L120.90") : LPS("avc1.640028");
-    if (isAVC && _vTrack.codecPrivate.length >= 4) {
-        const uint8_t *cp = _vTrack.codecPrivate.bytes;
-        vCodecStr = [NSString stringWithFormat:@"avc1.%02x%02x%02x", cp[1], cp[2], cp[3]];
-    } else if (isHEVC && _vTrack.codecPrivate.length >= 13) {
-        const uint8_t *cp = _vTrack.codecPrivate.bytes;
-        unsigned prof = cp[1] & 0x1F;
-        unsigned level = cp[12];
-        vCodecStr = [NSString stringWithFormat:@"hvc1.%u.4.L%u.B0", prof ?: 1, level ?: 120];
+    for (NSUInteger k = 0; k < _subTracks.count; k++) {
+        NSMutableString *sp = [NSMutableString stringWithCapacity:_segCount * 36 + 192];
+        [sp appendFormat:LPS("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n"
+                             "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"), targetDur];
+        for (NSUInteger i = 0; i < _segCount; i++) {
+            [sp appendFormat:LPS("#EXTINF:%.3f,\nsub_%lu_%lu.vtt\n"), _segDursSec[i], (unsigned long)k, (unsigned long)i];
+        }
+        [sp appendString:LPS("#EXT-X-ENDLIST\n")];
+        [_subPlaylists addObject:[sp dataUsingEncoding:NSUTF8StringEncoding]];
     }
-    NSString *aCodecStr = nil;
+
     if (_aFmt && _initHasAudio) {
-        if (!_transcodeAudio && [_aTrack.codecID isEqualToString:LPS("A_AC3")]) aCodecStr = LPS("ac-3");
-        else if (!_transcodeAudio && [_aTrack.codecID isEqualToString:LPS("A_EAC3")]) aCodecStr = LPS("ec-3");
-        else aCodecStr = LPS("mp4a.40.2");
+        if (_avAssetMode) {
+            FourCharCode asub = CMFormatDescriptionGetMediaSubType(_aFmt);
+            if (asub == kAudioFormatAC3) aCodecStr = LPS("ac-3");
+            else if (asub == kAudioFormatEnhancedAC3) aCodecStr = LPS("ec-3");
+            else aCodecStr = LPS("mp4a.40.2");
+        } else {
+            if (!_transcodeAudio && [_aTrack.codecID isEqualToString:LPS("A_AC3")]) aCodecStr = LPS("ac-3");
+            else if (!_transcodeAudio && [_aTrack.codecID isEqualToString:LPS("A_EAC3")]) aCodecStr = LPS("ec-3");
+            else aCodecStr = LPS("mp4a.40.2");
+        }
     }
-    NSString *codecs = aCodecStr ? [NSString stringWithFormat:@"%@,%@", vCodecStr, aCodecStr] : vCodecStr;
+    NSString *codecs = aCodecStr ? LPFmt("%@,%@", vCodecStr, aCodecStr) : vCodecStr;
     double durSec = MAX(1.0, (double)_durNs / 1e9);
-    uint64_t bw = (uint64_t)MAX(1000000.0, MIN(80000000.0, ((double)_fileLen * 8.0) / durSec));
-    uint32_t rw = _vTrack.displayWidth ?: (_vTrack.width ?: 1920);
-    uint32_t rh = _vTrack.displayHeight ?: (_vTrack.height ?: 1080);
-    NSString *master = [NSString stringWithFormat:
-        @"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n"
-         "#EXT-X-STREAM-INF:BANDWIDTH=%llu,RESOLUTION=%ux%u,CODECS=\"%@\"\nindex.m3u8\n",
-         bw, rw, rh, codecs];
+    uint64_t bw = (uint64_t)MAX(1000000.0, MIN(80000000.0, ((double)fileSizeBytes * 8.0) / durSec));
+    NSMutableString *master = [NSMutableString stringWithCapacity:512];
+    [master appendString:LPS("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n")];
+    for (NSUInteger k = 0; k < _subTracks.count; k++) {
+        LPHlsSubTrack *st = _subTracks[k];
+        [master appendFormat:LPS("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"%@\",LANGUAGE=\"%@\","
+                                 "DEFAULT=%s,AUTOSELECT=YES,FORCED=NO,URI=\"sub_%lu.m3u8\"\n"),
+         EscapeM3U8Attr(st.name), EscapeM3U8Attr(st.lang), st.isDefault ? "YES" : "NO", (unsigned long)k];
+    }
+    [master appendFormat:LPS("#EXT-X-STREAM-INF:BANDWIDTH=%llu,RESOLUTION=%ux%u,CODECS=\"%@\"%s\nindex.m3u8\n"),
+     bw, rw, rh, codecs, _subTracks.count ? ",SUBTITLES=\"subs\"" : ""];
     _masterM3U8 = [master dataUsingEncoding:NSUTF8StringEncoding];
 
-    // Bind local HTTP socket on ephemeral port accessible from LAN AirPlay devices.
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { [self stop]; return NO; }
     int yes = 1;
@@ -1790,9 +2338,10 @@ LP_DIRECT_MEMBERS
     getsockname(sfd, (struct sockaddr *)&addr, &alen);
     uint16_t port = ntohs(addr.sin_port);
     _listenFd = sfd;
-    _token = [NSString stringWithFormat:@"%08x", arc4random()];
+    _token = LPFmt("%08x", arc4random());
     NSString *lanIP = FindLANIPv4();
-    _playlistURL = [NSURL URLWithString:[NSString stringWithFormat:@"http://%@:%u/%@/master.m3u8", lanIP, port, _token]];
+    _isLocalhostOnly = [lanIP isEqualToString:LPS("127.0.0.1")];
+    _playlistURL = [NSURL URLWithString:LPFmt("http://%@:%u/%@/master.m3u8", lanIP, port, _token)];
 
     __weak LPHlsServer *weakSelf = self;
     dispatch_async(_acceptQueue, ^{
@@ -1819,6 +2368,9 @@ LP_DIRECT_MEMBERS
     dispatch_sync(_muxQueue, ^{
         [self->_segCache removeAllObjects];
         [self->_segOrder removeAllObjects];
+        [self->_vttCache removeAllObjects];
+        [self->_vttOrder removeAllObjects];
+        self->_avAsset = nil; self->_avVTrack = nil; self->_avATrack = nil;
         if (self->_demux) { redroom_media_drop(self->_demux); self->_demux = 0; }
         if (self->_vFmt) { CFRelease(self->_vFmt); self->_vFmt = NULL; }
         if (self->_aFmt) { CFRelease(self->_aFmt); self->_aFmt = NULL; }
@@ -1826,6 +2378,620 @@ LP_DIRECT_MEMBERS
         if (self->_bytes) { munmap((void *)self->_bytes, self->_fileLen); self->_bytes = NULL; self->_fileLen = 0; }
         if (self->_fd >= 0) { close(self->_fd); self->_fd = -1; }
     });
+}
+@end
+
+#pragma mark - Opt-In Online Subtitle Search & Auto-Fetch (OpenSubtitles)
+
+static const char kSubLangTable[] =
+    "eng|en|English\nspa|es|Spanish\nfre|fr|French\nger|de|German\nita|it|Italian\n"
+    "por|pt|Portuguese\npob|pt-BR|Portuguese (BR)\njpn|ja|Japanese\nkor|ko|Korean\n"
+    "chi|zh|Chinese\nzht|zh-Hant|Chinese (Trad)\nrus|ru|Russian\nara|ar|Arabic\n"
+    "dut|nl|Dutch\npol|pl|Polish\ntur|tr|Turkish\nswe|sv|Swedish\nnor|no|Norwegian\n"
+    "dan|da|Danish\nfin|fi|Finnish\nhin|hi|Hindi\nheb|he|Hebrew\nvie|vi|Vietnamese\n"
+    "tha|th|Thai\nukr|uk|Ukrainian\ncze|cs|Czech\nrum|ro|Romanian\nhun|hu|Hungarian\n"
+    "gre|el|Greek\nind|id|Indonesian\n";
+
+static BOOL LookupSubLangRow(NSUInteger idx, NSString **outIso3, NSString **outBcp47, NSString **outName) {
+    const char *p = kSubLangTable;
+    for (NSUInteger cur = 0; *p; cur++) {
+        const char *nl = strchr(p, '\n');
+        const char *end = nl ? nl : (p + strlen(p));
+        if (cur == idx) {
+            const char *b1 = memchr(p, '|', (size_t)(end - p));
+            const char *b2 = b1 ? memchr(b1 + 1, '|', (size_t)(end - (b1 + 1))) : NULL;
+            if (!b1 || !b2) return NO;
+            if (outIso3)  *outIso3  = [[NSString alloc] initWithBytes:p length:(size_t)(b1 - p) encoding:NSUTF8StringEncoding];
+            if (outBcp47) *outBcp47 = [[NSString alloc] initWithBytes:b1 + 1 length:(size_t)(b2 - (b1 + 1)) encoding:NSUTF8StringEncoding];
+            if (outName)  *outName  = [[NSString alloc] initWithBytes:b2 + 1 length:(size_t)(end - (b2 + 1)) encoding:NSUTF8StringEncoding];
+            return YES;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return NO;
+}
+
+static BOOL FindSubLangByCode(NSString *code, NSString **outIso3, NSString **outBcp47, NSString **outName) {
+    if (!code.length) return NO;
+    NSString *lc = code.lowercaseString;
+    if ([lc hasPrefix:LPS("pt-br")] || [lc hasPrefix:LPS("pt_br")])
+        return LookupSubLangRow(6, outIso3, outBcp47, outName);
+    NSRange dash = [lc rangeOfString:LPS("-")];
+    NSString *base = dash.location != NSNotFound ? [lc substringToIndex:dash.location] : lc;
+    NSString *iso3 = nil, *bcp = nil, *nm = nil;
+    for (NSUInteger i = 0; LookupSubLangRow(i, &iso3, &bcp, &nm); i++) {
+        if ([base isEqualToString:iso3] || [base isEqualToString:bcp]) {
+            if (outIso3) *outIso3 = iso3;
+            if (outBcp47) *outBcp47 = bcp;
+            if (outName) *outName = nm;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *LPDefaultSubtitleLang3(void) {
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:LPS("onlineSubtitlesLang")];
+    if (saved.length) return saved;
+    NSString *iso3 = nil;
+    if (FindSubLangByCode(NSLocale.preferredLanguages.firstObject, &iso3, NULL, NULL) && iso3.length) return iso3;
+    return LPS("eng");
+}
+
+static NSString *LPSubtitleCacheDir(void) {
+    NSString *base = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (!base.length) return nil;
+    NSString *dir = [base stringByAppendingPathComponent:LPS("Redroom/Subtitles")];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *LPComputeOpenSubtitlesHash(NSString *path, uint64_t *outSize) {
+    if (!path.length || LPIsPhotoURI(path) || LPIsStreamURL(path)) return nil;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 65536) { close(fd); return nil; }
+    uint64_t fsz = (uint64_t)st.st_size;
+    if (outSize) *outSize = fsz;
+    uint64_t hash = fsz;
+    uint64_t buf[8192];
+    if (pread(fd, buf, sizeof(buf), 0) == (ssize_t)sizeof(buf)) {
+        for (size_t i = 0; i < 8192; i++) hash += buf[i];
+    }
+    if (pread(fd, buf, sizeof(buf), (off_t)(fsz - sizeof(buf))) == (ssize_t)sizeof(buf)) {
+        for (size_t i = 0; i < 8192; i++) hash += buf[i];
+    }
+    close(fd);
+    return LPFmt("%016llx", hash);
+}
+
+LP_DIRECT_MEMBERS
+@interface LPOnlineSubResult : NSObject
+@property (nonatomic) NSString *subId;
+@property (nonatomic) NSString *downloadURL;
+@property (nonatomic) NSString *lang3;
+@property (nonatomic) NSString *langName;
+@property (nonatomic) NSString *bcp47;
+@property (nonatomic) NSString *fileName;
+@property (nonatomic) NSString *releaseName;
+@property (nonatomic) NSString *releaseGroup;
+@property (nonatomic) NSString *releaseFormat;
+@property (nonatomic) NSInteger fpsMilli;
+@property (nonatomic) BOOL isHashMatch;
+@property (nonatomic) BOOL isReleaseMatch;
+@property (nonatomic) NSInteger score;
+@end
+@implementation LPOnlineSubResult
+@end
+
+static BOOL IsMediaNoiseToken(NSString *t) {
+    static const char kNoise[] =
+        "|2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|dv|dovi|dolby|"
+        "bluray|bdrip|brrip|webrip|webdl|web|hdtv|dvdrip|remux|hdrip|"
+        "x264|x265|h264|h265|hevc|avc|av1|xvid|divx|10bit|8bit|"
+        "aac|ac3|eac3|ddp|dd5|dts|dtshd|truehd|atmos|flac|mp3|"
+        "5.1|7.1|2.0|proper|repack|extended|unrated|directors|cut|"
+        "imax|internal|multi|dual|dubbed|subbed|nf|amzn|dsnp|atvp|hmax|";
+    const char *s = t.lowercaseString.UTF8String;
+    if (!s || !*s || strlen(s) > 20) return NO;
+    char needle[24];
+    snprintf(needle, sizeof(needle), "|%s|", s);
+    return strstr(kNoise, needle) != NULL;
+}
+
+typedef struct {
+    int year;
+    int season;
+    int episode;
+} LPParsedMediaNums;
+
+static NSString *LPParseMediaQuery(NSString *rawName, LPParsedMediaNums *nums, NSMutableSet<NSString *> *releaseTokens) {
+    if (nums) *nums = (LPParsedMediaNums){0, 0, 0};
+    NSString *s = rawName.stringByDeletingPathExtension;
+    if (!s.length) return LPS("");
+    // Strip bracketed tags like [YTS.MX] or [1080p]
+    NSRegularExpression *brRx = [NSRegularExpression regularExpressionWithPattern:LPS("\\[[^\\]]*\\]") options:0 error:nil];
+    s = [brRx stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:LPS(" ")];
+    s = [s stringByReplacingOccurrencesOfString:LPS(".") withString:LPS(" ")];
+    s = [s stringByReplacingOccurrencesOfString:LPS("_") withString:LPS(" ")];
+    s = [s stringByReplacingOccurrencesOfString:LPS("(") withString:LPS(" ")];
+    s = [s stringByReplacingOccurrencesOfString:LPS(")") withString:LPS(" ")];
+
+    // Match S01E02 or 1x02
+    NSRegularExpression *epRx = [NSRegularExpression regularExpressionWithPattern:LPS("\\b(?:S(\\d{1,2})\\s*E(\\d{1,3})|(\\d{1,2})x(\\d{2,3}))\\b")
+                                                                          options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *epm = [epRx firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    NSUInteger cutAt = s.length;
+    if (epm) {
+        NSRange sr = [epm rangeAtIndex:1].location != NSNotFound ? [epm rangeAtIndex:1] : [epm rangeAtIndex:3];
+        NSRange er = [epm rangeAtIndex:2].location != NSNotFound ? [epm rangeAtIndex:2] : [epm rangeAtIndex:4];
+        if (nums) {
+            nums->season = [[s substringWithRange:sr] intValue];
+            nums->episode = [[s substringWithRange:er] intValue];
+        }
+        cutAt = MIN(cutAt, epm.range.location);
+    }
+
+    NSArray<NSString *> *parts = [s componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSMutableArray<NSString *> *titleParts = [NSMutableArray array];
+    NSUInteger pos = 0;
+    BOOL hitStop = NO;
+    for (NSString *raw in parts) {
+        if (!raw.length) continue;
+        NSString *tok = raw;
+        if (releaseTokens && tok.length >= 2) {
+            NSArray<NSString *> *sub = [tok.lowercaseString componentsSeparatedByString:LPS("-")];
+            for (NSString *st in sub) if (st.length >= 2) [releaseTokens addObject:st];
+        }
+        NSRange found = [s rangeOfString:tok options:0 range:NSMakeRange(pos, s.length - pos)];
+        if (found.location != NSNotFound) pos = found.location + found.length;
+        if (found.location != NSNotFound && found.location >= cutAt) { hitStop = YES; continue; }
+        if (hitStop) continue;
+
+        // Check 4-digit movie year (only after at least 1 title word, so "2001 A Space Odyssey" keeps "2001")
+        if (titleParts.count > 0 && tok.length == 4) {
+            int y = tok.intValue;
+            if (y >= 1920 && y <= 2035) {
+                if (nums && nums->year == 0) nums->year = y;
+                hitStop = YES;
+                continue;
+            }
+        }
+        if (titleParts.count > 0 && IsMediaNoiseToken(tok)) {
+            hitStop = YES;
+            continue;
+        }
+        if ([tok isEqualToString:LPS("-")] && titleParts.count > 0) continue;
+        [titleParts addObject:tok];
+    }
+    return [titleParts componentsJoinedByString:LPS(" ")];
+}
+
+static void LPSearchOnlineSubtitles(NSString *queryOverride, NSString *videoPath, NSString *langFilter3,
+                                    void (^completion)(NSArray<LPOnlineSubResult *> *results, NSString *matchedTitle, NSString *errorMsg)) {
+    NSString *rawInput = queryOverride.length ? queryOverride : videoPath.lastPathComponent;
+    NSString *trimmed = [rawInput stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    LPParsedMediaNums nums = {0, 0, 0};
+    NSMutableSet<NSString *> *relTokens = [NSMutableSet set];
+    if (videoPath.length) LPParseMediaQuery(videoPath.lastPathComponent, NULL, relTokens);
+    NSString *cleanTitle = LPParseMediaQuery(trimmed, &nums, relTokens);
+
+    // Allow direct IMDb ID entry like "tt0133093" or "tt0903747 S01E01"
+    NSString *directImdb = nil;
+    NSRegularExpression *ttRx = [NSRegularExpression regularExpressionWithPattern:LPS("\\b(tt\\d{6,9})\\b") options:0 error:nil];
+    NSTextCheckingResult *ttm = [ttRx firstMatchInString:trimmed options:0 range:NSMakeRange(0, trimmed.length)];
+    if (ttm) directImdb = [trimmed substringWithRange:[ttm rangeAtIndex:1]];
+
+    if (!directImdb.length && !cleanTitle.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil, LPS("Enter a movie or show title to search")); });
+        return;
+    }
+
+    uint64_t fileSize = 0;
+    NSString *osHash = LPComputeOpenSubtitlesHash(videoPath, &fileSize);
+    NSString *origFile = videoPath.lastPathComponent ?: LPS("");
+    NSString *prefLang = langFilter3.length ? langFilter3 : LPDefaultSubtitleLang3();
+    BOOL isSeries = (nums.season > 0 && nums.episode > 0);
+
+    void (^fetchSubsForImdb)(NSString *, NSString *) = ^(NSString *imdbId, NSString *imdbLabel) {
+        NSString *kind = isSeries ? LPS("series") : LPS("movie");
+        NSString *idSeg = isSeries ? LPFmt("%@:%d:%d", imdbId, nums.season, nums.episode) : imdbId;
+        NSMutableArray<NSString *> *extras = [NSMutableArray array];
+        if (osHash.length) [extras addObject:LPFmt("videoHash=%@", osHash)];
+        if (fileSize > 0) [extras addObject:LPFmt("videoSize=%llu", fileSize)];
+        if (origFile.length) {
+            NSString *encFn = [origFile stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+            if (encFn.length) [extras addObject:LPFmt("filename=%@", encFn)];
+        }
+        NSString *urlStr = extras.count
+            ? LPFmt("https://opensubtitles-v3.strem.io/subtitles/%@/%@/%@.json", kind, idSeg, [extras componentsJoinedByString:LPS("&")])
+            : LPFmt("https://opensubtitles-v3.strem.io/subtitles/%@/%@.json", kind, idSeg);
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+        req.timeoutInterval = 10.0;
+        [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            if (err || !data.length) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(@[], imdbLabel, err ? err.localizedDescription : LPS("Subtitle service unavailable"));
+                });
+                return;
+            }
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSArray *subs = [json isKindOfClass:NSDictionary.class] ? json[LPS("subtitles")] : nil;
+            if (![subs isKindOfClass:NSArray.class]) {
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], imdbLabel, LPS("No subtitles found")); });
+                return;
+            }
+            NSMutableArray<LPOnlineSubResult *> *out = [NSMutableArray arrayWithCapacity:subs.count];
+            NSMutableSet<NSString *> *seenURLs = [NSMutableSet set];
+            for (NSDictionary *d in subs) {
+                if (![d isKindOfClass:NSDictionary.class]) continue;
+                NSString *dl = [d[LPS("url")] isKindOfClass:NSString.class] ? d[LPS("url")] : nil;
+                NSString *l3 = [d[LPS("lang")] isKindOfClass:NSString.class] ? [d[LPS("lang")] lowercaseString] : LPS("und");
+                if (!dl.length || [seenURLs containsObject:dl]) continue;
+                if (langFilter3.length && ![l3 isEqualToString:langFilter3] &&
+                    !([langFilter3 isEqualToString:LPS("por")] && [l3 isEqualToString:LPS("pob")])) continue;
+                [seenURLs addObject:dl];
+
+                NSString *lName = nil, *lBcp = nil;
+                BOOL hasLang = FindSubLangByCode(l3, NULL, &lBcp, &lName);
+                LPOnlineSubResult *r = [LPOnlineSubResult new];
+                r.subId = [d[LPS("id")] isKindOfClass:NSString.class] ? d[LPS("id")] : LPS("");
+                r.downloadURL = dl;
+                r.lang3 = l3;
+                r.langName = hasLang ? lName : l3.uppercaseString;
+                r.bcp47 = hasLang ? lBcp : l3;
+                r.fileName = [d[LPS("subtitleFileName")] isKindOfClass:NSString.class] ? d[LPS("subtitleFileName")] : LPS("");
+                r.releaseName = [d[LPS("movieReleaseName")] isKindOfClass:NSString.class] ? d[LPS("movieReleaseName")] : LPS("");
+                r.releaseGroup = [d[LPS("releaseGroup")] isKindOfClass:NSString.class] ? d[LPS("releaseGroup")] : LPS("");
+                r.releaseFormat = [d[LPS("releaseFormat")] isKindOfClass:NSString.class] ? d[LPS("releaseFormat")] : LPS("");
+                r.fpsMilli = [d[LPS("fpsMilli")] respondsToSelector:@selector(integerValue)] ? [d[LPS("fpsMilli")] integerValue] : 0;
+                NSString *m = [d[LPS("m")] isKindOfClass:NSString.class] ? d[LPS("m")] : LPS("");
+                r.isHashMatch = [m isEqualToString:LPS("h")];
+
+                NSInteger sc = 0;
+                if (r.isHashMatch) sc += 1000;
+                if ([l3 isEqualToString:prefLang]) sc += 500;
+                NSString *hay = LPFmt("%@ %@ %@", r.fileName, r.releaseName, r.releaseGroup).lowercaseString;
+                if (r.releaseGroup.length >= 2 && [relTokens containsObject:r.releaseGroup.lowercaseString]) {
+                    sc += 350; r.isReleaseMatch = YES;
+                }
+                int overlap = 0;
+                for (NSString *tk in relTokens) {
+                    if (tk.length >= 3 && [hay containsString:tk]) overlap++;
+                }
+                sc += MIN(overlap, 6) * 40;
+                if (overlap >= 3) r.isReleaseMatch = YES;
+                r.score = sc;
+                [out addObject:r];
+            }
+            [out sortUsingComparator:^NSComparisonResult(LPOnlineSubResult *a, LPOnlineSubResult *b) {
+                if (a.score != b.score) return a.score > b.score ? NSOrderedAscending : NSOrderedDescending;
+                return [a.fileName caseInsensitiveCompare:b.fileName];
+            }];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(out, imdbLabel, out.count ? nil : LPS("No matching subtitles found"));
+            });
+        }] resume];
+    };
+
+    if (directImdb.length) {
+        fetchSubsForImdb(directImdb, directImdb);
+        return;
+    }
+
+    NSString *qText = nums.year > 0 ? LPFmt("%@ %d", cleanTitle, nums.year) : cleanTitle;
+    NSString *encQ = [qText stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
+    NSString *imdbURL = LPFmt("https://v3.sg.media-imdb.com/suggestion/x/%@.json", encQ);
+    NSMutableURLRequest *ireq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:imdbURL]];
+    ireq.timeoutInterval = 8.0;
+    [[NSURLSession.sharedSession dataTaskWithRequest:ireq completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data.length) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@[], nil, err ? err.localizedDescription : LPS("Couldn’t reach subtitle lookup"));
+            });
+            return;
+        }
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *items = [json isKindOfClass:NSDictionary.class] ? json[LPS("d")] : nil;
+        NSDictionary *best = nil;
+        NSInteger bestScore = -99999;
+        for (NSDictionary *it in items) {
+            if (![it isKindOfClass:NSDictionary.class]) continue;
+            NSString *iid = [it[LPS("id")] isKindOfClass:NSString.class] ? it[LPS("id")] : nil;
+            if (![iid hasPrefix:LPS("tt")]) continue;
+            NSString *qid = [it[LPS("qid")] isKindOfClass:NSString.class] ? it[LPS("qid")] : LPS("");
+            int y = [it[LPS("y")] respondsToSelector:@selector(intValue)] ? [it[LPS("y")] intValue] : 0;
+            NSInteger sc = 0;
+            BOOL itemIsSeries = [qid isEqualToString:LPS("tvSeries")] || [qid isEqualToString:LPS("tvMiniSeries")];
+            BOOL itemIsMovie = [qid isEqualToString:LPS("movie")] || [qid isEqualToString:LPS("tvMovie")];
+            if (isSeries && itemIsSeries) sc += 300;
+            else if (!isSeries && itemIsMovie) sc += 300;
+            if (nums.year > 0 && y == nums.year) sc += 250;
+            else if (nums.year > 0 && y > 0 && abs(y - nums.year) <= 1) sc += 100;
+            NSString *lbl = [it[LPS("l")] isKindOfClass:NSString.class] ? it[LPS("l")] : LPS("");
+            if ([lbl.lowercaseString isEqualToString:cleanTitle.lowercaseString]) sc += 200;
+            if (!best || sc > bestScore) { best = it; bestScore = sc; }
+        }
+        if (!best) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil, LPFmt("No IMDb match for “%@”", cleanTitle)); });
+            return;
+        }
+        NSString *iid = best[LPS("id")];
+        NSString *title = best[LPS("l")] ?: cleanTitle;
+        int y = [best[LPS("y")] respondsToSelector:@selector(intValue)] ? [best[LPS("y")] intValue] : 0;
+        NSString *label = isSeries ? LPFmt("%@ S%02dE%02d", title, nums.season, nums.episode)
+                                   : (y > 0 ? LPFmt("%@ (%d)", title, y) : title);
+        fetchSubsForImdb(iid, label);
+    }] resume];
+}
+
+static void LPDownloadOnlineSubtitle(LPOnlineSubResult *res, NSString *videoPath, BOOL saveNextToVideo,
+                                     void (^completion)(NSArray<LPSubCue *> *cues, NSString *savedPath, NSString *errorMsg)) {
+    if (!res.downloadURL.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil, LPS("Invalid subtitle URL")); });
+        return;
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:res.downloadURL]];
+    req.timeoutInterval = 12.0;
+    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data.length) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@[], nil, err ? err.localizedDescription : LPS("Download failed"));
+            });
+            return;
+        }
+        NSArray<LPSubCue *> *cues = ParseSubtitlesFromData(data);
+        if (!cues.count) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], nil, LPS("Couldn’t parse downloaded subtitle")); });
+            return;
+        }
+        // Cache silently by OpenSubtitles hash so reopening this video auto-loads it offline!
+        NSString *hash = LPComputeOpenSubtitlesHash(videoPath, NULL);
+        NSString *cacheDir = LPSubtitleCacheDir();
+        if (hash.length && cacheDir.length) {
+            NSString *srtPath = [cacheDir stringByAppendingPathComponent:LPFmt("%@.srt", hash)];
+            NSString *metaPath = [cacheDir stringByAppendingPathComponent:LPFmt("%@.meta", hash)];
+            [data writeToFile:srtPath atomically:YES];
+            NSString *meta = LPFmt("%@|%@", res.langName ?: LPS("Subtitles"), res.bcp47 ?: LPS("en"));
+            [meta writeToFile:metaPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        NSString *saved = nil;
+        if (saveNextToVideo && videoPath.length && !LPIsPhotoURI(videoPath) && !LPIsStreamURL(videoPath)) {
+            NSString *stem = videoPath.stringByDeletingPathExtension;
+            NSString *dst = LPFmt("%@.%@.srt", stem, res.bcp47.length ? res.bcp47 : LPS("en"));
+            if ([data writeToFile:dst atomically:YES]) saved = dst;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(cues, saved, nil); });
+    }] resume];
+}
+
+LP_DIRECT_MEMBERS
+@interface LPSubtitleSearchSheet : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
+@property (nonatomic) NSWindow *sheet;
+@property (nonatomic) NSWindow *parentWindow;
+@property (nonatomic) NSString *videoPath;
+@property (nonatomic, copy) void (^onPick)(NSArray<LPSubCue *> *cues, LPOnlineSubResult *res, NSString *savedPath);
+- (void)presentOnWindow:(NSWindow *)parent forPath:(NSString *)path;
+@end
+
+@implementation LPSubtitleSearchSheet {
+    NSSearchField *_queryField;
+    NSPopUpButton *_langPopup;
+    NSProgressIndicator *_spinner;
+    NSTextField *_statusLabel;
+    NSTableView *_table;
+    NSButton *_saveNextCheck;
+    NSButton *_useBtn;
+    NSArray<LPOnlineSubResult *> *_results;
+    uint64_t _searchGen;
+    BOOL _downloading;
+}
+
+- (NSString *)selectedLang3 {
+    NSInteger idx = _langPopup.indexOfSelectedItem;
+    if (idx <= 0) return LPS(""); // All Languages
+    NSString *iso3 = nil;
+    if (LookupSubLangRow((NSUInteger)(idx - 1), &iso3, NULL, NULL) && iso3.length) return iso3;
+    return LPS("eng");
+}
+
+- (void)presentOnWindow:(NSWindow *)parent forPath:(NSString *)path {
+    _parentWindow = parent;
+    _videoPath = path;
+    _results = @[];
+
+    NSRect f = NSMakeRect(0, 0, 560, 420);
+    _sheet = [[NSWindow alloc] initWithContentRect:f
+                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                           backing:NSBackingStoreBuffered defer:NO];
+    _sheet.title = LPS("Search Subtitles Online");
+    NSView *cv = _sheet.contentView;
+
+    _queryField = [[NSSearchField alloc] initWithFrame:NSMakeRect(16, 374, 316, 28)];
+    _queryField.placeholderString = LPS("Movie or show title (e.g. Breaking Bad S01E01)");
+    _queryField.target = self;
+    _queryField.action = @selector(runSearch:);
+    LPParsedMediaNums nums = {0, 0, 0};
+    NSString *autoTitle = LPParseMediaQuery(path.lastPathComponent, &nums, nil);
+    if (nums.season > 0 && nums.episode > 0) _queryField.stringValue = LPFmt("%@ S%02dE%02d", autoTitle, nums.season, nums.episode);
+    else if (nums.year > 0) _queryField.stringValue = LPFmt("%@ %d", autoTitle, nums.year);
+    else _queryField.stringValue = autoTitle.length ? autoTitle : path.lastPathComponent.stringByDeletingPathExtension;
+    [cv addSubview:_queryField];
+
+    _langPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(340, 375, 130, 26) pullsDown:NO];
+    [_langPopup addItemWithTitle:LPS("All Languages")];
+    NSString *defLang = LPDefaultSubtitleLang3();
+    NSInteger selIdx = 1;
+    NSString *rIso = nil, *rNm = nil;
+    for (NSUInteger i = 0; LookupSubLangRow(i, &rIso, NULL, &rNm); i++) {
+        [_langPopup addItemWithTitle:rNm];
+        if ([defLang isEqualToString:rIso]) selIdx = (NSInteger)(i + 1);
+    }
+    [_langPopup selectItemAtIndex:selIdx];
+    _langPopup.target = self;
+    _langPopup.action = @selector(langChanged:);
+    [cv addSubview:_langPopup];
+
+    NSButton *searchBtn = [NSButton buttonWithTitle:LPS("Search") target:self action:@selector(runSearch:)];
+    searchBtn.frame = NSMakeRect(476, 372, 68, 32);
+    [cv addSubview:searchBtn];
+
+    _spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18, 344, 16, 16)];
+    _spinner.style = NSProgressIndicatorStyleSpinning;
+    _spinner.controlSize = NSControlSizeSmall;
+    _spinner.displayedWhenStopped = NO;
+    [cv addSubview:_spinner];
+
+    _statusLabel = [NSTextField labelWithString:LPS("Searching OpenSubtitles…")];
+    _statusLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    _statusLabel.textColor = NSColor.secondaryLabelColor;
+    _statusLabel.frame = NSMakeRect(40, 344, 504, 16);
+    [cv addSubview:_statusLabel];
+
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 54, 528, 282)];
+    sv.hasVerticalScroller = YES;
+    sv.borderType = NSBezelBorder;
+    _table = [[NSTableView alloc] initWithFrame:sv.bounds];
+    _table.headerView = nil;
+    _table.rowHeight = 42;
+    _table.usesAlternatingRowBackgroundColors = YES;
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.target = self;
+    _table.doubleAction = @selector(useSelected:);
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:LPS("sub")];
+    col.width = 510;
+    [_table addTableColumn:col];
+    sv.documentView = _table;
+    [cv addSubview:sv];
+
+    _saveNextCheck = [NSButton checkboxWithTitle:LPS("Save .srt next to video") target:nil action:NULL];
+    _saveNextCheck.frame = NSMakeRect(16, 16, 200, 22);
+    _saveNextCheck.state = [NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesSaveDisk")] ? NSControlStateValueOn : NSControlStateValueOff;
+    [cv addSubview:_saveNextCheck];
+
+    NSButton *cancelBtn = [NSButton buttonWithTitle:LPS("Cancel") target:self action:@selector(cancelSheet:)];
+    cancelBtn.keyEquivalent = LPS("\033");
+    cancelBtn.frame = NSMakeRect(362, 12, 82, 32);
+    [cv addSubview:cancelBtn];
+
+    _useBtn = [NSButton buttonWithTitle:LPS("Use Subtitle") target:self action:@selector(useSelected:)];
+    _useBtn.keyEquivalent = LPS("\r");
+    _useBtn.bezelColor = NSColor.controlAccentColor;
+    _useBtn.enabled = NO;
+    _useBtn.frame = NSMakeRect(448, 12, 98, 32);
+    [cv addSubview:_useBtn];
+
+    [parent beginSheet:_sheet completionHandler:^(NSModalResponse r) {
+        // Keep strong reference alive until sheet finishes via closure capture of self.
+        (void)self;
+    }];
+    [self runSearch:nil];
+}
+
+- (void)langChanged:(id)sender {
+    NSString *l3 = [self selectedLang3];
+    if (l3.length) [NSUserDefaults.standardUserDefaults setObject:l3 forKey:LPS("onlineSubtitlesLang")];
+    [self runSearch:nil];
+}
+
+- (void)runSearch:(id)sender {
+    uint64_t gen = ++_searchGen;
+    [_spinner startAnimation:nil];
+    _statusLabel.stringValue = LPS("Searching OpenSubtitles…");
+    _results = @[];
+    [_table reloadData];
+    _useBtn.enabled = NO;
+    NSString *q = _queryField.stringValue;
+    NSString *l3 = [self selectedLang3];
+    LPSearchOnlineSubtitles(q, _videoPath, l3, ^(NSArray<LPOnlineSubResult *> *results, NSString *matchedTitle, NSString *errorMsg) {
+        if (self->_searchGen != gen) return;
+        [self->_spinner stopAnimation:nil];
+        self->_results = results ?: @[];
+        [self->_table reloadData];
+        if (self->_results.count > 0) {
+            [self->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+            self->_useBtn.enabled = YES;
+            self->_statusLabel.stringValue = matchedTitle.length
+                ? LPFmt("%@ · %lu subtitles", matchedTitle, (unsigned long)self->_results.count)
+                : LPFmt("%lu subtitles found", (unsigned long)self->_results.count);
+        } else {
+            self->_statusLabel.stringValue = errorMsg ?: LPS("No subtitles found — try editing the title");
+        }
+    });
+}
+
+- (void)cancelSheet:(id)sender {
+    [_parentWindow endSheet:_sheet returnCode:NSModalResponseCancel];
+}
+
+- (void)useSelected:(id)sender {
+    if (_downloading) return;
+    NSInteger row = _table.selectedRow;
+    if (row < 0 || (NSUInteger)row >= _results.count) return;
+    LPOnlineSubResult *res = _results[(NSUInteger)row];
+    BOOL saveDisk = (_saveNextCheck.state == NSControlStateValueOn);
+    [NSUserDefaults.standardUserDefaults setBool:saveDisk forKey:LPS("onlineSubtitlesSaveDisk")];
+    _downloading = YES;
+    _useBtn.enabled = NO;
+    [_spinner startAnimation:nil];
+    _statusLabel.stringValue = LPS("Downloading subtitle…");
+    LPDownloadOnlineSubtitle(res, _videoPath, saveDisk, ^(NSArray<LPSubCue *> *cues, NSString *savedPath, NSString *errorMsg) {
+        self->_downloading = NO;
+        [self->_spinner stopAnimation:nil];
+        if (cues.count && self.onPick) {
+            self.onPick(cues, res, savedPath);
+            [self->_parentWindow endSheet:self->_sheet returnCode:NSModalResponseOK];
+        } else {
+            self->_useBtn.enabled = YES;
+            self->_statusLabel.stringValue = errorMsg ?: LPS("Couldn’t download subtitle");
+        }
+    });
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tv { return (NSInteger)_results.count; }
+
+- (void)tableViewSelectionDidChange:(NSNotification *)n {
+    _useBtn.enabled = !_downloading && (_table.selectedRow >= 0 && (NSUInteger)_table.selectedRow < _results.count);
+}
+
+- (NSView *)tableView:(NSTableView *)tv viewForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
+    LPOnlineSubResult *r = _results[(NSUInteger)row];
+    NSTableCellView *cell = [tv makeViewWithIdentifier:LPS("subCell") owner:self];
+    if (!cell) {
+        cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 510, 42)];
+        cell.identifier = LPS("subCell");
+        NSTextField *t = [NSTextField labelWithString:LPS("")];
+        t.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+        t.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        t.tag = 1;
+        t.frame = NSMakeRect(8, 20, 492, 18);
+        t.autoresizingMask = NSViewWidthSizable;
+        [cell addSubview:t];
+        NSTextField *s = [NSTextField labelWithString:LPS("")];
+        s.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+        s.textColor = NSColor.secondaryLabelColor;
+        s.lineBreakMode = NSLineBreakByTruncatingTail;
+        s.tag = 2;
+        s.frame = NSMakeRect(8, 4, 492, 15);
+        s.autoresizingMask = NSViewWidthSizable;
+        [cell addSubview:s];
+    }
+    NSTextField *t = [cell viewWithTag:1];
+    NSTextField *s = [cell viewWithTag:2];
+    t.stringValue = r.fileName.length ? r.fileName : (r.releaseName.length ? r.releaseName : r.langName);
+    NSMutableArray<NSString *> *meta = [NSMutableArray array];
+    [meta addObject:r.langName];
+    if (r.isHashMatch) [meta addObject:LPS("Exact Hash Match")];
+    else if (r.isReleaseMatch) [meta addObject:LPS("Release Match")];
+    if (r.releaseFormat.length) [meta addObject:r.releaseFormat];
+    if (r.releaseGroup.length) [meta addObject:r.releaseGroup];
+    if (r.fpsMilli > 0) [meta addObject:LPFmt("%.2f fps", (double)r.fpsMilli / 1000.0)];
+    s.stringValue = [meta componentsJoinedByString:LPS("  ·  ")];
+    s.textColor = r.isHashMatch ? NSColor.systemGreenColor : NSColor.secondaryLabelColor;
+    return cell;
 }
 @end
 
@@ -2862,6 +4028,8 @@ LP_DIRECT_MEMBERS
 @end
 
 __weak static LPVideoHostView *activeMediaHost;
+static void *const LPKVOPlayerCtx = (void *)&LPKVOPlayerCtx;
+static void *const LPKVOItemCtx = (void *)&LPKVOItemCtx;
 
 LP_DIRECT_MEMBERS
 @interface LPVideoHostView () <AVPictureInPictureControllerDelegate>
@@ -2881,8 +4049,20 @@ LP_DIRECT_MEMBERS
 - (double)durationSeconds;
 - (double)currentSeconds;
 - (BOOL)isCurrentlyPlaying;
+- (BOOL)isBuffering;
+- (BOOL)needsHlsForAirPlay;
+- (BOOL)hasActiveAVLegibleTrack;
+- (NSString *)activeSubtitleDisplayName;
+- (void)attachObserversToPlayer:(AVPlayer *)p item:(AVPlayerItem *)item;
+- (void)detachObservers;
+- (void)applyExternalMetadataToItem:(AVPlayerItem *)item;
+- (void)updateAirPlayCard;
+- (void)reloadAirPlaySubtitlesIfNeeded;
+- (void)startHlsStreamAndOpenPicker:(BOOL)openPicker;
+- (void)autoFetchSubtitleSilent:(BOOL)silent;
 - (void)updateUI;
 - (void)seekTo:(double)seconds;
+- (void)seekTo:(double)seconds tolerant:(BOOL)tolerant;
 - (void)seekBy:(double)delta announce:(BOOL)announce;
 - (void)applyVolume:(float)vol announce:(BOOL)announce;
 - (void)applySpeed:(float)next announce:(BOOL)announce;
@@ -2902,19 +4082,36 @@ LP_DIRECT_MEMBERS
     BOOL _audioOnly;
     AVPlayer *_avPlayer;
     AVPlayerLayer *_avLayer;
+    AVPlayer *_observedPlayer;
+    AVPlayerItem *_observedItem;
     AVAssetImageGenerator *_avPreviewGen;
     LPMkvPreviewGen *_mkvPreviewGen;
     LPBoostCtx *_boostCtx;
     id _avEndObs;
+    id _avStallObs;
     LPMediaEngine *_engine;
     LPHlsServer *_hlsServer;
     AVPictureInPictureController *_pip;
     NSString *_remuxTempPath;
     BOOL _airplayPreparing;
     uint64_t _airplayGen;
+    uint64_t _openGen;
+
+    BOOL _wantsPlay;
+    double _pendingInitialSeekSec;
+    BOOL _pendingInitialPlay;
+    CFAbsoluteTime _lastCastSeekAt;
+    CFAbsoluteTime _tvStallSince;
+    double _tvLastSec;
+    int _tvRecoveryAttempts;
+    uint64_t _tvReloadCounter;
+    uint64_t _savedAudioTrack;
+    uint64_t _savedSubTrack;
 
     NSArray<LPChapter *> *_chapters;
     NSArray<LPSubCue *> *_externalSubs;
+    NSString *_externalSubName;
+    NSString *_externalSubLang;
     BOOL _externalSubsEnabled;
     double _subDelaySec;
     NSInteger _subSizeIdx; // 0=16pt, 1=20pt, 2=26pt
@@ -2941,12 +4138,16 @@ LP_DIRECT_MEMBERS
     double _scrollScrubAccum;
 
     IOPMAssertionID _sleepAssertion;
-    BOOL _holdingSleep;
+    NSInteger _sleepAssertionKind; // 0=none, 1=display, 2=system (AirPlay)
 
     NSView *_videoSurface;
     NSView *_audioCard;
     NSImageView *_artView;
     NSTextField *_audioTitle, *_audioSub, *_audioMeta;
+    NSView *_airplayCard;
+    NSImageView *_airplayIcon;
+    NSTextField *_airplayTitle, *_airplayStatus;
+    NSButton *_airplayBackBtn, *_airplayRetryBtn;
     NSTextField *_subLabel;
     NSView *_centerBadge;
     NSTextField *_centerBadgeLabel;
@@ -3052,6 +4253,7 @@ LP_DIRECT_MEMBERS
         _volume = 1.0f;
         _zoom = 1.0;
         _abStart = -1.0; _abEnd = -1.0;
+        _pendingInitialSeekSec = -1.0;
         _showRemaining = [NSUserDefaults.standardUserDefaults boolForKey:@"videoShowRemaining"];
         _subSizeIdx = [NSUserDefaults.standardUserDefaults integerForKey:@"subtitleSizeIdx"];
         if (_subSizeIdx < 0 || _subSizeIdx > 2) _subSizeIdx = 1;
@@ -3090,6 +4292,42 @@ LP_DIRECT_MEMBERS
         _audioMeta.alignment = NSTextAlignmentCenter;
         [_audioCard addSubview:_audioMeta];
         [self addSubview:_audioCard];
+
+        // Minimal AirPlay casting status card
+        _airplayCard = [NSView new];
+        _airplayCard.wantsLayer = YES;
+        _airplayCard.layer.backgroundColor = [NSColor colorWithWhite:0.09 alpha:0.90].CGColor;
+        _airplayCard.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+        _airplayCard.layer.borderWidth = 1;
+        _airplayCard.layer.cornerRadius = 18;
+        _airplayCard.hidden = YES;
+        _airplayIcon = [NSImageView new];
+        _airplayIcon.image = [LPSymbol(LPS("airplayvideo")) imageWithSymbolConfiguration:
+                              [NSImageSymbolConfiguration configurationWithPointSize:40 weight:NSFontWeightLight]];
+        _airplayIcon.contentTintColor = NSColor.controlAccentColor;
+        [_airplayCard addSubview:_airplayIcon];
+        _airplayTitle = [NSTextField labelWithString:LPS("")];
+        _airplayTitle.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
+        _airplayTitle.textColor = NSColor.whiteColor;
+        _airplayTitle.alignment = NSTextAlignmentCenter;
+        _airplayTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+        [_airplayCard addSubview:_airplayTitle];
+        _airplayStatus = [NSTextField labelWithString:LPS("Playing on TV")];
+        _airplayStatus.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+        _airplayStatus.textColor = [NSColor colorWithWhite:1 alpha:0.74];
+        _airplayStatus.alignment = NSTextAlignmentCenter;
+        _airplayStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+        [_airplayCard addSubview:_airplayStatus];
+        _airplayBackBtn = [NSButton buttonWithTitle:LPS("Play on Mac") target:self action:@selector(stopAirPlayCasting:)];
+        _airplayBackBtn.controlSize = NSControlSizeRegular;
+        _airplayBackBtn.refusesFirstResponder = YES;
+        [_airplayCard addSubview:_airplayBackBtn];
+        _airplayRetryBtn = [NSButton buttonWithTitle:LPS("Restart Stream") target:self action:@selector(restartAirPlayStream:)];
+        _airplayRetryBtn.controlSize = NSControlSizeRegular;
+        _airplayRetryBtn.refusesFirstResponder = YES;
+        _airplayRetryBtn.hidden = YES;
+        [_airplayCard addSubview:_airplayRetryBtn];
+        [self addSubview:_airplayCard];
 
         // Clean shadowed subtitle overlay
         _subLabel = [NSTextField wrappingLabelWithString:@""];
@@ -3150,7 +4388,19 @@ LP_DIRECT_MEMBERS
         _scrubber.onSeek = ^(double sec, BOOL dragging) {
             LPVideoHostView *s = weakSelf;
             if (!s) return;
-            [s seekTo:sec];
+            BOOL casting = (s->_hlsServer != nil || [s isAirPlayCasting]);
+            if (casting && dragging) {
+                s->_scrubber.currentTime = sec;
+                s->_scrubber.needsDisplay = YES;
+                s->_elapsedLabel.stringValue = LPFormatDuration(sec);
+                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                if (now - s->_lastCastSeekAt >= 0.20) {
+                    s->_lastCastSeekAt = now;
+                    [s seekTo:sec tolerant:YES];
+                }
+            } else {
+                [s seekTo:sec tolerant:casting];
+            }
             [s showHudTemporarily];
         };
         _scrubber.onHover = ^(double sec, CGFloat xInScrubber, BOOL visible) {
@@ -3164,48 +4414,49 @@ LP_DIRECT_MEMBERS
         };
         [_hud addSubview:_scrubber];
 
-        _remainBtn = [NSButton buttonWithTitle:@"0:00" target:self action:@selector(toggleRemainingTime:)];
+        _remainBtn = [NSButton buttonWithTitle:LPS("0:00") target:self action:@selector(toggleRemainingTime:)];
         _remainBtn.bordered = NO;
         _remainBtn.refusesFirstResponder = YES;
         _remainBtn.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
         _remainBtn.contentTintColor = [NSColor colorWithWhite:1 alpha:0.78];
         _remainBtn.alignment = NSTextAlignmentRight;
-        _remainBtn.toolTip = @"Click to toggle total / remaining time";
+        _remainBtn.toolTip = LPS("Click to toggle total / remaining time");
         [_hud addSubview:_remainBtn];
 
-        LPHudButton *(^mkBtn)(NSString *, CGFloat, NSString *, SEL) = ^LPHudButton *(NSString *sym, CGFloat pt, NSString *tip, SEL sel) {
+        LPHudButton *(^mkBtn)(const char *, CGFloat, const char *, SEL) = ^LPHudButton *(const char *sym, CGFloat pt, const char *tip, SEL sel) {
             LPHudButton *b = [[LPHudButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 30)];
-            b.image = LPSymbol(sym);
+            b.image = LPSymbol(LPS(sym));
             b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:NSFontWeightMedium];
             b.contentTintColor = NSColor.whiteColor;
             b.target = self;
             b.action = sel;
-            b.toolTip = tip;
-            [b setAccessibilityLabel:tip];
+            NSString *tipStr = LPS(tip);
+            b.toolTip = tipStr;
+            [b setAccessibilityLabel:tipStr];
             [_hud addSubview:b];
             return b;
         };
 
         _speedBtn = [[LPHudButton alloc] initWithFrame:NSMakeRect(0, 0, 38, 30)];
-        _speedBtn.title = @"1×";
+        _speedBtn.title = LPS("1×");
         _speedBtn.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
         _speedBtn.contentTintColor = NSColor.whiteColor;
         _speedBtn.target = self;
         _speedBtn.action = @selector(cycleSpeed:);
-        _speedBtn.toolTip = @"Playback speed ([ / ])";
+        _speedBtn.toolTip = LPS("Playback speed ([ / ])");
         [_hud addSubview:_speedBtn];
 
-        _loopBtn   = mkBtn(@"repeat", 13.5, @"Loop playback", @selector(toggleLoop:));
+        _loopBtn   = mkBtn("repeat", 13.5, "Loop playback", @selector(toggleLoop:));
         _loopBtn.contentTintColor = NSColor.secondaryLabelColor;
-        _tracksBtn = mkBtn(@"captions.bubble", 14.0, @"Audio, Subtitles & Chapters", @selector(showTracksMenu:));
-        _frameBtn  = mkBtn(@"camera.aperture", 14.0, @"Save current frame", @selector(grabFrame:));
-        _trimBtn   = mkBtn(@"scissors", 14.0, @"Trim Video (⌘T)", @selector(hitTrim:));
+        _tracksBtn = mkBtn("captions.bubble", 14.0, "Audio, Subtitles & Chapters", @selector(showTracksMenu:));
+        _frameBtn  = mkBtn("camera.aperture", 14.0, "Save current frame", @selector(grabFrame:));
+        _trimBtn   = mkBtn("scissors", 14.0, "Trim Video (⌘T)", @selector(hitTrim:));
 
-        _back10Btn = mkBtn(@"gobackward.10", 15.0, @"Back 10s (J)", @selector(hitBack10:));
-        _playBtn   = mkBtn(@"pause.fill", 19.0, @"Play / Pause (Space / K)", @selector(togglePlay:));
-        _fwd10Btn  = mkBtn(@"goforward.10", 15.0, @"Forward 10s (L)", @selector(hitFwd10:));
+        _back10Btn = mkBtn("gobackward.10", 15.0, "Back 10s (J)", @selector(hitBack10:));
+        _playBtn   = mkBtn("pause.fill", 19.0, "Play / Pause (Space / K)", @selector(togglePlay:));
+        _fwd10Btn  = mkBtn("goforward.10", 15.0, "Forward 10s (L)", @selector(hitFwd10:));
 
-        _muteBtn = mkBtn(@"speaker.wave.2.fill", 14.0, @"Mute (M)", @selector(toggleMute:));
+        _muteBtn = mkBtn("speaker.wave.2.fill", 14.0, "Mute (M)", @selector(toggleMute:));
         _volBar = [LPVolumeBar new];
         _volBar.toolTip = LPS("Volume (up to 200% boost, ⌥↑ / ⌥↓)");
         _volBar.onChange = ^(float v) { [weakSelf applyVolume:v announce:NO]; };
@@ -3215,29 +4466,29 @@ LP_DIRECT_MEMBERS
         _routePicker.routePickerButtonBordered = NO;
         [_routePicker setRoutePickerButtonColor:NSColor.whiteColor forState:AVRoutePickerViewButtonStateNormal];
         [_routePicker setRoutePickerButtonColor:NSColor.controlAccentColor forState:AVRoutePickerViewButtonStateActive];
-        _routePicker.toolTip = @"AirPlay / Cast";
+        _routePicker.toolTip = LPS("AirPlay / Cast");
         [_hud addSubview:_routePicker];
 
-        _airplayBtn = mkBtn(@"airplayvideo", 14.0, @"AirPlay / Cast", @selector(hitCastRemux:));
+        _airplayBtn = mkBtn("airplayvideo", 14.0, "AirPlay / Cast", @selector(hitCastRemux:));
         _airplayBtn.hidden = YES;
 
-        _fsBtn = mkBtn(@"arrow.up.left.and.arrow.down.right", 13.5, @"Full Screen (F)", @selector(toggleFullScreenBtn:));
+        _fsBtn = mkBtn("arrow.up.left.and.arrow.down.right", 13.5, "Full Screen (F)", @selector(toggleFullScreenBtn:));
 
         // Inline Trim controls (shown in bottom row when _trimMode == YES)
-        _trimInfoLabel = [NSTextField labelWithString:@""];
+        _trimInfoLabel = [NSTextField labelWithString:LPS("")];
         _trimInfoLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
         _trimInfoLabel.textColor = [NSColor colorWithRed:0.98 green:0.78 blue:0.25 alpha:1.0];
         _trimInfoLabel.hidden = YES;
         [_hud addSubview:_trimInfoLabel];
 
-        _trimCancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelTrim:)];
+        _trimCancelBtn = [NSButton buttonWithTitle:LPS("Cancel") target:self action:@selector(cancelTrim:)];
         _trimCancelBtn.controlSize = NSControlSizeSmall;
         _trimCancelBtn.refusesFirstResponder = YES;
         _trimCancelBtn.toolTip = LPS("Cancel trim (Esc)");
         _trimCancelBtn.hidden = YES;
         [_hud addSubview:_trimCancelBtn];
 
-        _trimSaveBtn = [NSButton buttonWithTitle:@"Save Trim" target:self action:@selector(saveTrim:)];
+        _trimSaveBtn = [NSButton buttonWithTitle:LPS("Save Trim") target:self action:@selector(saveTrim:)];
         _trimSaveBtn.controlSize = NSControlSizeSmall;
         _trimSaveBtn.bezelColor = NSColor.controlAccentColor;
         _trimSaveBtn.refusesFirstResponder = YES;
@@ -3259,17 +4510,31 @@ LP_DIRECT_MEMBERS
 - (BOOL)playingVideo { return _path.length > 0 && !self.hidden; }
 - (BOOL)isAudioOnly { return _audioOnly; }
 - (NSString *)currentPath { return _path; }
+- (BOOL)isAirPlayCasting { return (_avPlayer != nil && _avPlayer.isExternalPlaybackActive); }
+- (BOOL)isBuffering {
+    return (!_engine && _avPlayer != nil &&
+            _avPlayer.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate);
+}
+- (BOOL)needsHlsForAirPlay {
+    if (_audioOnly || _hlsServer != nil || !_path.length) return NO;
+    if (_isDemuxed) return YES;
+    return (_externalSubsEnabled && _externalSubs.count > 0 && !LPIsPhotoURI(_path) && !LPIsStreamURL(_path));
+}
 
 - (void)setSleepPrevented:(BOOL)prevent {
-    BOOL want = prevent && !_audioOnly;
-    if (want == _holdingSleep) return;
-    if (want) {
-        if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
-                                        CFSTR("Redroom video playback"), &_sleepAssertion) == kIOReturnSuccess)
-            _holdingSleep = YES;
-    } else {
+    NSInteger wantKind = (prevent && !_audioOnly) ? ([self isAirPlayCasting] ? 2 : 1) : 0;
+    if (wantKind == _sleepAssertionKind) return;
+    if (_sleepAssertionKind != 0) {
         IOPMAssertionRelease(_sleepAssertion);
-        _holdingSleep = NO;
+        _sleepAssertionKind = 0;
+    }
+    if (wantKind != 0) {
+        CFStringRef type = (wantKind == 2) ? kIOPMAssertionTypePreventUserIdleSystemSleep
+                                           : kIOPMAssertionTypePreventUserIdleDisplaySleep;
+        CFStringRef reason = (wantKind == 2) ? CFSTR("Redroom AirPlay streaming")
+                                             : CFSTR("Redroom video playback");
+        if (IOPMAssertionCreateWithName(type, kIOPMAssertionLevelOn, reason, &_sleepAssertion) == kIOReturnSuccess)
+            _sleepAssertionKind = wantKind;
     }
 }
 
@@ -3378,13 +4643,18 @@ LP_DIRECT_MEMBERS
 
 - (void)setPlaybackPlaying:(BOOL)playing {
     if (!self.playingVideo) return;
+    _wantsPlay = playing;
     if (playing) {
         if (_engine) [_engine play];
-        else _avPlayer.rate = _speed;
+        else {
+            [_avPlayer play];
+            if (fabsf(_speed - 1.0f) > 0.01f) _avPlayer.rate = _speed;
+        }
     } else {
         if (_engine) [_engine pause];
         else [_avPlayer pause];
     }
+    [self updateAirPlayCard];
     [self updateUI];
 }
 
@@ -3456,6 +4726,20 @@ LP_DIRECT_MEMBERS
         _audioMeta.frame = NSMakeRect(0, 28, cw, 16);
     }
 
+    if (!_airplayCard.hidden) {
+        CGFloat cw = MIN(380, b.size.width - 40), ch = 204;
+        _airplayCard.frame = NSMakeRect(floor(NSMidX(b) - cw / 2), floor(NSMidY(b) - ch / 2 + 24), cw, ch);
+        _airplayIcon.frame = NSMakeRect(floor((cw - 56) / 2), ch - 74, 56, 48);
+        _airplayTitle.frame = NSMakeRect(20, ch - 108, cw - 40, 24);
+        _airplayStatus.frame = NSMakeRect(20, ch - 134, cw - 40, 20);
+        if (_airplayRetryBtn.hidden) {
+            _airplayBackBtn.frame = NSMakeRect(floor((cw - 124) / 2), 20, 124, 30);
+        } else {
+            _airplayBackBtn.frame = NSMakeRect(floor(cw / 2) - 130, 20, 122, 30);
+            _airplayRetryBtn.frame = NSMakeRect(floor(cw / 2) + 8, 20, 126, 30);
+        }
+    }
+
     // Two-tier frosted HUD pill (76pt tall; adapts compactly for side-by-side tiles)
     BOOL compact = _compactMode || b.size.width < 520;
     CGFloat hw = compact ? MIN(440, MAX(190, b.size.width - 20)) : MIN(720, MAX(508, b.size.width - 40));
@@ -3479,7 +4763,7 @@ LP_DIRECT_MEMBERS
     _fwd10Btn.hidden = trimming || compact;
     _muteBtn.hidden = trimming;
     _volBar.hidden = trimming || (hw < 240);
-    BOOL useDemuxCastBtn = _isDemuxed && !_audioOnly && (_avPlayer == nil);
+    BOOL useDemuxCastBtn = [self needsHlsForAirPlay];
     _routePicker.hidden = trimming || compact || useDemuxCastBtn;
     _airplayBtn.hidden = trimming || compact || !useDemuxCastBtn;
     _fsBtn.hidden = trimming || _compactMode || _audioOnly;
@@ -3604,6 +4888,7 @@ LP_DIRECT_MEMBERS
     MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
     double dur = [self durationSeconds], cur = [self currentSeconds];
     BOOL playing = [self isCurrentlyPlaying];
+    BOOL actuallyMoving = playing && ![self isBuffering];
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     NSString *title = _audioTitle.stringValue.length ? _audioTitle.stringValue
                     : (LPIsStreamURL(_path) ? _path : _path.lastPathComponent.stringByDeletingPathExtension);
@@ -3611,7 +4896,7 @@ LP_DIRECT_MEMBERS
     if (_audioOnly && _audioSub.stringValue.length) info[MPMediaItemPropertyArtist] = _audioSub.stringValue;
     if (dur > 0) info[MPMediaItemPropertyPlaybackDuration] = @(dur);
     info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(cur);
-    info[MPNowPlayingInfoPropertyPlaybackRate] = @(playing ? _speed : 0.0f);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = @(actuallyMoving ? _speed : 0.0f);
     if (_artView.image && _audioOnly) {
         NSImage *art = _artView.image;
         info[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc] initWithBoundsSize:art.size requestHandler:^NSImage *(CGSize sz) { return art; }];
@@ -3642,6 +4927,7 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)attachBoostMixToItem:(AVPlayerItem *)item {
+    if (!item || _volume <= 1.01f || [self isAirPlayCasting]) return;
     AVAssetTrack *audTrack = [item.asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
     if (!audTrack) return;
     LPBoostCtx *ctx = calloc(1, sizeof(LPBoostCtx));
@@ -3669,6 +4955,222 @@ LP_DIRECT_MEMBERS
     }
 }
 
+- (void)applyExternalMetadataToItem:(AVPlayerItem *)item {
+    (void)item;
+}
+
+- (void)detachObservers {
+    if (_avStallObs) { [NSNotificationCenter.defaultCenter removeObserver:_avStallObs]; _avStallObs = nil; }
+    if (_observedItem) {
+        [_observedItem removeObserver:self forKeyPath:LPS("status") context:LPKVOItemCtx];
+        _observedItem = nil;
+    }
+    if (_observedPlayer) {
+        [_observedPlayer removeObserver:self forKeyPath:LPS("timeControlStatus") context:LPKVOPlayerCtx];
+        [_observedPlayer removeObserver:self forKeyPath:LPS("externalPlaybackActive") context:LPKVOPlayerCtx];
+        _observedPlayer = nil;
+    }
+}
+
+- (void)attachObserversToPlayer:(AVPlayer *)p item:(AVPlayerItem *)item {
+    [self detachObservers];
+    if (p) {
+        [p addObserver:self forKeyPath:LPS("timeControlStatus") options:NSKeyValueObservingOptionNew context:LPKVOPlayerCtx];
+        [p addObserver:self forKeyPath:LPS("externalPlaybackActive") options:NSKeyValueObservingOptionNew context:LPKVOPlayerCtx];
+        _observedPlayer = p;
+    }
+    if (item) {
+        [item addObserver:self forKeyPath:LPS("status") options:NSKeyValueObservingOptionNew context:LPKVOItemCtx];
+        _observedItem = item;
+        __weak LPVideoHostView *weakSelf = self;
+        _avStallObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemPlaybackStalledNotification
+                                                                       object:item queue:NSOperationQueue.mainQueue
+                                                                   usingBlock:^(NSNotification *n) {
+            LPVideoHostView *s = weakSelf;
+            if (!s || !s->_avPlayer || !s->_wantsPlay) return;
+            if ([s isAirPlayCasting] || s->_hlsServer) {
+                double cur = [s currentSeconds];
+                [s->_avPlayer seekToTime:CMTimeMakeWithSeconds(cur, 600)
+                         toleranceBefore:CMTimeMake(2, 1) toleranceAfter:CMTimeMake(2, 1)
+                       completionHandler:^(BOOL finished) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (s && s->_wantsPlay && s->_avPlayer) {
+                            [s->_avPlayer play];
+                            if (fabsf(s->_speed - 1.0f) > 0.01f) s->_avPlayer.rate = s->_speed;
+                        }
+                    });
+                }];
+            }
+        }];
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context != LPKVOPlayerCtx && context != LPKVOItemCtx) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    __weak LPVideoHostView *weakSelf = self;
+    void (^handle)(void) = ^{
+        LPVideoHostView *s = weakSelf;
+        if (!s) return;
+        if (context == LPKVOItemCtx && object == s->_observedItem) {
+            AVPlayerItemStatus st = s->_observedItem.status;
+            if (st == AVPlayerItemStatusReadyToPlay) {
+                if (s->_pendingInitialSeekSec >= 0.0) {
+                    double seekSec = s->_pendingInitialSeekSec;
+                    BOOL wantPlay = s->_pendingInitialPlay;
+                    s->_pendingInitialSeekSec = -1.0;
+                    s->_pendingInitialPlay = NO;
+                    AVPlayer *pl = s->_avPlayer;
+                    if (seekSec > 0.25 && pl) {
+                        [pl seekToTime:CMTimeMakeWithSeconds(seekSec, 600)
+                       toleranceBefore:CMTimeMake(1, 2) toleranceAfter:CMTimeMake(1, 2)
+                     completionHandler:^(BOOL finished) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (s && s->_avPlayer == pl && wantPlay) {
+                                    s->_wantsPlay = YES;
+                                    [pl play];
+                                    if (fabsf(s->_speed - 1.0f) > 0.01f) pl.rate = s->_speed;
+                                    [s updateUI];
+                                }
+                            });
+                        }];
+                    } else if (wantPlay && pl) {
+                        s->_wantsPlay = YES;
+                        [pl play];
+                        if (fabsf(s->_speed - 1.0f) > 0.01f) pl.rate = s->_speed;
+                    }
+                }
+                [s updateUI];
+                [s updateAirPlayCard];
+            } else if (st == AVPlayerItemStatusFailed) {
+                s->_pendingInitialSeekSec = -1.0;
+                s->_pendingInitialPlay = NO;
+                NSString *msg = s->_observedItem.error.localizedDescription ?: LPS("Playback failed");
+                LPToastOnHost([s ownerHost], msg);
+                [s updateAirPlayCard];
+            }
+        } else if (context == LPKVOPlayerCtx && object == s->_observedPlayer) {
+            if ([keyPath isEqualToString:LPS("externalPlaybackActive")]) {
+                BOOL casting = [s isAirPlayCasting];
+                if (casting) {
+                    // Detach client-side 200% boost tap so AirPlay streams cleanly without PCM stalls.
+                    if (s->_avPlayer.currentItem.audioMix) {
+                        s->_avPlayer.currentItem.audioMix = nil;
+                        s->_boostCtx = NULL;
+                    }
+                    s->_tvStallSince = 0;
+                    s->_tvRecoveryAttempts = 0;
+                    s->_tvLastSec = [s currentSeconds];
+                }
+                [s setSleepPrevented:[s isCurrentlyPlaying]];
+                [s updateAirPlayCard];
+                [s updateUI];
+                LPUpdateToolbarForContext([s ownerHost]);
+            } else if ([keyPath isEqualToString:LPS("timeControlStatus")]) {
+                AVPlayerTimeControlStatus st = s->_avPlayer.timeControlStatus;
+                if (st == AVPlayerTimeControlStatusPlaying) {
+                    s->_wantsPlay = YES;
+                    s->_tvStallSince = 0;
+                    s->_tvRecoveryAttempts = 0;
+                } else if (st == AVPlayerTimeControlStatusPaused && s->_avPlayer.rate == 0.0f && s->_pendingInitialSeekSec < 0) {
+                    s->_wantsPlay = NO;
+                    s->_tvStallSince = 0;
+                }
+                [s updateAirPlayCard];
+                [s updateUI];
+                [s syncNowPlayingInfo];
+            }
+        }
+    };
+    if (NSThread.isMainThread) handle();
+    else dispatch_async(dispatch_get_main_queue(), handle);
+}
+
+- (BOOL)hasActiveAVLegibleTrack {
+    if (!_avPlayer.currentItem) return NO;
+    AVMediaSelectionGroup *g = [_avPlayer.currentItem.asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible];
+    if (!g) return NO;
+    return [_avPlayer.currentItem.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:g] != nil;
+}
+
+- (NSString *)activeSubtitleDisplayName {
+    if (_avPlayer.currentItem) {
+        AVMediaSelectionGroup *g = [_avPlayer.currentItem.asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible];
+        if (g) {
+            AVMediaSelectionOption *opt = [_avPlayer.currentItem.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:g];
+            if (opt) return opt.displayName;
+        }
+    }
+    if (_externalSubsEnabled && _externalSubs.count) return _externalSubName.length ? _externalSubName : LPS("External");
+    if (_engine && _engine.activeSubtitleTrack) return [_engine trackWithNumber:_engine.activeSubtitleTrack].displayLabel;
+    return nil;
+}
+
+- (void)updateAirPlayCard {
+    BOOL casting = [self isAirPlayCasting] && !_audioOnly;
+    if (!casting) {
+        if (!_airplayCard.hidden) {
+            _airplayCard.hidden = YES;
+            _airplayRetryBtn.hidden = YES;
+            self.needsLayout = YES;
+        }
+        return;
+    }
+    _airplayTitle.stringValue = _path.length ? _path.lastPathComponent.stringByDeletingPathExtension : LPS("Video");
+    BOOL waiting = [self isBuffering];
+    BOOL playing = (_avPlayer.timeControlStatus == AVPlayerTimeControlStatusPlaying);
+    NSString *base = waiting ? LPS("Buffering on TV…") : (playing ? LPS("Playing on TV") : LPS("Paused on TV"));
+    NSString *sub = [self activeSubtitleDisplayName];
+    _airplayStatus.stringValue = sub.length ? LPFmt("%@  ·  CC: %@", base, sub) : base;
+    _airplayStatus.textColor = waiting ? [NSColor colorWithRed:1.0 green:0.78 blue:0.35 alpha:0.95]
+                                       : [NSColor colorWithWhite:1 alpha:0.78];
+    BOOL showRetry = (_hlsServer != nil && waiting && _tvStallSince > 0 && (CFAbsoluteTimeGetCurrent() - _tvStallSince) >= 2.0);
+    BOOL layoutChanged = (_airplayCard.hidden || _airplayRetryBtn.hidden != !showRetry);
+    _airplayCard.hidden = NO;
+    _airplayRetryBtn.hidden = !showRetry;
+    if (layoutChanged) self.needsLayout = YES;
+}
+
+- (void)stopAirPlayCasting:(id)sender {
+    if (!_avPlayer) return;
+    _avPlayer.allowsExternalPlayback = NO;
+    [self updateAirPlayCard];
+    LPUpdateToolbarForContext([self ownerHost]);
+    LPToastCOnHost([self ownerHost], "Switched playback back to Mac");
+    __weak LPVideoHostView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LPVideoHostView *s = weakSelf;
+        if (s && s->_avPlayer) s->_avPlayer.allowsExternalPlayback = YES;
+    });
+}
+
+- (void)restartAirPlayStream:(id)sender {
+    if (!_avPlayer || !_hlsServer || !_hlsServer.playlistURL) return;
+    double cur = [self currentSeconds];
+    BOOL wantPlay = _wantsPlay || [self isCurrentlyPlaying];
+    _tvReloadCounter++;
+    NSURL *freshURL = [NSURL URLWithString:LPFmt("%@?r=%llu", _hlsServer.playlistURL.absoluteString, _tvReloadCounter)];
+    if (!freshURL) return;
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:freshURL];
+    [self applyExternalMetadataToItem:item];
+    _pendingInitialSeekSec = cur;
+    _pendingInitialPlay = wantPlay;
+    _tvStallSince = 0;
+    if (_avEndObs) { [NSNotificationCenter.defaultCenter removeObserver:_avEndObs]; _avEndObs = nil; }
+    __weak LPVideoHostView *weakSelf = self;
+    _avEndObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                object:item queue:NSOperationQueue.mainQueue
+                                                            usingBlock:^(NSNotification *n) {
+        [weakSelf handlePlaybackEnded];
+    }];
+    [self attachObserversToPlayer:_avPlayer item:item];
+    [_avPlayer replaceCurrentItemWithPlayerItem:item];
+    if (sender) LPToastCOnHost([self ownerHost], "Restarting AirPlay stream…");
+    [self updateAirPlayCard];
+}
+
 - (void)loadAVChaptersFromAsset:(AVAsset *)asset {
     NSArray<NSLocale *> *locales = asset.availableChapterLocales;
     if (!locales.count) return;
@@ -3689,33 +5191,174 @@ LP_DIRECT_MEMBERS
     _scrubber.needsDisplay = YES;
 }
 
+static void InferSubLangFromFilename(NSString *fileName, NSString **outName, NSString **outLang) {
+    NSString *noExt = fileName.stringByDeletingPathExtension;
+    NSArray<NSString *> *parts = [noExt componentsSeparatedByString:LPS(".")];
+    for (NSInteger i = (NSInteger)parts.count - 1; i >= 1 && i >= (NSInteger)parts.count - 3; i--) {
+        NSString *nm = nil, *bcp = nil;
+        if (FindSubLangByCode(parts[(NSUInteger)i], NULL, &bcp, &nm)) {
+            if (outName) *outName = nm;
+            if (outLang) *outLang = bcp;
+            return;
+        }
+    }
+    if (outName) *outName = LPS("External Subtitles");
+    if (outLang) *outLang = LPS("en");
+}
+
 - (void)autoDiscoverSubtitlesForPath:(NSString *)path {
     if (LPIsPhotoURI(path) || LPIsStreamURL(path) || _audioOnly) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *stem = path.stringByDeletingPathExtension;
     NSString *dir = path.stringByDeletingLastPathComponent;
     NSString *baseName = stem.lastPathComponent;
+    NSString *prefLang3 = LPDefaultSubtitleLang3();
+    NSString *prefBcp = nil;
+    if (!FindSubLangByCode(prefLang3, NULL, &prefBcp, NULL) || !prefBcp.length) prefBcp = LPS("en");
+
     // 1. Exact sibling match (.srt, .vtt, .ass)
-    for (NSString *ext in @[@"srt", @"vtt", @"ass"]) {
-        NSString *cand = [stem stringByAppendingPathExtension:ext];
+    static const char *const kSubExts[3] = {"srt", "vtt", "ass"};
+    for (int i = 0; i < 3; i++) {
+        NSString *cand = [stem stringByAppendingPathExtension:LPS(kSubExts[i])];
         if ([fm fileExistsAtPath:cand] && [self loadSubtitleURL:[NSURL fileURLWithPath:cand]]) return;
     }
-    // 2. Sibling Subs/ or Subtitles/ folder match
-    for (NSString *subDirName in @[@"Subs", @"Subtitles", @"subs", @"subtitles"]) {
-        NSString *subDir = [dir stringByAppendingPathComponent:subDirName];
-        for (NSString *ext in @[@"srt", @"vtt", @"ass"]) {
-            NSString *cand = [[subDir stringByAppendingPathComponent:baseName] stringByAppendingPathExtension:ext];
+
+    // 2. Plex-style language-tagged siblings in same folder (e.g. Movie.en.srt, Movie.eng.forced.srt)
+    NSArray<NSString *> *dirEntries = [fm contentsOfDirectoryAtPath:dir error:nil];
+    NSString *basePrefix = [baseName.lowercaseString stringByAppendingString:LPS(".")];
+    NSString *fallbackCand = nil;
+    for (NSString *f in dirEntries) {
+        NSString *e = f.pathExtension.lowercaseString;
+        if (![e isEqualToString:LPS("srt")] && ![e isEqualToString:LPS("vtt")] && ![e isEqualToString:LPS("ass")]) continue;
+        NSString *lf = f.lowercaseString;
+        if (![lf hasPrefix:basePrefix]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:f];
+        NSString *tagPart = [[lf substringFromIndex:basePrefix.length] stringByDeletingPathExtension];
+        if ([tagPart isEqualToString:prefBcp] || [tagPart isEqualToString:prefLang3] ||
+            [tagPart hasPrefix:[prefBcp stringByAppendingString:LPS(".")]] ||
+            [tagPart hasPrefix:[prefLang3 stringByAppendingString:LPS(".")]]) {
+            if ([self loadSubtitleURL:[NSURL fileURLWithPath:full]]) return;
+        }
+        if (!fallbackCand) fallbackCand = full;
+    }
+    if (fallbackCand && [self loadSubtitleURL:[NSURL fileURLWithPath:fallbackCand]]) return;
+
+    // 3. Sibling Subs/ or Subtitles/ folder match
+    static const char *const kSubDirs[4] = {"Subs", "Subtitles", "subs", "subtitles"};
+    for (int d = 0; d < 4; d++) {
+        NSString *subDir = [dir stringByAppendingPathComponent:LPS(kSubDirs[d])];
+        for (int i = 0; i < 3; i++) {
+            NSString *cand = [[subDir stringByAppendingPathComponent:baseName] stringByAppendingPathExtension:LPS(kSubExts[i])];
             if ([fm fileExistsAtPath:cand] && [self loadSubtitleURL:[NSURL fileURLWithPath:cand]]) return;
         }
         NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:subDir error:nil];
         for (NSString *f in entries) {
             NSString *e = f.pathExtension.lowercaseString;
-            if (([e isEqual:@"srt"] || [e isEqual:@"vtt"] || [e isEqual:@"ass"]) &&
-                [f.lowercaseString containsString:@"eng"]) {
+            if (([e isEqualToString:LPS("srt")] || [e isEqualToString:LPS("vtt")] || [e isEqualToString:LPS("ass")]) &&
+                ([f.lowercaseString containsString:prefLang3] || [f.lowercaseString containsString:LPS("eng")])) {
                 if ([self loadSubtitleURL:[NSURL fileURLWithPath:[subDir stringByAppendingPathComponent:f]]]) return;
             }
         }
     }
+
+    // 4. Cached previously-fetched subtitle (offline hit by OpenSubtitles hash)
+    NSString *hash = LPComputeOpenSubtitlesHash(path, NULL);
+    NSString *cacheDir = LPSubtitleCacheDir();
+    if (hash.length && cacheDir.length) {
+        NSString *cachedSrt = [cacheDir stringByAppendingPathComponent:LPFmt("%@.srt", hash)];
+        if ([fm fileExistsAtPath:cachedSrt] && [self loadSubtitleURL:[NSURL fileURLWithPath:cachedSrt]]) {
+            NSString *meta = [NSString stringWithContentsOfFile:[cacheDir stringByAppendingPathComponent:LPFmt("%@.meta", hash)]
+                                                       encoding:NSUTF8StringEncoding error:nil];
+            NSArray<NSString *> *mp = [meta componentsSeparatedByString:LPS("|")];
+            if (mp.count >= 2) {
+                _externalSubName = mp[0];
+                _externalSubLang = mp[1];
+            }
+        }
+    }
+}
+
+- (void)autoFetchSubtitleSilent:(BOOL)silent {
+    if (_compactMode || _audioOnly || !_path.length || LPIsPhotoURI(_path) || LPIsStreamURL(_path)) return;
+    uint64_t gen = _openGen;
+    NSString *srcPath = _path;
+    NSString *lang3 = LPDefaultSubtitleLang3();
+    if (!silent) LPToastCOnHost([self ownerHost], "Searching OpenSubtitles…");
+    __weak LPVideoHostView *weakSelf = self;
+    LPSearchOnlineSubtitles(nil, srcPath, lang3, ^(NSArray<LPOnlineSubResult *> *results, NSString *matchedTitle, NSString *errorMsg) {
+        LPVideoHostView *s = weakSelf;
+        if (!s || s->_openGen != gen || ![s->_path isEqual:srcPath]) return;
+        LPOnlineSubResult *best = results.firstObject;
+        if (!best) {
+            if (!silent) LPToastOnHost([s ownerHost], errorMsg ?: LPS("No matching subtitles found"));
+            return;
+        }
+        BOOL saveDisk = [NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesSaveDisk")];
+        LPDownloadOnlineSubtitle(best, srcPath, saveDisk, ^(NSArray<LPSubCue *> *cues, NSString *savedPath, NSString *dlErr) {
+            LPVideoHostView *s2 = weakSelf;
+            if (!s2 || s2->_openGen != gen || ![s2->_path isEqual:srcPath]) return;
+            if (!cues.count) {
+                if (!silent) LPToastOnHost([s2 ownerHost], dlErr ?: LPS("Couldn’t download subtitle"));
+                return;
+            }
+            s2->_externalSubs = cues;
+            s2->_externalSubName = best.langName ?: LPS("Subtitles");
+            s2->_externalSubLang = best.bcp47 ?: LPS("en");
+            s2->_externalSubsEnabled = YES;
+            if (s2->_engine) [s2->_engine selectSubtitleTrack:0];
+            s2.needsLayout = YES;
+            [s2 updateUI];
+            [s2 reloadAirPlaySubtitlesIfNeeded];
+            NSString *tag = best.isHashMatch ? LPS(" (Exact Match)") : LPS("");
+            LPToastOnHost([s2 ownerHost], LPFmt("Loaded %@ subtitle%@", s2->_externalSubName, tag));
+        });
+    });
+}
+
+- (void)onOnlineSubtitlesToggled:(BOOL)enabled {
+    if (!enabled || _audioOnly || !_path.length) return;
+    BOOL hasSub = (_externalSubsEnabled && _externalSubs.count > 0) ||
+                  (_engine && _engine.activeSubtitleTrack != 0) ||
+                  [self hasActiveAVLegibleTrack];
+    if (!hasSub) [self autoFetchSubtitleSilent:NO];
+}
+
+- (void)presentOnlineSubtitleSearch {
+    if (_audioOnly || !_path.length || LPIsPhotoURI(_path) || LPIsStreamURL(_path)) return;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesEnabled")]) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = LPS("Enable Online Subtitles?");
+        alert.informativeText = LPS("Redroom can search and download matching subtitles using your video title and file hash via OpenSubtitles. You can disable this anytime in Playback → Auto-Fetch Online Subtitles.");
+        [alert addButtonWithTitle:LPS("Enable & Search")];
+        [alert addButtonWithTitle:LPS("Cancel")];
+        [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse resp) {
+            if (resp != NSAlertFirstButtonReturn) return;
+            [NSUserDefaults.standardUserDefaults setBool:YES forKey:LPS("onlineSubtitlesEnabled")];
+            appDelegate.commands[LPS("onlineSubtitles")].state = NSControlStateValueOn;
+            [self presentOnlineSubtitleSearch];
+        }];
+        return;
+    }
+    NSString *srcPath = _path;
+    uint64_t gen = _openGen;
+    LPSubtitleSearchSheet *sheet = [LPSubtitleSearchSheet new];
+    __weak LPVideoHostView *weakSelf = self;
+    sheet.onPick = ^(NSArray<LPSubCue *> *cues, LPOnlineSubResult *res, NSString *savedPath) {
+        LPVideoHostView *s = weakSelf;
+        if (!s || s->_openGen != gen || ![s->_path isEqual:srcPath]) return;
+        s->_externalSubs = cues;
+        s->_externalSubName = res.langName ?: LPS("Subtitles");
+        s->_externalSubLang = res.bcp47 ?: LPS("en");
+        s->_externalSubsEnabled = YES;
+        if (s->_engine) [s->_engine selectSubtitleTrack:0];
+        s.needsLayout = YES;
+        [s updateUI];
+        [s reloadAirPlaySubtitlesIfNeeded];
+        NSString *msg = savedPath.length ? LPFmt("Loaded & saved %@", savedPath.lastPathComponent)
+                                         : LPFmt("Loaded %@ subtitle", s->_externalSubName);
+        LPToastOnHost([s ownerHost], msg);
+    };
+    [sheet presentOnWindow:self.window forPath:srcPath];
 }
 
 - (void)openStreamURL:(NSURL *)url {
@@ -3725,6 +5368,7 @@ LP_DIRECT_MEMBERS
 
 - (void)openPath:(NSString *)path {
     [self stop];
+    _openGen++;
     _path = path;
     if (!_compactMode) activeMediaHost = self;
     _isDemuxed = LPIsDemuxedPath(path);
@@ -3735,8 +5379,17 @@ LP_DIRECT_MEMBERS
     _scrubber.trimMode = NO;
     _trimMode = NO;
     _externalSubs = nil;
+    _externalSubName = nil;
+    _externalSubLang = nil;
     _externalSubsEnabled = NO;
     _subDelaySec = 0.0;
+    _wantsPlay = YES;
+    _pendingInitialSeekSec = -1.0;
+    _pendingInitialPlay = NO;
+    _tvStallSince = 0;
+    _tvRecoveryAttempts = 0;
+    _savedAudioTrack = 0;
+    _savedSubTrack = 0;
     _abStart = -1.0; _abEnd = -1.0;
     _aspectMode = 0; _rotQuarter = 0;
     _zoom = 1.0; _panX = 0; _panY = 0;
@@ -3747,6 +5400,8 @@ LP_DIRECT_MEMBERS
     _speedBtn.title = @"1×";
     _subLabel.hidden = YES;
     _audioCard.hidden = YES;
+    _airplayCard.hidden = YES;
+    _airplayRetryBtn.hidden = YES;
     _previewCard.hidden = YES;
     _lastPreviewThumb = nil;
     _lastPreviewReqSec = -999.0;
@@ -3815,7 +5470,9 @@ LP_DIRECT_MEMBERS
         void (^attachItem)(AVPlayerItem *) = ^(AVPlayerItem *item) {
             LPVideoHostView *s = weakSelf;
             if (!s || ![s->_path isEqual:path] || !item) return;
-            [s attachBoostMixToItem:item];
+            [s applyExternalMetadataToItem:item];
+            if (s->_volume > 1.01f) [s attachBoostMixToItem:item];
+            [s attachObserversToPlayer:s->_avPlayer item:item];
             [s->_avPlayer replaceCurrentItemWithPlayerItem:item];
             if (s->_audioOnly) {
                 [s setupAudioCardForPath:path asset:item.asset];
@@ -3837,16 +5494,27 @@ LP_DIRECT_MEMBERS
             }];
             double dur = CMTimeGetSeconds(item.asset.duration);
             if (resumeSec > 5.0 && isfinite(dur) && dur > 60.0 && resumeSec < dur * 0.95) {
-                [s->_avPlayer seekToTime:CMTimeMakeWithSeconds(resumeSec, 600)];
+                [s->_avPlayer seekToTime:CMTimeMakeWithSeconds(resumeSec, 600)
+                         toleranceBefore:CMTimeMake(1, 2) toleranceAfter:CMTimeMake(1, 2)];
                 LPToast([@"Resumed at " stringByAppendingString:LPFormatDuration(resumeSec)]);
             }
-            s->_avPlayer.rate = s->_speed;
+            s->_wantsPlay = YES;
+            [s->_avPlayer play];
+            if (fabsf(s->_speed - 1.0f) > 0.01f) s->_avPlayer.rate = s->_speed;
             [s setSleepPrevented:YES];
             [s syncNowPlayingInfo];
         };
         if (LPIsStreamURL(path)) attachItem([AVPlayerItem playerItemWithURL:[NSURL URLWithString:path]]);
         else if (LPIsPhotoURI(path)) LPPhotoRequestPlayerItem(path, attachItem);
         else attachItem([AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:path]]);
+    }
+
+    // Opt-in Plex-style automatic online subtitle pull when no local/embedded subtitle is active.
+    if (!_compactMode && !_audioOnly && !_externalSubs.count &&
+        !(_engine && _engine.activeSubtitleTrack != 0) &&
+        !LPIsPhotoURI(path) && !LPIsStreamURL(path) &&
+        [NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesEnabled")]) {
+        [self autoFetchSubtitleSilent:YES];
     }
 
     [self syncNowPlayingInfo];
@@ -3862,7 +5530,12 @@ LP_DIRECT_MEMBERS
 - (void)handlePlaybackEnded {
     if (_loop) {
         [self seekTo:0];
-        if (_engine) [_engine play]; else _avPlayer.rate = _speed;
+        _wantsPlay = YES;
+        if (_engine) [_engine play];
+        else {
+            [_avPlayer play];
+            if (fabsf(_speed - 1.0f) > 0.01f) _avPlayer.rate = _speed;
+        }
         return;
     }
     if (!_compactMode && _path.length) SaveResumePosition(_path, 0, [self durationSeconds]);
@@ -3876,6 +5549,11 @@ LP_DIRECT_MEMBERS
 
 - (void)teardownPlayers {
     _airplayPreparing = NO;
+    _pendingInitialSeekSec = -1.0;
+    _pendingInitialPlay = NO;
+    _tvStallSince = 0;
+    _tvRecoveryAttempts = 0;
+    [self detachObservers];
     if (_pip.isPictureInPictureActive) [_pip stopPictureInPicture];
     _pip = nil;
     _routePicker.player = nil;
@@ -3890,10 +5568,13 @@ LP_DIRECT_MEMBERS
     if (_engine) { [_engine close]; [_engine.displayLayer removeFromSuperlayer]; _engine = nil; }
     if (_hlsServer) { [_hlsServer stop]; _hlsServer = nil; }
     if (_remuxTempPath) { [NSFileManager.defaultManager removeItemAtPath:_remuxTempPath error:nil]; _remuxTempPath = nil; }
+    _airplayCard.hidden = YES;
+    _airplayRetryBtn.hidden = YES;
 }
 
 - (void)stop {
     _airplayGen++;
+    _openGen++;
     if (!_compactMode && _path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
     [self setSleepPrevented:NO];
     [_uiTimer invalidate]; _uiTimer = nil;
@@ -3920,7 +5601,9 @@ LP_DIRECT_MEMBERS
     }
     _subLabel.hidden = YES;
     _audioCard.hidden = YES;
+    _airplayCard.hidden = YES;
     _path = nil;
+    LPUpdateToolbarForContext([self ownerHost]);
 }
 
 - (double)durationSeconds {
@@ -3938,7 +5621,12 @@ LP_DIRECT_MEMBERS
 }
 
 - (BOOL)isCurrentlyPlaying {
-    return _engine ? [_engine isPlaying] : (_avPlayer.rate > 0.0f);
+    if (_engine) return [_engine isPlaying];
+    if (!_avPlayer) return NO;
+    AVPlayerTimeControlStatus st = _avPlayer.timeControlStatus;
+    if (st == AVPlayerTimeControlStatusPlaying) return YES;
+    if (st == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate) return _wantsPlay || (_avPlayer.rate > 0.0f);
+    return NO;
 }
 
 - (void)updateUI {
@@ -3957,8 +5645,11 @@ LP_DIRECT_MEMBERS
         ? [@"−" stringByAppendingString:LPFormatDuration(MAX(0, dur - cur))]
         : LPFormatDuration(dur);
     BOOL playing = [self isCurrentlyPlaying];
+    BOOL buffering = [self isBuffering];
+    BOOL casting = [self isAirPlayCasting];
     _playBtn.image = LPSymbol(playing ? @"pause.fill" : @"play.fill");
-    NSString *playTip = LPS(playing ? "Pause (Space / K)" : "Play (Space / K)");
+    NSString *playTip = LPS(buffering ? "Buffering… (Space to Pause)"
+                            : (playing ? "Pause (Space / K)" : "Play (Space / K)"));
     if (![_playBtn.toolTip isEqualToString:playTip]) _playBtn.toolTip = playTip;
     NSString *muteTip = LPS(_muted ? "Unmute (M)" : "Mute (M)");
     if (![_muteBtn.toolTip isEqualToString:muteTip]) _muteBtn.toolTip = muteTip;
@@ -3972,20 +5663,56 @@ LP_DIRECT_MEMBERS
     }
     [self setSleepPrevented:playing];
 
+    // Automatic AirPlay stall detection & recovery (eliminates manual disconnect/reconnect!)
+    if (casting && _wantsPlay && _avPlayer && !_scrubber.dragging) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        BOOL stuck = buffering || (fabs(cur - _tvLastSec) < 0.01 && _avPlayer.timeControlStatus != AVPlayerTimeControlStatusPaused);
+        if (!stuck) {
+            _tvLastSec = cur;
+            _tvStallSince = 0;
+            _tvRecoveryAttempts = 0;
+        } else {
+            if (_tvStallSince == 0) _tvStallSince = now;
+            double stalledSec = now - _tvStallSince;
+            if (stalledSec >= 3.5 && _tvRecoveryAttempts == 0) {
+                _tvRecoveryAttempts = 1;
+                [_avPlayer seekToTime:CMTimeMakeWithSeconds(cur, 600)
+                      toleranceBefore:CMTimeMake(2, 1) toleranceAfter:CMTimeMake(2, 1)
+                    completionHandler:^(BOOL finished) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self->_wantsPlay && self->_avPlayer) {
+                            [self->_avPlayer play];
+                            if (fabsf(self->_speed - 1.0f) > 0.01f) self->_avPlayer.rate = self->_speed;
+                        }
+                    });
+                }];
+            } else if (stalledSec >= 8.0 && _tvRecoveryAttempts == 1 && _hlsServer) {
+                _tvRecoveryAttempts = 2;
+                [self restartAirPlayStream:nil];
+            }
+        }
+        [self updateAirPlayCard];
+    } else if (casting) {
+        [self updateAirPlayCard];
+    }
+
     // Refresh Now Playing periodically (~every 1s)
     static int npTick = 0;
     if ((++npTick % 10) == 0 && activeMediaHost == self) [self syncNowPlayingInfo];
 
-    // Subtitle lookup with sync delay offset
+    // Local subtitle overlay (suppressed during AirPlay or when AVPlayer renders native WebVTT/tx3g subs)
+    BOOL hideLocalSub = casting || [self hasActiveAVLegibleTrack];
     int64_t ms = (int64_t)((cur - _subDelaySec) * 1000.0);
     NSString *subText = @"";
-    if (_externalSubsEnabled && _externalSubs.count) {
-        for (LPSubCue *c in _externalSubs) {
-            if (ms >= c.startMs && ms <= c.endMs) { subText = c.text; break; }
-            if (c.startMs > ms) break;
+    if (!hideLocalSub) {
+        if (_externalSubsEnabled && _externalSubs.count) {
+            for (LPSubCue *c in _externalSubs) {
+                if (ms >= c.startMs && ms <= c.endMs) { subText = c.text; break; }
+                if (c.startMs > ms) break;
+            }
+        } else if (_engine && _engine.activeSubtitleTrack) {
+            subText = [_engine embeddedSubtitleAtMs:ms];
         }
-    } else if (_engine && _engine.activeSubtitleTrack) {
-        subText = [_engine embeddedSubtitleAtMs:ms];
     }
     if (subText.length) {
         if (![_subLabel.stringValue isEqualToString:subText] || _subLabel.hidden) {
@@ -4008,13 +5735,23 @@ LP_DIRECT_MEMBERS
     activeMediaHost = self;
     BOOL wasPlaying = [self isCurrentlyPlaying];
     if (wasPlaying) {
+        _wantsPlay = NO;
+        _tvStallSince = 0;
         if (_engine) [_engine pause]; else [_avPlayer pause];
         if (_path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
     } else {
+        _wantsPlay = YES;
+        _tvStallSince = 0;
+        _tvRecoveryAttempts = 0;
         double cur = [self currentSeconds], dur = [self durationSeconds];
         if (dur > 0 && cur >= dur - 0.15) [self seekTo:0];
-        if (_engine) [_engine play]; else _avPlayer.rate = _speed;
+        if (_engine) [_engine play];
+        else {
+            [_avPlayer play];
+            if (fabsf(_speed - 1.0f) > 0.01f) _avPlayer.rate = _speed;
+        }
     }
+    [self updateAirPlayCard];
     [self updateUI];
     [self syncNowPlayingInfo];
     if (_compactMode) _hud.alphaValue = 0.0;
@@ -4024,10 +5761,20 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)seekTo:(double)seconds {
+    BOOL tolerant = (_hlsServer != nil || [self isAirPlayCasting]);
+    [self seekTo:seconds tolerant:tolerant];
+}
+
+- (void)seekTo:(double)seconds tolerant:(BOOL)tolerant {
     double dur = [self durationSeconds];
     double target = dur > 0 ? MAX(0, MIN(dur, seconds)) : MAX(0, seconds);
     if (_engine) [_engine seekToSeconds:target];
-    else [_avPlayer seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    else if (_avPlayer) {
+        CMTime tol = tolerant ? CMTimeMake(1, 2) : kCMTimeZero;
+        [_avPlayer seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:tol toleranceAfter:tol];
+        _tvStallSince = 0;
+        _tvLastSec = target;
+    }
     _scrubber.currentTime = target;
     _scrubber.needsDisplay = YES;
     [self updateUI];
@@ -4056,6 +5803,9 @@ LP_DIRECT_MEMBERS
     if (_avPlayer) {
         _avPlayer.muted = _muted;
         _avPlayer.volume = MIN(1.0f, _volume);
+        if (_volume > 1.01f && !_boostCtx && _avPlayer.currentItem && ![self isAirPlayCasting]) {
+            [self attachBoostMixToItem:_avPlayer.currentItem];
+        }
         if (_boostCtx) atomic_store(&_boostCtx->gain, MAX(1.0f, _volume));
     }
     NSString *sym = (_muted || _volume < 0.01f) ? @"speaker.slash.fill"
@@ -4208,40 +5958,74 @@ LP_DIRECT_MEMBERS
     LPToastC("Click the AirPlay icon in the player bar to cast");
 }
 
-- (void)triggerAirPlayOrRemux {
-    if (!self.playingVideo) return;
-    if (_avPlayer) {
-        [self openRoutePickerPopover];
-        return;
-    }
-    if (_engine && !_audioOnly && _path.length) {
-        if (_airplayPreparing) return;
-        _airplayPreparing = YES;
-        uint64_t gen = ++_airplayGen;
-        NSString *srcPath = _path;
-        __weak LPVideoHostView *weakSelf = self;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            LPHlsServer *srv = [LPHlsServer new];
-            BOOL ok = [srv startWithPath:srcPath];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LPVideoHostView *s = weakSelf;
-                if (!s || s->_airplayGen != gen || ![s->_path isEqual:srcPath]) {
-                    [srv stop];
-                    return;
-                }
-                s->_airplayPreparing = NO;
-                if (!ok || !srv.playlistURL) {
-                    [srv stop];
-                    LPToastOnHost([s ownerHost], srv.rejectReason ?: LPS("Use Screen Mirroring for this codec"));
-                    return;
-                }
-                BOOL wasPlaying = [s isCurrentlyPlaying];
-                double cur = [s currentSeconds];
+- (void)startHlsStreamAndOpenPicker:(BOOL)openPicker {
+    if (_audioOnly || !_path.length || _airplayPreparing) return;
+    _airplayPreparing = YES;
+    uint64_t gen = ++_airplayGen;
+    NSString *srcPath = _path;
+    uint64_t prefAudio = _engine ? _engine.activeAudioTrack : _savedAudioTrack;
+    uint64_t activeSub = _engine ? _engine.activeSubtitleTrack : _savedSubTrack;
+    _savedAudioTrack = prefAudio;
+    _savedSubTrack = activeSub;
+    NSArray<LPSubCue *> *extSubs = _externalSubs;
+    NSString *extName = _externalSubName;
+    NSString *extLang = _externalSubLang;
+    BOOL extEnabled = _externalSubsEnabled;
+    double subDelay = _subDelaySec;
+    double cur = [self currentSeconds];
+    BOOL wasPlaying = _wantsPlay || [self isCurrentlyPlaying];
+    __weak LPVideoHostView *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LPHlsServer *srv = [LPHlsServer new];
+        BOOL ok = [srv startWithPath:srcPath
+                 preferredAudioTrack:prefAudio
+                      activeSubTrack:activeSub
+                        externalSubs:extSubs
+                     externalSubName:extName
+                     externalSubLang:extLang
+                 externalSubsEnabled:extEnabled
+                         subDelaySec:subDelay
+                          initialSec:cur];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPVideoHostView *s = weakSelf;
+            if (!s || s->_airplayGen != gen || ![s->_path isEqual:srcPath]) {
+                [srv stop];
+                return;
+            }
+            s->_airplayPreparing = NO;
+            if (!ok || !srv.playlistURL) {
+                [srv stop];
+                LPToastOnHost([s ownerHost], srv.rejectReason ?: LPS("Use Screen Mirroring for this codec"));
+                return;
+            }
+            if (srv.isLocalhostOnly && openPicker) {
+                LPToastCOnHost([s ownerHost], "Connect Mac to Wi-Fi or Ethernet to AirPlay");
+            }
+            double liveCur = [s currentSeconds];
+            BOOL livePlay = s->_wantsPlay || [s isCurrentlyPlaying] || wasPlaying;
+            AVPlayerItem *item = [AVPlayerItem playerItemWithURL:srv.playlistURL];
+            [s applyExternalMetadataToItem:item];
+
+            if (s->_avPlayer && !s->_engine) {
+                // Keep existing AVPlayer intact so an active Apple TV AirPlay session stays connected!
+                LPHlsServer *oldSrv = s->_hlsServer;
+                s->_hlsServer = srv;
+                s->_pendingInitialSeekSec = liveCur;
+                s->_pendingInitialPlay = livePlay;
+                if (s->_avEndObs) { [NSNotificationCenter.defaultCenter removeObserver:s->_avEndObs]; s->_avEndObs = nil; }
+                s->_avEndObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                               object:item queue:NSOperationQueue.mainQueue
+                                                                           usingBlock:^(NSNotification *n) {
+                    [weakSelf handlePlaybackEnded];
+                }];
+                [s attachObserversToPlayer:s->_avPlayer item:item];
+                [s->_avPlayer replaceCurrentItemWithPlayerItem:item];
+                if (oldSrv) [oldSrv stop];
+            } else {
                 [s teardownPlayers];
                 s->_hlsServer = srv;
                 s->_isDemuxed = NO;
-                AVPlayerItem *item = [AVPlayerItem playerItemWithURL:srv.playlistURL];
-                s->_avPlayer = [AVPlayer playerWithPlayerItem:item];
+                s->_avPlayer = [AVPlayer new];
                 s->_avPlayer.allowsExternalPlayback = YES;
                 s->_avPlayer.muted = s->_muted;
                 s->_avPlayer.volume = MIN(1.0f, s->_volume);
@@ -4254,20 +6038,42 @@ LP_DIRECT_MEMBERS
                     s->_pip = [[AVPictureInPictureController alloc] initWithPlayerLayer:s->_avLayer];
                     s->_pip.delegate = s;
                 }
+                s->_pendingInitialSeekSec = liveCur;
+                s->_pendingInitialPlay = livePlay;
                 s->_avEndObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                                                                                object:item queue:NSOperationQueue.mainQueue
                                                                            usingBlock:^(NSNotification *n) {
                     [weakSelf handlePlaybackEnded];
                 }];
-                if (cur > 0.2) [s->_avPlayer seekToTime:CMTimeMakeWithSeconds(cur, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-                s->_avPlayer.rate = wasPlaying ? s->_speed : 0.0f;
-                [s applyLayerTransform];
-                s.needsLayout = YES;
-                [s updateUI];
-                [s syncNowPlayingInfo];
-                [s openRoutePickerPopover];
-            });
+                [s attachObserversToPlayer:s->_avPlayer item:item];
+                [s->_avPlayer replaceCurrentItemWithPlayerItem:item];
+            }
+            [s applyLayerTransform];
+            s.needsLayout = YES;
+            [s updateAirPlayCard];
+            [s updateUI];
+            [s syncNowPlayingInfo];
+            if (openPicker) [s openRoutePickerPopover];
         });
+    });
+}
+
+- (void)reloadAirPlaySubtitlesIfNeeded {
+    if (_audioOnly || !_path.length || LPIsPhotoURI(_path) || LPIsStreamURL(_path)) return;
+    if (_hlsServer != nil || [self isAirPlayCasting]) {
+        [self startHlsStreamAndOpenPicker:NO];
+    }
+}
+
+- (void)triggerAirPlayOrRemux {
+    if (!self.playingVideo) return;
+    if ([self needsHlsForAirPlay]) {
+        [self startHlsStreamAndOpenPicker:YES];
+        return;
+    }
+    if (_avPlayer) {
+        [self openRoutePickerPopover];
+        return;
     }
 }
 
@@ -4319,6 +6125,7 @@ LP_DIRECT_MEMBERS
 
 - (void)adjustSubtitleDelay:(double)deltaSeconds {
     _subDelaySec += deltaSeconds;
+    if (_hlsServer) [_hlsServer setSubDelaySec:_subDelaySec];
     LPToast([NSString stringWithFormat:@"Subtitle sync · %+.2fs", _subDelaySec]);
     [self updateUI];
 }
@@ -4342,33 +6149,41 @@ LP_DIRECT_MEMBERS
     NSArray<LPSubCue *> *cues = ParseSubtitlesFromData(data);
     if (!cues.count) return NO;
     _externalSubs = cues;
+    NSString *nm = nil, *lg = nil;
+    InferSubLangFromFilename(url.lastPathComponent, &nm, &lg);
+    _externalSubName = nm;
+    _externalSubLang = lg;
     _externalSubsEnabled = YES;
+    self.needsLayout = YES;
     [self updateUI];
+    [self reloadAirPlaySubtitlesIfNeeded];
     return YES;
 }
 
 - (void)showTracksMenu:(NSButton *)sender {
     NSMenu *menu = [NSMenu new];
+    BOOL addedSubHeader = NO;
     if (_engine) {
         if (_engine.audioTracks.count) {
-            NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:@"Audio Tracks" action:NULL keyEquivalent:@""];
+            NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:LPS("Audio Tracks") action:NULL keyEquivalent:LPS("")];
             h.enabled = NO; [menu addItem:h];
             for (LPMediaTrackInfo *a in _engine.audioTracks) {
-                NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:a.displayLabel action:@selector(pickAudio:) keyEquivalent:@""];
+                NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:a.displayLabel action:@selector(pickAudio:) keyEquivalent:LPS("")];
                 it.target = self; it.representedObject = @(a.number);
                 it.state = (a.number == _engine.activeAudioTrack) ? NSControlStateValueOn : NSControlStateValueOff;
                 [menu addItem:it];
             }
             [menu addItem:NSMenuItem.separatorItem];
         }
-        NSMenuItem *sh = [[NSMenuItem alloc] initWithTitle:@"Subtitles" action:NULL keyEquivalent:@""];
+        NSMenuItem *sh = [[NSMenuItem alloc] initWithTitle:LPS("Subtitles") action:NULL keyEquivalent:LPS("")];
         sh.enabled = NO; [menu addItem:sh];
-        NSMenuItem *off = [[NSMenuItem alloc] initWithTitle:@"Off" action:@selector(pickSub:) keyEquivalent:@""];
+        addedSubHeader = YES;
+        NSMenuItem *off = [[NSMenuItem alloc] initWithTitle:LPS("Off") action:@selector(pickSub:) keyEquivalent:LPS("")];
         off.target = self; off.representedObject = @0;
         off.state = (!_externalSubsEnabled && _engine.activeSubtitleTrack == 0) ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:off];
         for (LPMediaTrackInfo *s in _engine.subtitleTracks) {
-            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:s.displayLabel action:@selector(pickSub:) keyEquivalent:@""];
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:s.displayLabel action:@selector(pickSub:) keyEquivalent:LPS("")];
             it.target = self; it.representedObject = @(s.number);
             it.state = (!_externalSubsEnabled && s.number == _engine.activeSubtitleTrack) ? NSControlStateValueOn : NSControlStateValueOff;
             [menu addItem:it];
@@ -4377,40 +6192,73 @@ LP_DIRECT_MEMBERS
         AVAsset *asset = _avPlayer.currentItem.asset;
         AVMediaSelectionGroup *audGroup = [asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicAudible];
         if (audGroup.options.count > 1) {
-            NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:@"Audio Tracks" action:NULL keyEquivalent:@""];
+            NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:LPS("Audio Tracks") action:NULL keyEquivalent:LPS("")];
             h.enabled = NO; [menu addItem:h];
             AVMediaSelectionOption *cur = [_avPlayer.currentItem.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:audGroup];
             for (AVMediaSelectionOption *opt in audGroup.options) {
-                NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:opt.displayName action:@selector(pickAVAudio:) keyEquivalent:@""];
+                NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:opt.displayName action:@selector(pickAVAudio:) keyEquivalent:LPS("")];
                 it.target = self; it.representedObject = @[audGroup, opt];
                 it.state = [opt isEqual:cur] ? NSControlStateValueOn : NSControlStateValueOff;
                 [menu addItem:it];
             }
             [menu addItem:NSMenuItem.separatorItem];
         }
+        AVMediaSelectionGroup *legGroup = [asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible];
+        if (legGroup.options.count > 0) {
+            NSMenuItem *sh = [[NSMenuItem alloc] initWithTitle:LPS("Subtitles") action:NULL keyEquivalent:LPS("")];
+            sh.enabled = NO; [menu addItem:sh];
+            addedSubHeader = YES;
+            AVMediaSelectionOption *cur = [_avPlayer.currentItem.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:legGroup];
+            NSMenuItem *off = [[NSMenuItem alloc] initWithTitle:LPS("Off") action:@selector(pickAVSub:) keyEquivalent:LPS("")];
+            off.target = self; off.representedObject = @[legGroup];
+            off.state = (!cur && !_externalSubsEnabled) ? NSControlStateValueOn : NSControlStateValueOff;
+            [menu addItem:off];
+            for (AVMediaSelectionOption *opt in legGroup.options) {
+                NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:opt.displayName action:@selector(pickAVSub:) keyEquivalent:LPS("")];
+                it.target = self; it.representedObject = @[legGroup, opt];
+                it.state = [opt isEqual:cur] ? NSControlStateValueOn : NSControlStateValueOff;
+                [menu addItem:it];
+            }
+        }
     }
-    if (_externalSubs.count) {
-        NSMenuItem *ext = [[NSMenuItem alloc] initWithTitle:@"External Subtitles" action:@selector(toggleExtSubs:) keyEquivalent:@""];
+    if (!addedSubHeader) {
+        NSMenuItem *sh = [[NSMenuItem alloc] initWithTitle:LPS("Subtitles") action:NULL keyEquivalent:LPS("")];
+        sh.enabled = NO; [menu addItem:sh];
+    }
+    if (_externalSubs.count && !_hlsServer) {
+        NSString *lbl = _externalSubName.length ? LPFmt("%@ (External)", _externalSubName) : LPS("External Subtitles");
+        NSMenuItem *ext = [[NSMenuItem alloc] initWithTitle:lbl action:@selector(toggleExtSubs:) keyEquivalent:LPS("")];
         ext.target = self; ext.state = _externalSubsEnabled ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:ext];
     }
-    NSMenuItem *load = [[NSMenuItem alloc] initWithTitle:@"Load Subtitle File (.srt / .vtt / .ass)…" action:@selector(openSubtitlePanel:) keyEquivalent:@""];
+    if (!_audioOnly && _path.length && !LPIsPhotoURI(_path) && !LPIsStreamURL(_path)) {
+        if ([NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesEnabled")]) {
+            NSMenuItem *autoF = [[NSMenuItem alloc] initWithTitle:LPS("Auto-Fetch Best Subtitle") action:@selector(hitAutoFetchSub:) keyEquivalent:LPS("")];
+            autoF.target = self; [menu addItem:autoF];
+            NSMenuItem *srch = [[NSMenuItem alloc] initWithTitle:LPS("Search Subtitles Online…") action:@selector(hitSearchSubs:) keyEquivalent:LPS("")];
+            srch.target = self; [menu addItem:srch];
+        } else {
+            NSMenuItem *en = [[NSMenuItem alloc] initWithTitle:LPS("Enable Online Subtitles…") action:@selector(hitSearchSubs:) keyEquivalent:LPS("")];
+            en.target = self; [menu addItem:en];
+        }
+    }
+    NSMenuItem *load = [[NSMenuItem alloc] initWithTitle:LPS("Load Subtitle File (.srt / .vtt / .ass)…") action:@selector(openSubtitlePanel:) keyEquivalent:LPS("")];
     load.target = self; [menu addItem:load];
 
     if (_chapters.count) {
         [menu addItem:NSMenuItem.separatorItem];
-        NSMenuItem *ch = [[NSMenuItem alloc] initWithTitle:@"Chapters" action:NULL keyEquivalent:@""];
+        NSMenuItem *ch = [[NSMenuItem alloc] initWithTitle:LPS("Chapters") action:NULL keyEquivalent:LPS("")];
         ch.enabled = NO; [menu addItem:ch];
         for (LPChapter *c in _chapters) {
-            NSString *t = [NSString stringWithFormat:@"%@  ·  %@", LPFormatDuration(c.startSec), c.title];
-            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:@selector(pickChapter:) keyEquivalent:@""];
+            NSString *t = LPFmt("%@  ·  %@", LPFormatDuration(c.startSec), c.title);
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:@selector(pickChapter:) keyEquivalent:LPS("")];
             it.target = self; it.representedObject = @(c.startSec);
             [menu addItem:it];
         }
     }
-    if (_engine && !_audioOnly) {
+    if (!_audioOnly) {
         [menu addItem:NSMenuItem.separatorItem];
-        NSMenuItem *cast = [[NSMenuItem alloc] initWithTitle:@"AirPlay via Instant MP4 Remux…" action:@selector(hitCastRemux:) keyEquivalent:@""];
+        NSMenuItem *cast = [[NSMenuItem alloc] initWithTitle:LPS("AirPlay to TV…") action:@selector(hitCastRemux:) keyEquivalent:LPS("")];
         cast.target = self; [menu addItem:cast];
     }
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 6) inView:sender];
@@ -4419,9 +6267,26 @@ LP_DIRECT_MEMBERS
 - (void)pickAudio:(NSMenuItem *)it { [_engine selectAudioTrack:[it.representedObject unsignedLongLongValue]]; }
 - (void)pickSub:(NSMenuItem *)it { _externalSubsEnabled = NO; [_engine selectSubtitleTrack:[it.representedObject unsignedLongLongValue]]; [self updateUI]; }
 - (void)pickAVAudio:(NSMenuItem *)it { NSArray *pair = it.representedObject; [_avPlayer.currentItem selectMediaOption:pair[1] inMediaSelectionGroup:pair[0]]; }
+- (void)pickAVSub:(NSMenuItem *)it {
+    NSArray *pair = it.representedObject;
+    AVMediaSelectionGroup *g = pair[0];
+    AVMediaSelectionOption *opt = (pair.count > 1) ? pair[1] : nil;
+    [_avPlayer.currentItem selectMediaOption:opt inMediaSelectionGroup:g];
+    if (!opt) _externalSubsEnabled = NO;
+    [self updateAirPlayCard];
+    [self updateUI];
+}
 - (void)pickChapter:(NSMenuItem *)it { [self seekTo:[it.representedObject doubleValue]]; }
 - (void)hitCastRemux:(id)s { [self triggerAirPlayOrRemux]; }
-- (void)toggleExtSubs:(id)sender { _externalSubsEnabled = !_externalSubsEnabled; if (_externalSubsEnabled && _engine) [_engine selectSubtitleTrack:0]; [self updateUI]; }
+- (void)hitAutoFetchSub:(id)s { [self autoFetchSubtitleSilent:NO]; }
+- (void)hitSearchSubs:(id)s { [self presentOnlineSubtitleSearch]; }
+- (void)toggleExtSubs:(id)sender {
+    _externalSubsEnabled = !_externalSubsEnabled;
+    if (_externalSubsEnabled && _engine) [_engine selectSubtitleTrack:0];
+    self.needsLayout = YES;
+    [self updateUI];
+    [self reloadAirPlaySubtitlesIfNeeded];
+}
 - (void)openSubtitlePanel:(id)sender {
     NSOpenPanel *panel = NSOpenPanel.openPanel;
     panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;

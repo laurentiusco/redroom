@@ -1349,7 +1349,24 @@ pub fn media_cues_ffi(handle: u64, mut out: [u8]) -> u64 {
     let packed = std.bytes.Bytes.with_capacity(256)
     match m {
         .Mkv(d) => {
-            for c in d.cues { packed.push_u64_le(c.time_ns.to_u64()) }
+            let v_track: u64 = 0
+            for t in d.tracks {
+                if t.kind == 1 && (v_track == 0 || t.is_default) {
+                    v_track = t.number
+                }
+            }
+            let matched = false
+            if v_track != 0 {
+                for c in d.cues {
+                    if c.track_num == v_track || c.track_num == 0 {
+                        packed.push_u64_le(c.time_ns.to_u64())
+                        matched = true
+                    }
+                }
+            }
+            if !matched {
+                for c in d.cues { packed.push_u64_le(c.time_ns.to_u64()) }
+            }
         },
         .Flv(d) => {
             for s in d.packets { if s.keyframe { packed.push_u64_le(s.pts_ns.to_u64()) } }

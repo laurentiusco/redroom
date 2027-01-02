@@ -175,6 +175,9 @@ LP_DIRECT_MEMBERS
 - (void)jumpChapter:(NSInteger)delta;
 - (void)adjustSubtitleDelay:(double)deltaSeconds;
 - (void)cycleSubtitleSize;
+- (void)presentOnlineSubtitleSearch;
+- (void)onOnlineSubtitlesToggled:(BOOL)enabled;
+- (BOOL)isAirPlayCasting;
 - (void)adjustZoom:(NSString *)command amount:(double)amount;
 - (void)setPlaybackPlaying:(BOOL)playing;
 - (void)setMutedState:(BOOL)muted;

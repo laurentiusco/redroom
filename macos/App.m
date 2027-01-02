@@ -512,6 +512,8 @@ static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeLis
     if (strcmp(cmd, "remuxMP4") == 0) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
     if (CmdIn(cmd, "|airplayCast|abLoop|prevChapter|nextChapter|subDelayMinus|subDelayPlus|subSize|"))
         return playingVid && !inGrid;
+    if (strcmp(cmd, "searchSubtitles") == 0)
+        return playingVid && !vh.isAudioOnly && !inGrid && !LPIsPhotoURI(cur) && !LPIsStreamURL(cur);
     if (CmdIn(cmd, "|togglePiP|videoAspect|videoRotate|fitVideoWindow|"))
         return playingVid && !vh.isAudioOnly && !inGrid;
     if (CmdIn(cmd, "|ocr|copySubject|")) return hasPhoto && !bulk && !isMedia;

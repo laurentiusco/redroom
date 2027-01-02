@@ -136,6 +136,7 @@ void LPUpdateToolbarForContext(LPHost *target) {
     NSButton *airBtn = target.buttons[@"airplayCast"];
     if (airBtn) {
         airBtn.image = LPSymbol(LPS(isAudio ? "airplayaudio" : "airplayvideo"));
+        airBtn.contentTintColor = target.pane.canvas.videoHost.isAirPlayCasting ? NSColor.controlAccentColor : nil;
     }
 }
 
@@ -186,6 +187,7 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
     commands[@"floatTop"].state = (host.window.level == NSFloatingWindowLevel);
     commands[@"autoPlayNext"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"];
     commands[@"multiPlayer"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"multiVideoPlayer"];
+    commands[LPS("onlineSubtitles")].state = [NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesEnabled")];
     commands[@"play"].title = playing ? @"Pause Slideshow" : @"Play Slideshow";
     if (LPIsPhotoURI(host.current)) {
         commands[@"favorite"].state = LPPhotoIsFavorite(host.current);
@@ -542,7 +544,14 @@ void redroom_action(TEXT(action), TEXT(file)) {
         [NSUserDefaults.standardUserDefaults setBool:next forKey:@"multiVideoPlayer"];
         appDelegate.commands[@"multiPlayer"].state = next;
         LPToastC(next ? "Multiple video players enabled" : "Single video player mode");
-    } else if (CMD("airplayCast")) [vh triggerAirPlayOrRemux];
+    } else if (CMD("onlineSubtitles")) {
+        BOOL next = ![NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesEnabled")];
+        [NSUserDefaults.standardUserDefaults setBool:next forKey:LPS("onlineSubtitlesEnabled")];
+        appDelegate.commands[LPS("onlineSubtitles")].state = next;
+        LPToastC(next ? "Auto-fetch online subtitles enabled" : "Auto-fetch online subtitles off");
+        if (vh.playingVideo) [vh onOnlineSubtitlesToggled:next];
+    } else if (CMD("searchSubtitles")) [vh presentOnlineSubtitleSearch];
+    else if (CMD("airplayCast")) [vh triggerAirPlayOrRemux];
     else if (CMD("togglePiP")) [vh togglePictureInPicture];
     else if (CMD("abLoop")) [vh cycleABLoop];
     else if (CMD("videoAspect")) [vh cycleAspectRatio];
