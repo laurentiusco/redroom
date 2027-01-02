@@ -2927,7 +2927,7 @@ static const LPDefFmt kDefFmts[] = {
     {"M4V",  "com.apple.m4v-video",            NO,  YES, NO},
     {"TS",   "public.mpeg-2-transport-stream", NO,  YES, NO},
     {"AVI",  "public.avi",                     NO,  YES, NO},
-    {"FLV",  "com.adobe.flash-video",          NO,  YES, NO},
+    {"FLV",  "flv",                            YES, YES, NO},
 };
 enum { kDefFmtCount = (int)(sizeof(kDefFmts) / sizeof(kDefFmts[0])) };
 
