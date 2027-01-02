@@ -74,9 +74,17 @@ NSData *LPEncodePaths(NSArray<NSString *> *paths);
 NSArray<NSString *> *LPDecodePaths(const uint8_t *bytes, size_t length);
 bool LPEvent(NSString *command, NSString *value, int64_t number);
 bool LPEventData(NSString *command, NSData *data, int64_t number);
+static inline void LPHaptic(NSHapticFeedbackPattern pattern) {
+    [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:pattern
+                                                     performanceTime:NSHapticFeedbackPerformanceTimeNow];
+}
+
 void LPToast(NSString *text);
 NSString *LPS(const char *s);
 void LPToastC(const char *s);
+void LPToastColor(NSColor *color, NSString *text);
+void LPSetDockProgress(double fraction);
+void LPSetWindowCinemaChrome(NSWindow *window, BOOL visible);
 void LPZoomLabel(NSString *text);
 void LPHover(BOOL inside);
 NSMenu *LPContextMenu(NSString *path);
@@ -196,6 +204,8 @@ LP_DIRECT_MEMBERS
 - (void)seekToPlaybackTime:(double)seconds;
 - (void)activateAsMediaFocus;
 - (CGImageRef)copyCurrentFrameImage CF_RETURNS_RETAINED;
+- (void)toggleLiveTextOnPausedFrame;
+- (void)setCinemaChromeVisible:(BOOL)visible;
 @end
 
 LP_DIRECT_MEMBERS
@@ -209,4 +219,6 @@ LP_DIRECT_MEMBERS
 - (void)playLivePhoto:(BOOL)active;
 - (void)stopMedia;
 - (void)adjust:(NSString *)action amount:(double)amount event:(NSEvent *)event;
+- (BOOL)copyLiveTextSelectionIfAny;
+- (void)toggleLiveTextHighlight;
 @end

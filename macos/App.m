@@ -95,6 +95,7 @@ static NSArray *Files(NSPasteboard *board) {
 - (void)windowDidBecomeKey:(NSNotification *)note {
     appDelegate.active = self;
     host = self;
+    LPSetWindowCinemaChrome(self.window, YES);
     if (self.pane.canvas.videoHost.playingVideo) [self.pane.canvas.videoHost activateAsMediaFocus];
     [self dispatch:@"sync" value:@"" number:0];
 }
@@ -206,6 +207,10 @@ static NSArray *Files(NSPasteboard *board) {
     id target = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
     if ([command isEqual:@"zoom"]) {
         [appDelegate.menus[@"zoom"] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+    } else if ([command isEqual:LPS("copy")] && !target && !self.pane.gridVisible &&
+               !self.pane.compareVisible && !self.pane.canvas.videoHost.playingVideo &&
+               [self.pane.canvas copyLiveTextSelectionIfAny]) {
+        return;
     } else if ([command isEqual:LPS("setSpeed")]) {
         if ([target isKindOfClass:NSNumber.class]) [self.pane.canvas.videoHost setPlaybackSpeed:[target floatValue]];
         return;
@@ -389,6 +394,9 @@ static BOOL LPHandleCustomURL(LPApp *app, NSURL *url) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!primary.window.attachedSheet) LPPresentDefaultViewerPrompt(primary, YES);
     });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!primary.window.attachedSheet) LPCheckForUpdates(primary, NO);
+    });
 
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         LPHost *winHost = [event.window.delegate isKindOfClass:LPHost.class] ? (LPHost *)event.window.delegate : nil;
@@ -397,10 +405,17 @@ static BOOL LPHandleCustomURL(LPApp *app, NSURL *url) {
         NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagShift |
             NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
         if (!flags && event.keyCode == 53) {
+            if (winHost.pane.shortcutSheetVisible) { [winHost.pane dismissShortcutSheet]; return nil; }
             if (winHost.pane.cropVisible) { [winHost.pane endCrop]; return nil; }
             if (winHost.pane.compareVisible) { [winHost.pane endCompare]; return nil; }
             if (winHost.selectedIndices.count > 1) { [winHost clearMultiSelection]; return nil; }
         }
+        // '?' (Shift + /) toggles context-aware keyboard shortcut overlay
+        if (flags == NSEventModifierFlagShift && event.keyCode == 44) {
+            [winHost.pane toggleShortcutSheet];
+            return nil;
+        }
+        if (winHost.pane.shortcutSheetVisible) { [winHost.pane dismissShortcutSheet]; return nil; }
         if (winHost.pane.cropVisible) return event;
         if (winHost.pane.compareVisible && [winHost.pane.compareView handleKeyEvent:event]) return nil;
         if (!winHost.pane.gridVisible && !winHost.pane.compareVisible &&
@@ -526,6 +541,9 @@ static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeLis
     if (CmdIn(cmd, "|togglePiP|videoAspect|videoRotate|fitVideoWindow|"))
         return playingVid && !vh.isAudioOnly && !inGrid;
     if (CmdIn(cmd, "|ocr|copySubject|")) return hasPhoto && !bulk && !isMedia;
+    if (strcmp(cmd, "liveText") == 0) return hasPhoto && !bulk && !inGrid && (!isMedia || (playingVid && !vh.isAudioOnly));
+    if (strcmp(cmd, "pickColor") == 0) return hasPhoto && !inGrid && !isAudio;
+    if (strcmp(cmd, "shortcuts") == 0) return YES;
     if (strcmp(cmd, "wallpaper") == 0) return !bulk && LPCanReadDiskFile(cur) && !isMedia && !LPIsSVGPath(cur);
     if (strcmp(cmd, "grabFrame") == 0) return !bulk && playingVid && !vh.isAudioOnly && !inGrid;
     if (strcmp(cmd, "trimVideo") == 0) return hasPhoto && !bulk && isVideo && !isPhotos && !LPIsStreamURL(cur) && !inGrid;
@@ -586,6 +604,8 @@ void redroom_timer(int64_t seconds) {
 }
 
 void redroom_clear_canvas(void) {
+    host.window.representedURL = nil;
+    LPSetWindowCinemaChrome(host.window, YES);
     [host.pane.canvas stopMedia];
     [host.pane.canvas show:nil path:nil fade:NO];
     [host.histogram updateWithBins:nil];
@@ -593,6 +613,7 @@ void redroom_clear_canvas(void) {
 
 void redroom_keep(TEXT(file), TEXT(previous), TEXT(next)) {
     host.current = STRING(file);
+    host.window.representedURL = LPCanReadDiskFile(host.current) ? [NSURL fileURLWithPath:host.current] : nil;
     [host.images keepFull:@[host.current, STRING(previous), STRING(next)]];
     if (!fileLength) redroom_clear_canvas();
 }

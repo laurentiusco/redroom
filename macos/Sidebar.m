@@ -273,6 +273,8 @@ void redroom_select(uint64_t index, TEXT(title), TEXT(subtitle)) {
     NSString *raw = STRING(title);
     BOOL isLive = LPIsPhotoURI(raw) && LPPhotoIsLive(raw);
     host.window.title = LPIsPhotoURI(raw) ? LPPhotoTitle(raw, YES) : raw;
+    NSString *selPath = (index < host.table.photoCount) ? [host.table pathForPhoto:(NSUInteger)index] : nil;
+    host.window.representedURL = LPCanReadDiskFile(selPath) ? [NSURL fileURLWithPath:selPath] : nil;
     host.subtitle = STRING(subtitle);
     host.window.subtitle = host.subtitle;
     if (host.selectedIndices.count <= 1 && index < host.table.photoCount) {

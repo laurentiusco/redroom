@@ -98,6 +98,13 @@ LP_DIRECT_MEMBERS
 - (void)endCrop;
 - (void)beginCompare:(NSArray<NSString *> *)paths;
 - (void)endCompare;
+- (void)showExportChipForURL:(NSURL *)fileURL summary:(NSString *)summary;
+- (void)dismissExportChip;
+- (BOOL)exportChipVisible;
+- (void)toggleShortcutSheet;
+- (void)dismissShortcutSheet;
+- (BOOL)shortcutSheetVisible;
+- (void)setLiveTextBadgeAvailable:(BOOL)available active:(BOOL)active;
 @end
 
 LP_DIRECT_MEMBERS
@@ -177,6 +184,8 @@ int64_t LPCurrentScanGen(LPHost *target);
 
 void LPOcrImage(LPHost *target, NSString *path);
 void LPCopySubject(LPHost *target, NSString *path);
+void LPPickScreenColor(LPHost *target);
+void LPShowExportResultChip(LPHost *target, NSURL *fileURL, NSString *summary);
 void LPStripMetadataPaths(LPHost *target, NSArray<NSString *> *paths);
 void LPSetWallpaper(LPHost *target, NSString *path);
 void LPPresentConvertSheet(LPHost *target, NSArray<NSString *> *paths);
@@ -196,3 +205,8 @@ void LPUpdateToolbarForContext(LPHost *target);
 void LPGrabVideoFrame(LPHost *target, NSString *path);
 void LPRemuxToMP4(LPHost *target, NSString *path);
 void LPPresentOpenURLSheet(LPHost *target);
+void LPCheckForUpdates(LPHost *target, BOOL userInitiated);
+BOOL LPAutoCheckUpdatesEnabled(void);
+void LPToggleAutoCheckUpdates(LPHost *target);
+BOOL LPParseAppcastData(NSData *xmlData, NSString **outVersion, NSString **outBuild, NSString **outMinOS,
+                        NSString **outURL, NSString **outSha256, uint64_t *outLength, NSString **outNotes);

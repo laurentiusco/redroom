@@ -202,6 +202,7 @@ void redroom_controls(TEXT(undo), uint64_t flags, TEXT(sort), int64_t seconds, T
     commands[@"autoPlayNext"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"autoPlayNext"];
     commands[@"multiPlayer"].state = [NSUserDefaults.standardUserDefaults boolForKey:@"multiVideoPlayer"];
     commands[LPS("onlineSubtitles")].state = [NSUserDefaults.standardUserDefaults boolForKey:LPS("onlineSubtitlesEnabled")];
+    commands[LPS("autoCheckUpdates")].state = LPAutoCheckUpdatesEnabled();
     commands[@"play"].title = playing ? @"Pause Slideshow" : @"Play Slideshow";
     if (LPIsPhotoURI(host.current)) {
         commands[@"favorite"].state = LPPhotoIsFavorite(host.current);
@@ -353,7 +354,12 @@ NSMenu *LPContextMenu(NSString *path) {
     if (!isPhotos) AddItemC(menu, target, path, "Copy Path", "copyPath", "link");
     if (!isMedia) {
         AddItemC(menu, target, path, "Copy Text (OCR)", "ocr", "text.viewfinder");
+        AddItemC(menu, target, path, "Select Text (Live Text)", "liveText", "character.cursor.ibeam");
         AddItemC(menu, target, path, "Copy Subject (No Background)", "copySubject", "person.crop.rectangle");
+        AddItemC(menu, target, path, "Pick Color…", "pickColor", "eyedropper");
+    } else if (isVideo) {
+        AddItemC(menu, target, path, "Select Text on Frame", "liveText", "text.viewfinder");
+        AddItemC(menu, target, path, "Pick Color…", "pickColor", "eyedropper");
     }
 
     if (isPhotos) {
@@ -565,6 +571,10 @@ void redroom_action(TEXT(action), TEXT(file)) {
         LPPresentDefaultViewerPrompt(target, NO);
     } else if (CMD("installQuickActions")) {
         LPInstallFinderQuickActions(target);
+    } else if (CMD("checkUpdates")) {
+        LPCheckForUpdates(target, YES);
+    } else if (CMD("autoCheckUpdates")) {
+        LPToggleAutoCheckUpdates(target);
     } else if (CMD("autoSidebar")) {
         BOOL show = [path isEqual:@"1"];
         target.openedSingleFile = !show;
@@ -609,6 +619,9 @@ void redroom_action(TEXT(action), TEXT(file)) {
             [target.pane.canvas.videoHost castPhotoImage:target.pane.canvas.photo.image path:target.current openPicker:YES];
         }
     }
+    else if (CMD("pickColor")) LPPickScreenColor(target);
+    else if (CMD("liveText")) [target.pane.canvas toggleLiveTextHighlight];
+    else if (CMD("shortcuts")) [target.pane toggleShortcutSheet];
     else if (CMD("resetAirPlay")) [vh resetAirPlayConnection:nil];
     else if (CMD("toggleLoop")) [vh toggleLoop:nil];
     else if (CMD("togglePiP")) [vh togglePictureInPicture];

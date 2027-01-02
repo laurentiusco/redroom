@@ -23,6 +23,387 @@ static CGColorRef CheckerColor(void) {
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 @end
 
+// Native macOS Dock progress bar drawn directly on NSApp.dockTile during long exports/compressions.
+@interface LPDockProgressView : NSView
+@property (nonatomic) double progress;
+@end
+@implementation LPDockProgressView
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect b = self.bounds;
+    [NSApp.applicationIconImage drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    CGFloat w = b.size.width * 0.80, h = 14.0;
+    CGFloat x = floor((b.size.width - w) * 0.5), y = 14.0;
+    NSRect track = NSMakeRect(x, y, w, h);
+    [[NSColor colorWithWhite:0.08 alpha:0.88] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:track xRadius:h / 2 yRadius:h / 2] fill];
+    [[NSColor colorWithWhite:1 alpha:0.25] setStroke];
+    NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(track, 0.5, 0.5) xRadius:h / 2 yRadius:h / 2];
+    border.lineWidth = 1.0;
+    [border stroke];
+    double p = MAX(0.0, MIN(1.0, _progress));
+    CGFloat fw = MAX(h - 4.0, (w - 4.0) * p);
+    NSRect fill = NSMakeRect(x + 2.0, y + 2.0, fw, h - 4.0);
+    [[NSColor colorWithRed:1.0 green:0.28 blue:0.35 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:(h - 4.0) / 2 yRadius:(h - 4.0) / 2] fill];
+}
+@end
+
+void LPSetDockProgress(double fraction) {
+    void (^apply)(void) = ^{
+        NSDockTile *tile = NSApp.dockTile;
+        if (fraction < 0.0) {
+            if (tile.contentView) { tile.contentView = nil; [tile display]; }
+            return;
+        }
+        LPDockProgressView *v = [tile.contentView isKindOfClass:LPDockProgressView.class]
+            ? (LPDockProgressView *)tile.contentView
+            : [[LPDockProgressView alloc] initWithFrame:NSMakeRect(0, 0, tile.size.width, tile.size.height)];
+        v.progress = fraction;
+        if (tile.contentView != v) tile.contentView = v;
+        v.needsDisplay = YES;
+        [tile display];
+    };
+    if (NSThread.isMainThread) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
+void LPSetWindowCinemaChrome(NSWindow *window, BOOL visible) {
+    if (!window) return;
+    NSView *tb = [window standardWindowButton:NSWindowCloseButton].superview.superview;
+    if (!tb || tb == window.contentView) return;
+    CGFloat target = visible ? 1.0 : 0.0;
+    if (fabs(tb.alphaValue - target) < 0.01) return;
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        tb.alphaValue = target;
+        return;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = visible ? 0.10 : 0.18;
+        tb.animator.alphaValue = target;
+    } completionHandler:nil];
+}
+
+// Draggable frosted export result chip (drop directly into Discord, Slack, Mail, or Finder).
+LP_DIRECT_MEMBERS
+@interface LPExportChipView : NSVisualEffectView <NSDraggingSource>
+@property (nonatomic) NSURL *fileURL;
+@property (nonatomic, copy) void (^onDismiss)(void);
+- (void)configureURL:(NSURL *)url summary:(NSString *)summary;
+@end
+
+@implementation LPExportChipView {
+    NSImageView *_icon;
+    NSTextField *_label;
+    NSTextField *_dragHint;
+    NSButton *_copyBtn;
+    NSButton *_revealBtn;
+    NSButton *_closeBtn;
+    NSPoint _downPt;
+    BOOL _hovering;
+    NSTimer *_autoHide;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.material = NSVisualEffectMaterialHUDWindow;
+        self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        self.state = NSVisualEffectStateActive;
+        self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 16;
+        self.layer.masksToBounds = YES;
+        self.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.20].CGColor;
+        self.layer.borderWidth = 1.0;
+
+        _icon = [NSImageView new];
+        _icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [self addSubview:_icon];
+
+        _label = [NSTextField labelWithString:LPS("")];
+        _label.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+        _label.textColor = NSColor.whiteColor;
+        _label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [self addSubview:_label];
+
+        _dragHint = [NSTextField labelWithString:LPS("Drag")];
+        _dragHint.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+        _dragHint.textColor = [NSColor colorWithWhite:1 alpha:0.55];
+        [self addSubview:_dragHint];
+
+        NSButton *(^mkBtn)(const char *, const char *, SEL) = ^NSButton *(const char *sym, const char *tip, SEL sel) {
+            NSButton *b = [NSButton buttonWithImage:LPSymbol(LPS(sym)) target:self action:sel];
+            b.bordered = NO;
+            b.refusesFirstResponder = YES;
+            b.contentTintColor = [NSColor colorWithWhite:1 alpha:0.86];
+            b.toolTip = LPS(tip);
+            [self addSubview:b];
+            return b;
+        };
+        _copyBtn = mkBtn("doc.on.doc", "Copy file to clipboard", @selector(copyFile:));
+        _revealBtn = mkBtn("folder", "Show in Finder", @selector(revealFile:));
+        _closeBtn = mkBtn("xmark.circle.fill", "Dismiss", @selector(hitClose:));
+        _closeBtn.contentTintColor = NSColor.secondaryLabelColor;
+
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+              owner:self userInfo:nil]];
+    }
+    return self;
+}
+- (void)dealloc { [_autoHide invalidate]; }
+- (void)scheduleAutoHide {
+    [_autoHide invalidate];
+    _autoHide = nil;
+    if (_hovering) return;
+    __weak LPExportChipView *ws = self;
+    _autoHide = [NSTimer scheduledTimerWithTimeInterval:9.0 repeats:NO block:^(NSTimer *t) {
+        LPExportChipView *s = ws;
+        if (s && !s->_hovering && s.onDismiss) s.onDismiss();
+    }];
+}
+- (void)configureURL:(NSURL *)url summary:(NSString *)summary {
+    _fileURL = url;
+    _icon.image = url ? [NSWorkspace.sharedWorkspace iconForFile:url.path] : LPSymbol(LPS("doc.fill"));
+    _label.stringValue = summary ?: url.lastPathComponent ?: LPS("");
+    [self scheduleAutoHide];
+    self.needsLayout = YES;
+}
+- (NSSize)preferredSizeForMaxWidth:(CGFloat)maxW {
+    CGFloat lw = MIN(MAX(140.0, maxW - 160.0), _label.fittingSize.width + 6.0);
+    return NSMakeSize(MIN(maxW, lw + 150.0), 38.0);
+}
+- (void)layout {
+    [super layout];
+    NSRect b = self.bounds;
+    _icon.frame = NSMakeRect(10, 9, 20, 20);
+    CGFloat rx = b.size.width - 10;
+    rx -= 20; _closeBtn.frame = NSMakeRect(rx, 9, 20, 20); rx -= 6;
+    rx -= 22; _revealBtn.frame = NSMakeRect(rx, 8, 22, 22); rx -= 4;
+    rx -= 22; _copyBtn.frame = NSMakeRect(rx, 8, 22, 22); rx -= 8;
+    CGFloat dw = _dragHint.fittingSize.width + 2;
+    rx -= dw; _dragHint.frame = NSMakeRect(rx, 11, dw, 14); rx -= 8;
+    _label.frame = NSMakeRect(36, 10, MAX(40, rx - 36), 17);
+}
+- (void)mouseEntered:(NSEvent *)e { _hovering = YES; [_autoHide invalidate]; _autoHide = nil; }
+- (void)mouseExited:(NSEvent *)e  { _hovering = NO; [self scheduleAutoHide]; }
+- (void)mouseDown:(NSEvent *)e {
+    _downPt = [self convertPoint:e.locationInWindow fromView:nil];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (!_fileURL) return;
+    NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
+    if (hypot(pt.x - _downPt.x, pt.y - _downPt.y) < 4.0) return;
+    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:_fileURL];
+    NSImage *dragImg = [NSWorkspace.sharedWorkspace iconForFile:_fileURL.path];
+    dragImg.size = NSMakeSize(48, 48);
+    [item setDraggingFrame:NSMakeRect(pt.x - 24, pt.y - 24, 48, 48) contents:dragImg];
+    [self beginDraggingSessionWithItems:@[item] event:e source:self];
+}
+- (NSDragOperation)draggingSession:(NSDraggingSession *)s sourceOperationMaskForDraggingContext:(NSDraggingContext)ctx {
+    return NSDragOperationCopy;
+}
+- (void)copyFile:(id)s {
+    if (!_fileURL) return;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb writeObjects:@[_fileURL]];
+    LPHaptic(NSHapticFeedbackPatternGeneric);
+    _dragHint.stringValue = LPS("Copied");
+    self.needsLayout = YES;
+}
+- (void)revealFile:(id)s {
+    if (_fileURL) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[_fileURL]];
+}
+- (void)hitClose:(id)s {
+    [_autoHide invalidate];
+    if (self.onDismiss) self.onDismiss();
+}
+@end
+
+// Context-aware frosted macOS keyboard shortcut sheet (toggled with ?).
+LP_DIRECT_MEMBERS
+@interface LPShortcutSheetView : NSView
+@property (nonatomic, copy) void (^onDismiss)(void);
+- (void)populateForMode:(NSInteger)mode; // 0=Photo, 1=Video, 2=Audio, 3=Compare, 4=Grid
+@end
+
+@implementation LPShortcutSheetView {
+    NSVisualEffectView *_card;
+    NSTextField *_titleLbl;
+    NSStackView *_cols;
+    NSTextField *_footerLbl;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.35].CGColor;
+        _card = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        _card.material = NSVisualEffectMaterialHUDWindow;
+        _card.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _card.state = NSVisualEffectStateActive;
+        _card.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        _card.wantsLayer = YES;
+        _card.layer.cornerRadius = 18;
+        _card.layer.masksToBounds = YES;
+        _card.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        _card.layer.borderWidth = 1.0;
+
+        _titleLbl = [NSTextField labelWithString:LPS("")];
+        _titleLbl.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+        _titleLbl.textColor = NSColor.whiteColor;
+        [_card addSubview:_titleLbl];
+
+        _cols = [NSStackView new];
+        _cols.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        _cols.alignment = NSLayoutAttributeTop;
+        _cols.distribution = NSStackViewDistributionFillEqually;
+        _cols.spacing = 24;
+        [_card addSubview:_cols];
+
+        _footerLbl = [NSTextField labelWithString:LPS("Press ? or Esc to close")];
+        _footerLbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+        _footerLbl.textColor = [NSColor colorWithWhite:1 alpha:0.5];
+        _footerLbl.alignment = NSTextAlignmentCenter;
+        [_card addSubview:_footerLbl];
+
+        [self addSubview:_card];
+    }
+    return self;
+}
+- (void)populateForMode:(NSInteger)mode {
+    for (NSView *v in [_cols.arrangedSubviews copy]) { [_cols removeArrangedSubview:v]; [v removeFromSuperview]; }
+    static const char *const kTitles[5] = {
+        "Photo Shortcuts", "Video Shortcuts", "Audio Shortcuts", "Side-by-Side Shortcuts", "Grid Shortcuts"
+    };
+    _titleLbl.stringValue = LPS(kTitles[MIN(4, MAX(0, mode))]);
+
+    static const char *const kPhotoRows[] = {
+        "← / → / ↑ / ↓|Previous / Next photo",
+        "G|Grid contact sheet",
+        "⌘F|Filter folder & subfolders",
+        "⌘= / ⌘− / ⌘0 / ⌘1|Zoom in / out / Fit / 100%",
+        "⇧⌘L|Lock zoom across burst shots",
+        "⌘I / H|Info inspector / Exposure HUD",
+        "⌘L / ⌘R|Lossless rotate left / right",
+        "C|Interactive crop",
+        "⌥⌘E / ⇧⌥⌘E|Convert / Compress to size",
+        "⇧⌘C|Pick color (eyedropper)",
+        "⇧C / ⇧⌘N|Compare / Open in new window",
+        "P / B / F|Slideshow / Background / Full screen",
+        NULL
+    };
+    static const char *const kVideoRows[] = {
+        "Space / K|Play / Pause (hold click for 2×)",
+        "← / →  ·  J / L|Seek ±5s  ·  ±10s",
+        "0 – 9|Jump to 0% – 90%",
+        ", / .|Step frame backward / forward",
+        "[ / ]|Playback speed down / up",
+        "⌥↑ / ⌥↓ / M|Volume (200% boost) / Mute",
+        "↑ / ↓ / ⌘← / ⌘→|Previous / Next file in folder",
+        "⇧⌘S|Search subtitles online",
+        "⇧, / ⇧.|Subtitle sync −0.25s / +0.25s",
+        "⌘[ / ⌘]|Previous / Next chapter",
+        "⌘T / A / V|Trim / A–B loop / Aspect ratio",
+        "⌃⌘P / F / ⌘2|PiP / Full screen / Fit window",
+        NULL
+    };
+    static const char *const kAudioRows[] = {
+        "Space / K|Play / Pause",
+        "← / →  ·  J / L|Seek ±5s  ·  ±10s",
+        "↑ / ↓ / ⌘← / ⌘→|Previous / Next track",
+        "0 – 9|Jump to 0% – 90%",
+        "[ / ]|Playback speed down / up",
+        "⌥↑ / ⌥↓ / M|Volume (200% boost) / Mute",
+        "A|Set A–B loop",
+        "⌃⌘S / ⌘I|Sidebar / Info inspector",
+        NULL
+    };
+    static const char *const kCompareRows[] = {
+        "Space|Play / Pause all videos",
+        "S|Sync all videos to first pane",
+        "M|Mute / Unmute all panes",
+        "Drag divider|Resize split panes (snaps at 50%)",
+        "Double-click divider|Reset equal split",
+        "Right-click pane|Close / Keep only / Pop out",
+        "⌘= / ⌘− / ⌘0|Zoom all panes",
+        "Esc|Exit side-by-side view",
+        NULL
+    };
+    static const char *const kGridRows[] = {
+        "Arrows|Move selection",
+        "Return|Open selected item",
+        "⌘= / ⌘−|Larger / Smaller thumbnails",
+        "⌘-click / ⇧-click|Multi-select for bulk actions",
+        "⌘A|Select all items",
+        "⇧C|Compare or watch selected",
+        "⌘F|Filter items",
+        "G / Esc|Exit grid view",
+        NULL
+    };
+    const char *const *rows = (mode == 1) ? kVideoRows : (mode == 2 ? kAudioRows : (mode == 3 ? kCompareRows : (mode == 4 ? kGridRows : kPhotoRows)));
+    NSInteger count = 0;
+    while (rows[count]) count++;
+    NSInteger half = (count + 1) / 2;
+
+    for (NSInteger colIdx = 0; colIdx < 2; colIdx++) {
+        NSStackView *col = [NSStackView new];
+        col.orientation = NSUserInterfaceLayoutOrientationVertical;
+        col.alignment = NSLayoutAttributeLeading;
+        col.spacing = 8;
+        NSInteger start = colIdx == 0 ? 0 : half;
+        NSInteger end = colIdx == 0 ? half : count;
+        for (NSInteger i = start; i < end; i++) {
+            const char *sep = strchr(rows[i], '|');
+            if (!sep) continue;
+            NSString *kStr = [[NSString alloc] initWithBytes:rows[i] length:(size_t)(sep - rows[i]) encoding:NSUTF8StringEncoding];
+            NSString *dStr = LPS(sep + 1);
+            NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 260, 22)];
+            [row.heightAnchor constraintEqualToConstant:22].active = YES;
+            NSTextField *kLbl = [NSTextField labelWithString:kStr];
+            kLbl.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightSemibold];
+            kLbl.textColor = [NSColor colorWithWhite:1 alpha:0.92];
+            kLbl.wantsLayer = YES;
+            kLbl.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor;
+            kLbl.layer.cornerRadius = 5;
+            kLbl.alignment = NSTextAlignmentCenter;
+            kLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            NSTextField *dLbl = [NSTextField labelWithString:dStr];
+            dLbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+            dLbl.textColor = [NSColor colorWithWhite:1 alpha:0.78];
+            dLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+            dLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:kLbl];
+            [row addSubview:dLbl];
+            [NSLayoutConstraint activateConstraints:@[
+                [kLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+                [kLbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+                [kLbl.widthAnchor constraintGreaterThanOrEqualToConstant:58],
+                [dLbl.leadingAnchor constraintEqualToAnchor:kLbl.trailingAnchor constant:10],
+                [dLbl.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+                [dLbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            ]];
+            [col addArrangedSubview:row];
+        }
+        [_cols addArrangedSubview:col];
+    }
+    self.needsLayout = YES;
+}
+- (void)layout {
+    [super layout];
+    NSRect b = self.bounds;
+    CGFloat cw = MIN(620, MAX(440, b.size.width - 48));
+    NSInteger rowsPerCol = _cols.arrangedSubviews.count ? (NSInteger)[(NSStackView *)_cols.arrangedSubviews[0] arrangedSubviews].count : 4;
+    CGFloat ch = MIN(b.size.height - 60, 88.0 + rowsPerCol * 30.0);
+    _card.frame = NSMakeRect(floor(NSMidX(b) - cw / 2), floor(NSMidY(b) - ch / 2), cw, ch);
+    _titleLbl.frame = NSMakeRect(22, ch - 40, cw - 44, 22);
+    _cols.frame = NSMakeRect(22, 34, cw - 44, MAX(40, ch - 82));
+    _footerLbl.frame = NSMakeRect(22, 10, cw - 44, 16);
+}
+- (void)mouseDown:(NSEvent *)e {
+    NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
+    if (!NSPointInRect(pt, _card.frame) && self.onDismiss) self.onDismiss();
+}
+@end
+
 @implementation LPHistogramView {
     NSData *_bins;
 }
@@ -109,6 +490,12 @@ LP_DIRECT_MEMBERS
     NSButton *_clearSearch;
     NSImageView *_searchIcon;
     NSButton *_bulkCompare, *_bulkConvert, *_bulkCompress, *_bulkRotate, *_bulkRename, *_bulkTrash, *_bulkClear;
+    NSView *_toastSwatch;
+    LPExportChipView *_exportChip;
+    LPShortcutSheetView *_shortcutSheet;
+    NSButton *_liveTextBtn;
+    BOOL _exportChipOpen;
+    BOOL _shortcutSheetOpen;
 }
 - (instancetype)initWithFrame:(NSRect)frame owner:(LPHost *)owner {
     if ((self = [super initWithFrame:frame])) {
@@ -214,18 +601,54 @@ LP_DIRECT_MEMBERS
         self.hudPill = hudPill;
         [self addSubview:hudPill];
 
-        // Centered floating toast
+        // Centered floating toast (with optional circular color swatch for eyedropper)
         self.toast = [NSTextField labelWithString:@""];
         _toast.alignment = NSTextAlignmentCenter;
         _toast.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
         _toast.textColor = NSColor.whiteColor;
+        _toastSwatch = [NSView new];
+        _toastSwatch.wantsLayer = YES;
+        _toastSwatch.layer.cornerRadius = 7;
+        _toastSwatch.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.55].CGColor;
+        _toastSwatch.layer.borderWidth = 1.0;
+        _toastSwatch.hidden = YES;
         LPPassThroughView *capsule = [LPPassThroughView new];
         capsule.wantsLayer = YES;
-        capsule.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.72].CGColor;
+        capsule.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.78].CGColor;
+        capsule.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+        capsule.layer.borderWidth = 0.5;
         capsule.layer.cornerRadius = 15;
         capsule.alphaValue = 0;
+        [capsule addSubview:_toastSwatch];
         [capsule addSubview:_toast];
         [self addSubview:capsule];
+
+        // Subtle Apple Photos-style Live Text badge (bottom-right, visible when text detected on photo)
+        _liveTextBtn = [NSButton buttonWithImage:LPSymbol(LPS("text.viewfinder")) target:self action:@selector(hitLiveTextBtn:)];
+        _liveTextBtn.bordered = NO;
+        _liveTextBtn.refusesFirstResponder = YES;
+        _liveTextBtn.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+        _liveTextBtn.contentTintColor = NSColor.whiteColor;
+        _liveTextBtn.wantsLayer = YES;
+        _liveTextBtn.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.72].CGColor;
+        _liveTextBtn.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.20].CGColor;
+        _liveTextBtn.layer.borderWidth = 0.5;
+        _liveTextBtn.layer.cornerRadius = 15;
+        _liveTextBtn.toolTip = LPS("Live Text — drag to select text or click to highlight");
+        _liveTextBtn.hidden = YES;
+        [self addSubview:_liveTextBtn];
+
+        // Draggable export result chip (bottom-center, shown after Compress / Convert / Remux / Trim)
+        _exportChip = [[LPExportChipView alloc] initWithFrame:NSZeroRect];
+        _exportChip.hidden = YES;
+        _exportChip.onDismiss = ^{ [weakPane dismissExportChip]; };
+        [self addSubview:_exportChip];
+
+        // Context-aware keyboard shortcut sheet (toggled with ?)
+        _shortcutSheet = [[LPShortcutSheetView alloc] initWithFrame:self.bounds];
+        _shortcutSheet.hidden = YES;
+        _shortcutSheet.onDismiss = ^{ [weakPane dismissShortcutSheet]; };
+        [self addSubview:_shortcutSheet];
 
         // Floating inline search pill (top-center, shown on ⌘F)
         NSView *bar = [NSView new];
@@ -387,6 +810,77 @@ LP_DIRECT_MEMBERS
 
 - (void)toggleLive:(id)sender { [_canvas playLivePhoto:YES]; }
 
+- (void)hitLiveTextBtn:(id)sender { [_canvas toggleLiveTextHighlight]; }
+
+- (void)setLiveTextBadgeAvailable:(BOOL)available active:(BOOL)active {
+    BOOL show = available && !_gridVisible && !_cropVisible && !_compareVisible && !_canvas.videoHost.playingVideo;
+    _liveTextBtn.hidden = !show;
+    _liveTextBtn.contentTintColor = active ? NSColor.controlAccentColor : NSColor.whiteColor;
+    _liveTextBtn.layer.borderColor = active ? NSColor.controlAccentColor.CGColor : [NSColor colorWithWhite:1 alpha:0.20].CGColor;
+    self.needsLayout = YES;
+}
+
+- (BOOL)exportChipVisible { return _exportChipOpen; }
+
+- (void)showExportChipForURL:(NSURL *)fileURL summary:(NSString *)summary {
+    if (!fileURL) return;
+    [_hideToast invalidate];
+    _hideToast = nil;
+    _toast.superview.alphaValue = 0;
+    [_exportChip configureURL:fileURL summary:summary];
+    _exportChipOpen = YES;
+    _exportChip.hidden = NO;
+    _exportChip.alphaValue = 0.0;
+    self.needsLayout = YES;
+    [self layoutSubtreeIfNeeded];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.16;
+        self->_exportChip.animator.alphaValue = 1.0;
+    } completionHandler:nil];
+}
+
+- (void)dismissExportChip {
+    if (!_exportChipOpen) return;
+    _exportChipOpen = NO;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.14;
+        self->_exportChip.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        if (!self->_exportChipOpen) self->_exportChip.hidden = YES;
+    }];
+}
+
+- (BOOL)shortcutSheetVisible { return _shortcutSheetOpen; }
+
+- (void)toggleShortcutSheet {
+    if (_shortcutSheetOpen) { [self dismissShortcutSheet]; return; }
+    NSInteger mode = 0;
+    if (_gridVisible) mode = 4;
+    else if (_compareVisible) mode = 3;
+    else if (_canvas.videoHost.playingVideo) mode = _canvas.videoHost.isAudioOnly ? 2 : 1;
+    [_shortcutSheet populateForMode:mode];
+    _shortcutSheetOpen = YES;
+    _shortcutSheet.hidden = NO;
+    _shortcutSheet.alphaValue = 0.0;
+    self.needsLayout = YES;
+    [self layoutSubtreeIfNeeded];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.12;
+        self->_shortcutSheet.animator.alphaValue = 1.0;
+    } completionHandler:nil];
+}
+
+- (void)dismissShortcutSheet {
+    if (!_shortcutSheetOpen) return;
+    _shortcutSheetOpen = NO;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.10;
+        self->_shortcutSheet.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        if (!self->_shortcutSheetOpen) self->_shortcutSheet.hidden = YES;
+    }];
+}
+
 - (void)dismissSearch:(id)sender {
     _searchField.stringValue = @"";
     [self setSearchMode:NO];
@@ -467,11 +961,32 @@ LP_DIRECT_MEMBERS
     _empty.frame = NSMakeRect(NSMidX(b) - size.width/2, NSMidY(b) - size.height/2, size.width, size.height);
     [_progress setFrameOrigin:NSMakePoint(NSMidX(b) - _progress.frame.size.width/2, NSMidY(b))];
 
+    CGFloat topInset = self.safeAreaInsets.top;
     NSSize text = _toast.fittingSize;
-    CGFloat width = text.width + 30;
-    CGFloat toastY = _bulkBar.hidden ? 22 : 64;
-    _toast.superview.frame = NSMakeRect(NSMidX(b) - width/2, toastY, width, 30);
-    _toast.frame = NSMakeRect(0, floor((30 - text.height)/2), width, text.height);
+    BOOL hasSwatch = !_toastSwatch.hidden;
+    CGFloat width = text.width + (hasSwatch ? 48.0 : 30.0);
+    CGFloat toastY = !_exportChip.hidden ? 66 : (_bulkBar.hidden ? 22 : 64);
+    _toast.superview.frame = NSMakeRect(floor(NSMidX(b) - width/2), toastY, width, 30);
+    if (hasSwatch) {
+        _toastSwatch.frame = NSMakeRect(10, 8, 14, 14);
+        _toast.frame = NSMakeRect(28, floor((30 - text.height)/2), text.width + 6, text.height);
+    } else {
+        _toast.frame = NSMakeRect(0, floor((30 - text.height)/2), width, text.height);
+    }
+
+    if (!_liveTextBtn.hidden) {
+        _liveTextBtn.frame = NSMakeRect(NSMaxX(b) - 46, 16, 30, 30);
+    }
+
+    if (!_exportChip.hidden) {
+        NSSize cs = [_exportChip preferredSizeForMaxWidth:MAX(240, b.size.width - 40)];
+        CGFloat cy = _bulkBar.hidden ? 18 : 58;
+        _exportChip.frame = NSMakeRect(floor(NSMidX(b) - cs.width / 2), cy, cs.width, cs.height);
+    }
+
+    if (!_shortcutSheet.hidden) {
+        _shortcutSheet.frame = b;
+    }
 
     if (!_bulkBar.hidden) {
         CGFloat x = 14;
@@ -491,7 +1006,7 @@ LP_DIRECT_MEMBERS
 
     if (!_liveBadge.hidden) {
         NSSize ls = _liveBadge.fittingSize;
-        _liveBadge.frame = NSMakeRect(16, NSMaxY(b) - 38, ls.width + 16, 22);
+        _liveBadge.frame = NSMakeRect(16, NSMaxY(b) - topInset - 38, ls.width + 16, 22);
     }
     if (!_hudPill.hidden) {
         NSSize hs = _hud.fittingSize;
@@ -501,7 +1016,7 @@ LP_DIRECT_MEMBERS
     }
     if (!_searchBar.hidden) {
         CGFloat bw = MIN(340, MAX(220, b.size.width - 40));
-        _searchBar.frame = NSMakeRect(floor(NSMidX(b) - bw/2), NSMaxY(b) - 46, bw, 32);
+        _searchBar.frame = NSMakeRect(floor(NSMidX(b) - bw/2), NSMaxY(b) - topInset - 46, bw, 32);
         _searchIcon.frame = NSMakeRect(11, 8, 16, 16);
         NSSize cs = _searchCount.fittingSize;
         CGFloat cw = _searchCount.stringValue.length ? MIN(90, cs.width + 4) : 0;
@@ -519,18 +1034,32 @@ LP_DIRECT_MEMBERS
 }
 @end
 
-void LPToast(NSString *text) {
+void LPToastColor(NSColor *color, NSString *text) {
     LPPane *pane = host.pane;
     [pane.hideToast invalidate];
     pane.toast.stringValue = text;
+    NSView *sw = pane.toast.superview.subviews.firstObject;
+    if (sw && sw != pane.toast) {
+        sw.hidden = (color == nil);
+        if (color) sw.layer.backgroundColor = color.CGColor;
+    }
     pane.needsLayout = YES;
     pane.toast.superview.alphaValue = 1;
     __weak LPPane *weakPane = pane;
-    pane.hideToast = [NSTimer scheduledTimerWithTimeInterval:1.1 repeats:NO block:^(NSTimer *timer) {
+    pane.hideToast = [NSTimer scheduledTimerWithTimeInterval:(color ? 2.2 : 1.1) repeats:NO block:^(NSTimer *timer) {
         weakPane.toast.superview.animator.alphaValue = 0;
     }];
 }
+void LPToast(NSString *text) { LPToastColor(nil, text); }
 void redroom_toast(TEXT(text)) { LPToast(STRING(text)); }
+
+void LPShowExportResultChip(LPHost *target, NSURL *fileURL, NSString *summary) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!target || !fileURL) return;
+        [target.pane showExportChipForURL:fileURL summary:summary];
+        if (!NSApp.isActive) [NSApp requestUserAttention:NSInformationalRequest];
+    });
+}
 
 void LPHover(BOOL inside) {
     LPHost *target = host;
@@ -636,10 +1165,11 @@ static NSViewController *Controller(NSView *view) {
     [self.split addSplitViewItem:self.inspector];
 
     self.window = [NSWindow windowWithContentViewController:self.split];
-    self.window.title = @"Redroom";
+    self.window.title = LPS("Redroom");
     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
+    self.window.titlebarAppearsTransparent = YES;
     self.window.contentMinSize = NSMakeSize(640, 420);
-    self.window.styleMask |= NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
+    self.window.styleMask |= NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView;
     [self.window setContentSize:NSMakeSize(1280, 840)];
     self.window.delegate = (id)self;
     self.window.releasedWhenClosed = NO;

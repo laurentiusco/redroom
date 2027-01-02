@@ -1,4 +1,6 @@
 #import "Window.h"
+#import <Vision/Vision.h>
+#import <CoreImage/CoreImage.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <MediaToolbox/MediaToolbox.h>
@@ -658,6 +660,78 @@ static NSImage *RenderAudioGlyphImage(NSString *ext) {
     }];
 }
 
+// Extracts embedded cover art from a FLAC METADATA_BLOCK_PICTURE (type 6) directly off disk.
+static NSImage *ExtractFLACCoverArt(NSString *path) {
+    if (![path.pathExtension.lowercaseString isEqualToString:LPS("flac")]) return nil;
+    int fd = -1; const uint8_t *b = NULL; size_t len = 0;
+    if (!MMapFile(path, &fd, &b, &len)) return nil;
+    NSImage *art = nil;
+    if (len >= 8 && memcmp(b, "fLaC", 4) == 0) {
+        size_t pos = 4;
+        while (pos + 4 <= len) {
+            uint8_t hdr = b[pos];
+            BOOL isLast = (hdr & 0x80) != 0;
+            uint8_t btype = hdr & 0x7F;
+            uint32_t blen = ((uint32_t)b[pos + 1] << 16) | ((uint32_t)b[pos + 2] << 8) | b[pos + 3];
+            pos += 4;
+            if (pos + blen > len) break;
+            if (btype == 6 && blen >= 32) {
+                size_t p = pos + 4; // skip picture type
+                if (p + 4 <= pos + blen) {
+                    uint32_t mimeLen = ((uint32_t)b[p] << 24) | ((uint32_t)b[p+1] << 16) | ((uint32_t)b[p+2] << 8) | b[p+3];
+                    p += 4 + mimeLen;
+                    if (p + 4 <= pos + blen) {
+                        uint32_t descLen = ((uint32_t)b[p] << 24) | ((uint32_t)b[p+1] << 16) | ((uint32_t)b[p+2] << 8) | b[p+3];
+                        p += 4 + descLen + 16; // skip w, h, depth, indexed colors
+                        if (p + 4 <= pos + blen) {
+                            uint32_t imgLen = ((uint32_t)b[p] << 24) | ((uint32_t)b[p+1] << 16) | ((uint32_t)b[p+2] << 8) | b[p+3];
+                            p += 4;
+                            if (imgLen > 16 && p + imgLen <= pos + blen) {
+                                NSImage *cand = [[NSImage alloc] initWithData:[NSData dataWithBytes:b + p length:imgLen]];
+                                if (cand.isValid) { art = cand; break; }
+                            }
+                        }
+                    }
+                }
+            }
+            pos += blen;
+            if (isLast) break;
+        }
+    }
+    munmap((void *)b, len);
+    close(fd);
+    return art;
+}
+
+static NSImage *RenderAmbientArtworkBackdrop(NSImage *art) {
+    if (!art.isValid) return nil;
+    CGImageRef cg = [art CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!cg) return nil;
+    CIImage *ci = [CIImage imageWithCGImage:cg];
+    CGFloat sw = ci.extent.size.width, sh = ci.extent.size.height;
+    if (sw < 2 || sh < 2) return nil;
+    CGFloat scale = 180.0 / MAX(sw, sh);
+    ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    CGRect crop = ci.extent;
+    CIFilter *sat = [CIFilter filterWithName:LPS("CIColorControls")];
+    [sat setValue:ci forKey:kCIInputImageKey];
+    [sat setValue:@1.42 forKey:kCIInputSaturationKey];
+    [sat setValue:@(-0.08) forKey:kCIInputBrightnessKey];
+    CIFilter *blur = [CIFilter filterWithName:LPS("CIGaussianBlur")];
+    [blur setValue:[sat.outputImage imageByClampingToExtent] forKey:kCIInputImageKey];
+    [blur setValue:@22.0 forKey:kCIInputRadiusKey];
+    CIImage *out = [blur.outputImage imageByCroppingToRect:crop];
+    if (!out) return nil;
+    static CIContext *ctx;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ctx = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}]; });
+    CGImageRef outCG = [ctx createCGImage:out fromRect:crop];
+    if (!outCG) return nil;
+    NSImage *res = [[NSImage alloc] initWithCGImage:outCG size:NSMakeSize(crop.size.width, crop.size.height)];
+    CGImageRelease(outCG);
+    return res;
+}
+
 LPImage *LPDecodeAudioThumb(NSString *path) {
     LPImage *res = [LPImage new];
     res.isVideo = YES; // triggers duration pill in sidebar & grid
@@ -672,6 +746,8 @@ LPImage *LPDecodeAudioThumb(NSString *path) {
                 if (art.isValid) { res.image = art; res.pixels = art.size; return res; }
             }
         }
+        NSImage *flacArt = ExtractFLACCoverArt(path);
+        if (flacArt) { res.image = flacArt; res.pixels = flacArt.size; return res; }
     } else {
         double dur = 0;
         LPMKVProbeDimensions(path, NULL, NULL, &dur, NULL);
@@ -1206,13 +1282,18 @@ void LPRemuxToMP4(LPHost *target, NSString *path) {
         dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.mp4", stem, n]];
 
     LPToastCOnHost(target, "Remuxing to MP4 losslessly…");
+    LPSetDockProgress(0.2);
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = LPRemuxFileToMP4Sync(path, dst);
+        LPSetDockProgress(-1.0);
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
-        LPToastAndChangeOnHostMain(target, ok
-            ? [NSString stringWithFormat:@"Remuxed %@ in %.1fs", dst.lastPathComponent, elapsed]
-            : LPS("Couldn’t remux codec into MP4 container"), ok);
+        if (ok) {
+            LPShowExportResultChip(target, dst, [NSString stringWithFormat:@"Remuxed %@ in %.1fs", dst.lastPathComponent, elapsed]);
+            dispatch_async(dispatch_get_main_queue(), ^{ [target dispatch:LPS("changed") value:@"" number:0]; });
+        } else {
+            LPToastAndChangeOnHostMain(target, LPS("Couldn’t remux codec into MP4 container"), NO);
+        }
     });
 }
 
@@ -4148,8 +4229,16 @@ LP_DIRECT_MEMBERS
         if (_audioFmt) {
             _activeAudioTrack = defAudio.number;
             NSString *codec = [defAudio.codecID hasPrefix:LPS("A_")] ? [defAudio.codecID substringFromIndex:2] : defAudio.codecID;
-            _audioSummary = [NSString stringWithFormat:@"%@  ·  %.1f kHz  ·  %uch",
-                             codec, (defAudio.sampleRate ?: 48000.0) / 1000.0, defAudio.channels ?: 2];
+            BOOL lossless = [defAudio.codecID isEqualToString:LPS("A_FLAC")] ||
+                            [defAudio.codecID isEqualToString:LPS("A_ALAC")] ||
+                            [defAudio.codecID hasPrefix:LPS("A_PCM/")];
+            NSMutableArray<NSString *> *parts = [NSMutableArray array];
+            if (codec.length) [parts addObject:codec];
+            if (defAudio.bitDepth >= 8) [parts addObject:LPFmt("%u-bit", defAudio.bitDepth)];
+            [parts addObject:LPFmt("%.1f kHz", (defAudio.sampleRate ?: 48000.0) / 1000.0)];
+            [parts addObject:LPFmt("%uch", defAudio.channels ?: 2)];
+            if (lossless) [parts addObject:LPS("Lossless")];
+            _audioSummary = [parts componentsJoinedByString:LPS("  ·  ")];
         }
     }
     if (!_videoFmt && !_audioFmt) { [self close]; return NO; }
@@ -4511,6 +4600,7 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
         dst = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.%@", base, n, outExt]];
 
     LPToastCOnHost(target, "Trimming video losslessly…");
+    LPSetDockProgress(0.2);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSURL *inputURL = src;
         NSURL *tempRemux = nil;
@@ -4519,15 +4609,18 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
                          [NSString stringWithFormat:@"redroom-trim-%@.mp4", NSUUID.UUID.UUIDString]]];
             if (!LPRemuxFileToMP4Sync(path, tempRemux)) {
                 [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+                LPSetDockProgress(-1.0);
                 LPToastCOnHostMain(target, "Couldn’t remux codec for lossless trim");
                 return;
             }
+            LPSetDockProgress(0.55);
             inputURL = tempRemux;
         }
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:inputURL options:nil];
         AVAssetExportSession *exp = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetPassthrough];
         if (!exp) {
             if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+            LPSetDockProgress(-1.0);
             LPToastCOnHostMain(target, "Couldn’t trim video");
             return;
         }
@@ -4537,8 +4630,14 @@ static void ExecuteLosslessTrim(LPHost *target, NSString *path, double startSec,
         exp.timeRange = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(startSec, 600), CMTimeMakeWithSeconds(endSec, 600));
         [exp exportAsynchronouslyWithCompletionHandler:^{
             if (tempRemux) [NSFileManager.defaultManager removeItemAtURL:tempRemux error:nil];
+            LPSetDockProgress(-1.0);
             BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
-            LPToastAndChangeOnHostMain(target, ok ? [LPS("Saved ") stringByAppendingString:dst.lastPathComponent] : LPS("Couldn’t trim video"), ok);
+            if (ok) {
+                LPShowExportResultChip(target, dst, [LPS("Saved ") stringByAppendingString:dst.lastPathComponent]);
+                dispatch_async(dispatch_get_main_queue(), ^{ [target dispatch:LPS("changed") value:@"" number:0]; });
+            } else {
+                LPToastAndChangeOnHostMain(target, LPS("Couldn’t trim video"), NO);
+            }
         }];
     });
 }
@@ -4725,8 +4824,201 @@ LP_DIRECT_MEMBERS
 }
 @end
 
+// Computes 120 normalized RMS amplitude bars asynchronously (supports AVAsset & Blood-demuxed audio).
+static void ComputeAudioWaveformAsync(NSString *path, BOOL isDemuxed, void (^completion)(NSData *peaks)) {
+    if (!path.length || LPIsStreamURL(path) || !completion) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            enum { kBins = 120 };
+            double sumSq[kBins] = {0};
+            uint64_t counts[kBins] = {0};
+            BOOL ok = NO;
+
+            if (!isDemuxed) {
+                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+                AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+                double dur = CMTimeGetSeconds(asset.duration);
+                if (track && isfinite(dur) && dur > 0.1) {
+                    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:nil];
+                    NSDictionary *opts = @{
+                        AVFormatIDKey: @(kAudioFormatLinearPCM),
+                        AVSampleRateKey: @8000,
+                        AVNumberOfChannelsKey: @1,
+                        AVLinearPCMBitDepthKey: @32,
+                        AVLinearPCMIsFloatKey: @YES,
+                        AVLinearPCMIsBigEndianKey: @NO,
+                        AVLinearPCMIsNonInterleaved: @NO,
+                    };
+                    AVAssetReaderTrackOutput *out = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:opts];
+                    out.alwaysCopiesSampleData = NO;
+                    if (reader && [reader canAddOutput:out]) {
+                        [reader addOutput:out];
+                        if ([reader startReading]) {
+                            double totalExpected = MAX(1.0, dur * 8000.0);
+                            uint64_t sampleIdx = 0;
+                            for (;;) {
+                                CMSampleBufferRef sb = [out copyNextSampleBuffer];
+                                if (!sb) break;
+                                CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+                                if (bb) {
+                                    size_t len = 0; char *ptr = NULL;
+                                    if (CMBlockBufferGetDataPointer(bb, 0, NULL, &len, &ptr) == noErr && ptr && len >= 4) {
+                                        const float *f = (const float *)ptr;
+                                        size_t n = len / sizeof(float);
+                                        for (size_t i = 0; i < n; i++) {
+                                            int bin = (int)((double)(sampleIdx++) * (double)kBins / totalExpected);
+                                            if (bin < 0) bin = 0;
+                                            if (bin >= kBins) bin = kBins - 1;
+                                            double v = f[i];
+                                            sumSq[bin] += v * v;
+                                            counts[bin]++;
+                                        }
+                                    }
+                                }
+                                CFRelease(sb);
+                            }
+                            ok = (sampleIdx > 64);
+                        }
+                    }
+                }
+            } else {
+                // Blood-demuxed audio (Ogg/Opus/Vorbis/MKV): decode locally on this single thread.
+                int fd = -1; const uint8_t *bytes = NULL; size_t flen = 0;
+                if (MMapFile(path, &fd, &bytes, &flen)) {
+                    uint64_t h = redroom_media_open(bytes, flen);
+                    if (h) {
+                        int64_t durNs = 0;
+                        NSArray<LPMediaTrackInfo *> *tracks = ReadMediaInfo(h, bytes, flen, &durNs, NULL);
+                        LPMediaTrackInfo *aTrack = nil;
+                        for (LPMediaTrackInfo *t in tracks) if (t.kind == 2 && (!aTrack || t.isDefault)) aTrack = t;
+                        CMAudioFormatDescriptionRef fmt = aTrack ? CreateAudioFormat(aTrack) : NULL;
+                        const AudioStreamBasicDescription *srcAsbd = fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : NULL;
+                        if (srcAsbd && durNs > 0) {
+                            AudioStreamBasicDescription pcm = {0};
+                            pcm.mSampleRate = 8000.0;
+                            pcm.mFormatID = kAudioFormatLinearPCM;
+                            pcm.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+                            pcm.mChannelsPerFrame = 1;
+                            pcm.mBitsPerChannel = 32;
+                            pcm.mBytesPerFrame = 4;
+                            pcm.mFramesPerPacket = 1;
+                            pcm.mBytesPerPacket = 4;
+                            AudioConverterRef conv = NULL;
+                            if (AudioConverterNew(srcAsbd, &pcm, &conv) == noErr && conv) {
+                                size_t mlen = 0;
+                                const void *magic = CMAudioFormatDescriptionGetMagicCookie(fmt, &mlen);
+                                if (magic && mlen > 0)
+                                    AudioConverterSetProperty(conv, kAudioConverterDecompressionMagicCookie, (UInt32)mlen, magic);
+                                size_t scCap = 256 * 1024;
+                                uint8_t *sc = malloc(scCap);
+                                size_t pCap = 1024, pCnt = 0;
+                                LPHlsRawPkt *pkts = malloc(pCap * sizeof(LPHlsRawPkt));
+                                NSMutableArray<NSData *> *owned = [NSMutableArray array];
+                                LPMkvPacket mp;
+                                while (redroom_media_next(h, bytes, flen, &mp, sc, scCap)) {
+                                    if (mp.track_num != aTrack.number || !mp.length) continue;
+                                    const uint8_t *p = PacketPtr(&mp, bytes, flen, sc, scCap);
+                                    if (!p) continue;
+                                    if (mp.offset == 0 && p == sc) {
+                                        NSData *cp = [NSData dataWithBytes:p length:(size_t)mp.length];
+                                        [owned addObject:cp];
+                                        p = cp.bytes;
+                                    }
+                                    if (pCnt >= pCap) { pCap *= 2; pkts = realloc(pkts, pCap * sizeof(LPHlsRawPkt)); }
+                                    pkts[pCnt++] = (LPHlsRawPkt){ p, (size_t)mp.length, mp.pts_ns, mp.duration_ns, YES };
+                                }
+                                if (pCnt > 0) {
+                                    LPAudioDecFeed df = { pkts, pCnt, 0, {0} };
+                                    float chunk[2048];
+                                    double totalExpected = MAX(1.0, ((double)durNs / 1e9) * 8000.0);
+                                    uint64_t sampleIdx = 0;
+                                    for (;;) {
+                                        UInt32 outFrames = 2048;
+                                        AudioBufferList abl = { .mNumberBuffers = 1, .mBuffers = {{ .mNumberChannels = 1, .mDataByteSize = sizeof(chunk), .mData = chunk }} };
+                                        OSStatus st = AudioConverterFillComplexBuffer(conv, AudioDecInputProc, &df, &outFrames, &abl, NULL);
+                                        for (UInt32 i = 0; i < outFrames; i++) {
+                                            int bin = (int)((double)(sampleIdx++) * (double)kBins / totalExpected);
+                                            if (bin < 0) bin = 0;
+                                            if (bin >= kBins) bin = kBins - 1;
+                                            double v = chunk[i];
+                                            sumSq[bin] += v * v;
+                                            counts[bin]++;
+                                        }
+                                        if (st != noErr || outFrames == 0) break;
+                                    }
+                                    ok = (sampleIdx > 64);
+                                }
+                                free(pkts);
+                                free(sc);
+                                AudioConverterDispose(conv);
+                            }
+                        }
+                        if (fmt) CFRelease(fmt);
+                        redroom_media_drop(h);
+                    }
+                    munmap((void *)bytes, flen);
+                    close(fd);
+                }
+            }
+
+            if (!ok) return;
+            float peaks[kBins];
+            float sorted[kBins];
+            for (int i = 0; i < kBins; i++) {
+                float rms = counts[i] ? (float)sqrt(sumSq[i] / (double)counts[i]) : 0.0f;
+                peaks[i] = rms;
+                sorted[i] = rms;
+            }
+            for (int i = 0; i < kBins - 1; i++) {
+                for (int j = i + 1; j < kBins; j++) {
+                    if (sorted[j] < sorted[i]) { float t = sorted[i]; sorted[i] = sorted[j]; sorted[j] = t; }
+                }
+            }
+            float norm = MAX(0.01f, sorted[(int)(kBins * 0.96)]);
+            for (int i = 0; i < kBins; i++) {
+                float v = powf(MIN(1.0f, peaks[i] / norm), 0.72f);
+                peaks[i] = MAX(0.08f, MIN(1.0f, v));
+            }
+            NSData *data = [NSData dataWithBytes:peaks length:sizeof(peaks)];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(data); });
+        }
+    });
+}
+
+static NSString *FormatAudioAssetMeta(NSString *path, AVAsset *asset) {
+    NSString *ext = path.pathExtension.uppercaseString;
+    if (!asset) return ext;
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    CMAudioFormatDescriptionRef fmt = track.formatDescriptions.count
+        ? (__bridge CMAudioFormatDescriptionRef)track.formatDescriptions.firstObject : NULL;
+    const AudioStreamBasicDescription *asbd = fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : NULL;
+    if (!asbd) return ext;
+
+    NSString *codec = ext;
+    BOOL lossless = NO;
+    UInt32 bits = asbd->mBitsPerChannel;
+    if (asbd->mFormatID == kAudioFormatFLAC) { codec = LPS("FLAC"); lossless = YES; }
+    else if (asbd->mFormatID == kAudioFormatAppleLossless) { codec = LPS("ALAC"); lossless = YES; }
+    else if (asbd->mFormatID == kAudioFormatLinearPCM) { codec = ext.length ? ext : LPS("PCM"); lossless = YES; }
+    else if (asbd->mFormatID == kAudioFormatMPEG4AAC) { codec = LPS("AAC"); }
+    else if (asbd->mFormatID == kAudioFormatMPEGLayer3) { codec = LPS("MP3"); }
+    if (lossless && !bits) {
+        if (asbd->mFormatFlags == kAppleLosslessFormatFlag_16BitSourceData) bits = 16;
+        else if (asbd->mFormatFlags == kAppleLosslessFormatFlag_20BitSourceData) bits = 20;
+        else if (asbd->mFormatFlags == kAppleLosslessFormatFlag_24BitSourceData) bits = 24;
+        else if (asbd->mFormatFlags == kAppleLosslessFormatFlag_32BitSourceData) bits = 32;
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (codec.length) [parts addObject:codec];
+    if (bits >= 8) [parts addObject:LPFmt("%u-bit", bits)];
+    if (asbd->mSampleRate > 0) [parts addObject:LPFmt("%.1f kHz", asbd->mSampleRate / 1000.0)];
+    if (asbd->mChannelsPerFrame > 0) [parts addObject:LPFmt("%uch", asbd->mChannelsPerFrame)];
+    if (lossless) [parts addObject:LPS("Lossless")];
+    return [parts componentsJoinedByString:LPS("  ·  ")];
+}
+
 // Custom full-width video timeline scrubber with crimson progress, A-B range highlight,
-// chapter ticks, instant click-anywhere seek, hover preview callbacks, and inline Trim handles.
+// chapter ticks, audio waveform mode, instant click-anywhere seek, hover preview callbacks, and inline Trim handles.
 typedef NS_ENUM(NSInteger, LPScrubDragKind) {
     LPScrubDragNone = 0,
     LPScrubDragPlayhead,
@@ -4741,6 +5033,7 @@ LP_DIRECT_MEMBERS
 @property (nonatomic) double abStart;
 @property (nonatomic) double abEnd;
 @property (nonatomic) NSArray<LPChapter *> *chapters;
+@property (nonatomic) NSData *waveform;
 @property (nonatomic) BOOL trimMode;
 @property (nonatomic) double trimStart;
 @property (nonatomic) double trimEnd;
@@ -4758,11 +5051,13 @@ LP_DIRECT_MEMBERS
     BOOL _hovering;
     CGFloat _hoverX;
     LPScrubDragKind _dragKind;
+    NSInteger _lastHapticChapter;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         _abStart = -1.0; _abEnd = -1.0;
+        _lastHapticChapter = -1;
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
                     NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
@@ -4793,6 +5088,34 @@ LP_DIRECT_MEMBERS
     NSRect b = self.bounds;
     CGFloat ins = [self trackInset];
     CGFloat tw = MAX(1.0, b.size.width - ins * 2.0);
+
+    // Real audio RMS waveform mode
+    if (_waveform.length >= 16 && !_trimMode && _duration > 0) {
+        NSUInteger n = _waveform.length / sizeof(float);
+        const float *peaks = (const float *)_waveform.bytes;
+        CGFloat px = [self xForTime:_currentTime];
+        CGFloat hx = _hovering ? MAX(ins, MIN(ins + tw, _hoverX)) : -1.0;
+        CGFloat step = tw / (CGFloat)n;
+        CGFloat bw = MAX(1.5, step - 1.2);
+        CGFloat maxH = MAX(6.0, b.size.height - 4.0);
+        CGFloat midY = NSMidY(b);
+        NSColor *playedCol = [NSColor colorWithRed:1.0 green:0.28 blue:0.36 alpha:0.96];
+        NSColor *hoverCol  = [NSColor colorWithWhite:1 alpha:0.48];
+        NSColor *idleCol   = [NSColor colorWithWhite:1 alpha:0.24];
+        for (NSUInteger i = 0; i < n; i++) {
+            CGFloat bx = ins + (CGFloat)i * step;
+            CGFloat bh = MAX(3.0, (CGFloat)peaks[i] * maxH);
+            NSRect r = NSMakeRect(bx, midY - bh * 0.5, bw, bh);
+            if (bx + bw * 0.5 <= px) [playedCol setFill];
+            else if (_hovering && bx <= hx) [hoverCol setFill];
+            else [idleCol setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:bw * 0.5 yRadius:bw * 0.5] fill];
+        }
+        [NSColor.whiteColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(px - 1.0, 2.0, 2.0, b.size.height - 4.0) xRadius:1.0 yRadius:1.0] fill];
+        return;
+    }
+
     CGFloat th = (_hovering || _dragKind != LPScrubDragNone || _trimMode) ? 6.5 : 4.0;
     CGFloat ty = floor((b.size.height - th) / 2.0);
     NSRect trackRect = NSMakeRect(ins, ty, tw, th);
@@ -4890,6 +5213,7 @@ LP_DIRECT_MEMBERS
 
 - (void)mouseDown:(NSEvent *)event {
     if (_duration <= 0) return;
+    _lastHapticChapter = -1;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     if (_trimMode) {
         CGFloat lx = [self xForTime:_trimStart];
@@ -4914,6 +5238,7 @@ LP_DIRECT_MEMBERS
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     LPScrubDragKind kind = _dragKind;
     _dragKind = LPScrubDragNone;
+    _lastHapticChapter = -1;
     if (kind == LPScrubDragPlayhead && _onSeek) _onSeek([self timeForX:pt.x], NO);
     if (!_hovering && _onHover) _onHover(0, 0, NO);
     self.needsDisplay = YES;
@@ -4931,6 +5256,16 @@ LP_DIRECT_MEMBERS
         _currentTime = _trimEnd;
         if (_onTrimChange) _onTrimChange(_trimStart, _trimEnd, _trimEnd);
     } else {
+        if (dragging && _chapters.count && _duration > 0) {
+            NSInteger hit = -1;
+            for (NSUInteger i = 0; i < _chapters.count; i++) {
+                double cs = _chapters[i].startSec;
+                if (cs <= 0.1 || cs >= _duration - 0.1) continue;
+                if (fabs(x - [self xForTime:cs]) <= 4.0) { hit = (NSInteger)i; break; }
+            }
+            if (hit >= 0 && hit != _lastHapticChapter) LPHaptic(NSHapticFeedbackPatternAlignment);
+            _lastHapticChapter = hit;
+        }
         _currentTime = t;
         if (_onSeek) _onSeek(t, dragging);
     }
@@ -4939,7 +5274,7 @@ LP_DIRECT_MEMBERS
 }
 @end
 
-// Custom 0%-200% volume bar with crimson boost segment above 100% and gentle magnetic snap at 100%.
+// Custom 0%-200% volume bar with crimson boost segment above 100% and magnetic haptic snap at 100%.
 LP_DIRECT_MEMBERS
 @interface LPVolumeBar : NSView
 @property (nonatomic) float value; // 0.0 .. 2.0
@@ -4950,6 +5285,7 @@ LP_DIRECT_MEMBERS
 @implementation LPVolumeBar {
     BOOL _hovering;
     BOOL _dragging;
+    BOOL _snapped100;
 }
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -4991,16 +5327,24 @@ LP_DIRECT_MEMBERS
 - (void)applyX:(CGFloat)x {
     CGFloat ins = 6.0, tw = MAX(1.0, self.bounds.size.width - ins * 2.0);
     float v = (float)(MAX(0.0, MIN(1.0, (x - ins) / tw)) * 2.0);
-    if (fabsf(v - 1.0f) < 0.045f) v = 1.0f; // clean snap back to 100%
+    if (fabsf(v - 1.0f) < 0.045f) {
+        v = 1.0f; // clean snap back to 100%
+        if (!_snapped100) {
+            _snapped100 = YES;
+            LPHaptic(NSHapticFeedbackPatternAlignment);
+        }
+    } else {
+        _snapped100 = NO;
+    }
     _value = v;
     self.needsDisplay = YES;
     if (_onChange) _onChange(v);
 }
 - (void)mouseEntered:(NSEvent *)e { _hovering = YES; self.needsDisplay = YES; }
 - (void)mouseExited:(NSEvent *)e  { _hovering = NO;  self.needsDisplay = YES; }
-- (void)mouseDown:(NSEvent *)e    { _dragging = YES; [self applyX:[self convertPoint:e.locationInWindow fromView:nil].x]; }
+- (void)mouseDown:(NSEvent *)e    { _dragging = YES; _snapped100 = NO; [self applyX:[self convertPoint:e.locationInWindow fromView:nil].x]; }
 - (void)mouseDragged:(NSEvent *)e { [self applyX:[self convertPoint:e.locationInWindow fromView:nil].x]; }
-- (void)mouseUp:(NSEvent *)e      { _dragging = NO;  self.needsDisplay = YES; }
+- (void)mouseUp:(NSEvent *)e      { _dragging = NO; _snapped100 = NO; self.needsDisplay = YES; }
 @end
 
 // Floating hover-preview thumbnail + timestamp + chapter card above the scrubber.
@@ -5176,6 +5520,9 @@ LP_DIRECT_MEMBERS
 - (LPHost *)ownerHost;
 - (void)updateZoomToolbarLabel;
 - (void)setZoomLevel:(CGFloat)newZoom anchor:(NSPoint)anchor announce:(BOOL)announce;
+- (void)showResumePillAtSeconds:(double)sec;
+- (void)hideResumePill;
+- (void)dismissFrameTextOverlay;
 @end
 
 @implementation LPVideoHostView {
@@ -5252,9 +5599,20 @@ LP_DIRECT_MEMBERS
     NSInteger _sleepAssertionKind; // 0=none, 1=display, 2=system (AirPlay)
 
     NSView *_videoSurface;
+    NSImageView *_ambientBg;
     NSView *_audioCard;
     NSImageView *_artView;
     NSTextField *_audioTitle, *_audioSub, *_audioMeta;
+    NSVisualEffectView *_resumePill;
+    NSTextField *_resumeLbl;
+    NSButton *_resumeStartOverBtn;
+    NSTimer *_resumeTimer;
+    NSVisualEffectView *_frameTextOverlay;
+    NSTextField *_frameTextHdr;
+    NSButton *_frameTextCopyBtn;
+    NSButton *_frameTextCloseBtn;
+    NSScrollView *_frameTextScroll;
+    NSTextView *_frameTextView;
     NSView *_airplayCard;
     NSImageView *_airplayIcon;
     NSTextField *_airplayTitle, *_airplayStatus;
@@ -5324,6 +5682,10 @@ LP_DIRECT_MEMBERS
         [cc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
             LPVideoHostView *v = activeMediaHost;
             if (!v || !v.playingVideo) return MPRemoteCommandHandlerStatusNoSuchContent;
+            if (v.isAudioOnly && [v currentSeconds] > 3.0) {
+                [v seekTo:0];
+                return MPRemoteCommandHandlerStatusSuccess;
+            }
             LPEvent(LPS("previous"), @"", 0);
             return MPRemoteCommandHandlerStatusSuccess;
         }];
@@ -5414,6 +5776,13 @@ LP_DIRECT_MEMBERS
         _videoSurface.layer.masksToBounds = YES;
         _videoSurface.layer.backgroundColor = NSColor.blackColor.CGColor;
         [self addSubview:_videoSurface];
+
+        // Subtle blurred ambient album-art backdrop behind audio player
+        _ambientBg = [[NSImageView alloc] initWithFrame:self.bounds];
+        _ambientBg.imageScaling = NSImageScaleAxesIndependently;
+        _ambientBg.alphaValue = 0.0;
+        _ambientBg.hidden = YES;
+        [self addSubview:_ambientBg];
 
         // Audio album-art card
         _audioCard = [NSView new];
@@ -5510,6 +5879,70 @@ LP_DIRECT_MEMBERS
         _centerBadgeLabel.alignment = NSTextAlignmentCenter;
         [_centerBadge addSubview:_centerBadgeLabel];
         [self addSubview:_centerBadge];
+
+        // Clickable "Resumed at MM:SS · Start Over" frosted pill
+        _resumePill = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        _resumePill.material = NSVisualEffectMaterialHUDWindow;
+        _resumePill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _resumePill.state = NSVisualEffectStateActive;
+        _resumePill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        _resumePill.wantsLayer = YES;
+        _resumePill.layer.cornerRadius = 15;
+        _resumePill.layer.masksToBounds = YES;
+        _resumePill.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+        _resumePill.layer.borderWidth = 1;
+        _resumePill.alphaValue = 0;
+        _resumePill.hidden = YES;
+        _resumeLbl = [NSTextField labelWithString:@""];
+        _resumeLbl.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+        _resumeLbl.textColor = [NSColor colorWithWhite:1 alpha:0.90];
+        [_resumePill addSubview:_resumeLbl];
+        _resumeStartOverBtn = [NSButton buttonWithTitle:LPS("Start Over") target:self action:@selector(hitStartOver:)];
+        _resumeStartOverBtn.bordered = NO;
+        _resumeStartOverBtn.refusesFirstResponder = YES;
+        _resumeStartOverBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+        _resumeStartOverBtn.contentTintColor = [NSColor colorWithRed:1.0 green:0.38 blue:0.42 alpha:1.0];
+        [_resumePill addSubview:_resumeStartOverBtn];
+        [self addSubview:_resumePill];
+
+        // Interactive Live Text overlay for paused video frames
+        _frameTextOverlay = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        _frameTextOverlay.material = NSVisualEffectMaterialHUDWindow;
+        _frameTextOverlay.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _frameTextOverlay.state = NSVisualEffectStateActive;
+        _frameTextOverlay.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        _frameTextOverlay.wantsLayer = YES;
+        _frameTextOverlay.layer.cornerRadius = 16;
+        _frameTextOverlay.layer.masksToBounds = YES;
+        _frameTextOverlay.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        _frameTextOverlay.layer.borderWidth = 1;
+        _frameTextOverlay.hidden = YES;
+        _frameTextHdr = [NSTextField labelWithString:LPS("Text in Frame")];
+        _frameTextHdr.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        _frameTextHdr.textColor = NSColor.whiteColor;
+        [_frameTextOverlay addSubview:_frameTextHdr];
+        _frameTextCopyBtn = [NSButton buttonWithTitle:LPS("Copy All") target:self action:@selector(hitCopyAllFrameText:)];
+        _frameTextCopyBtn.controlSize = NSControlSizeSmall;
+        _frameTextCopyBtn.bezelColor = NSColor.controlAccentColor;
+        [_frameTextOverlay addSubview:_frameTextCopyBtn];
+        _frameTextCloseBtn = [NSButton buttonWithImage:LPSymbol(LPS("xmark")) target:self action:@selector(hitCloseFrameText:)];
+        _frameTextCloseBtn.bordered = NO;
+        _frameTextCloseBtn.contentTintColor = [NSColor colorWithWhite:1 alpha:0.75];
+        [_frameTextOverlay addSubview:_frameTextCloseBtn];
+        _frameTextScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        _frameTextScroll.drawsBackground = NO;
+        _frameTextScroll.hasVerticalScroller = YES;
+        _frameTextView = [[NSTextView alloc] initWithFrame:NSZeroRect];
+        _frameTextView.editable = NO;
+        _frameTextView.selectable = YES;
+        _frameTextView.drawsBackground = NO;
+        _frameTextView.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+        _frameTextView.textColor = NSColor.whiteColor;
+        _frameTextView.textContainerInset = NSMakeSize(8, 8);
+        _frameTextView.autoresizingMask = NSViewWidthSizable;
+        _frameTextScroll.documentView = _frameTextView;
+        [_frameTextOverlay addSubview:_frameTextScroll];
+        [self addSubview:_frameTextOverlay];
 
         // Floating hover preview card above scrubber
         _previewCard = [[LPScrubPreviewView alloc] initWithFrame:NSMakeRect(0, 0, 172, 116)];
@@ -5790,8 +6223,10 @@ LP_DIRECT_MEMBERS
 
 - (void)setZoomLevel:(CGFloat)newZoom anchor:(NSPoint)anchor announce:(BOOL)announce {
     if (_audioOnly || !self.playingVideo) return;
+    CGFloat prevZoom = _zoom;
     CGFloat clamped = MAX(1.0, MIN(8.0, newZoom));
     if (clamped <= 1.005) {
+        if (prevZoom > 1.005) LPHaptic(NSHapticFeedbackPatternAlignment);
         _zoom = 1.0;
         _panX = 0;
         _panY = 0;
@@ -5810,6 +6245,113 @@ LP_DIRECT_MEMBERS
         NSString *badge = (_zoom <= 1.005) ? @"Fit" : [NSString stringWithFormat:@"%.0f%%", _zoom * 100.0];
         [self flashCenterBadge:badge persistent:NO];
     }
+}
+
+- (void)setCinemaChromeVisible:(BOOL)visible {
+    if (_compactMode || !self.window) return;
+    BOOL effective = visible || _audioOnly || _trimMode || !_airplayCard.hidden || !_frameTextOverlay.hidden;
+    LPSetWindowCinemaChrome(self.window, effective);
+}
+
+- (void)showResumePillAtSeconds:(double)sec {
+    [_resumeTimer invalidate];
+    _resumeTimer = nil;
+    if (_compactMode || sec < 5.0) return;
+    _resumeLbl.stringValue = [LPS("Resumed at ") stringByAppendingString:LPFormatDuration(sec)];
+    _resumePill.hidden = NO;
+    self.needsLayout = YES;
+    [self layoutSubtreeIfNeeded];
+    _resumePill.alphaValue = 0.0;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.16;
+        self->_resumePill.animator.alphaValue = 1.0;
+    } completionHandler:nil];
+    __weak LPVideoHostView *weakSelf = self;
+    _resumeTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 repeats:NO block:^(NSTimer *t) {
+        [weakSelf hideResumePill];
+    }];
+}
+
+- (void)hideResumePill {
+    [_resumeTimer invalidate];
+    _resumeTimer = nil;
+    if (_resumePill.hidden) return;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.18;
+        self->_resumePill.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        if (self->_resumePill.alphaValue < 0.02) self->_resumePill.hidden = YES;
+    }];
+}
+
+- (void)hitStartOver:(id)sender {
+    [self hideResumePill];
+    LPHaptic(NSHapticFeedbackPatternAlignment);
+    if (_path.length) SaveResumePosition(_path, 0, [self durationSeconds]);
+    [self seekTo:0];
+    [self flashCenterBadge:LPS("0:00 · Started Over") persistent:NO];
+}
+
+- (void)dismissFrameTextOverlay {
+    if (_frameTextOverlay.hidden) return;
+    _frameTextOverlay.hidden = YES;
+    _frameTextView.string = @"";
+}
+
+- (void)hitCloseFrameText:(id)sender { [self dismissFrameTextOverlay]; }
+
+- (void)hitCopyAllFrameText:(id)sender {
+    NSString *s = _frameTextView.string;
+    if (!s.length) return;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb setString:s forType:NSPasteboardTypeString];
+    LPHaptic(NSHapticFeedbackPatternGeneric);
+    LPToastCOnHost([self ownerHost], "Copied frame text");
+    [self dismissFrameTextOverlay];
+}
+
+- (void)toggleLiveTextOnPausedFrame {
+    if (_audioOnly || !self.playingVideo) return;
+    if (!_frameTextOverlay.hidden) { [self dismissFrameTextOverlay]; return; }
+    if ([self isCurrentlyPlaying]) [self setPlaybackPlaying:NO];
+    [self setCinemaChromeVisible:YES];
+    CGImageRef cg = [self copyCurrentFrameImage];
+    if (!cg) {
+        LPToastCOnHost([self ownerHost], "Couldn’t capture video frame");
+        return;
+    }
+    LPToastCOnHost([self ownerHost], "Scanning text in frame…");
+    uint64_t gen = _openGen;
+    __weak LPVideoHostView *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
+        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.usesLanguageCorrection = YES;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+        [handler performRequests:@[req] error:nil];
+        CGImageRelease(cg);
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (VNRecognizedTextObservation *obs in req.results) {
+            NSString *txt = [obs topCandidates:1].firstObject.string;
+            if (txt.length) [lines addObject:txt];
+        }
+        NSString *joined = [lines componentsJoinedByString:@"\n"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPVideoHostView *s = weakSelf;
+            if (!s || s->_openGen != gen || !s.playingVideo) return;
+            if (!joined.length) {
+                LPToastCOnHost([s ownerHost], "No text found in frame");
+                return;
+            }
+            s->_frameTextView.string = joined;
+            s->_frameTextOverlay.hidden = NO;
+            s.needsLayout = YES;
+            [s layoutSubtreeIfNeeded];
+            [s.window makeFirstResponder:s->_frameTextView];
+            LPHaptic(NSHapticFeedbackPatternGeneric);
+        });
+    });
 }
 
 - (void)adjustZoom:(NSString *)command amount:(double)amount {
@@ -5847,6 +6389,7 @@ LP_DIRECT_MEMBERS
 
 - (void)setPlaybackPlaying:(BOOL)playing {
     if (!self.playingVideo) return;
+    if (playing) [self dismissFrameTextOverlay];
     _wantsPlay = playing;
     if (playing) {
         if (_engine) [_engine play];
@@ -5919,7 +6462,28 @@ LP_DIRECT_MEMBERS
     [super layout];
     NSRect b = self.bounds;
     _videoSurface.frame = b;
+    _ambientBg.frame = b;
     [self applyLayerTransform];
+
+    if (!_resumePill.hidden) {
+        CGFloat topInset = self.safeAreaInsets.top;
+        NSSize ls = _resumeLbl.fittingSize;
+        NSSize bs = _resumeStartOverBtn.fittingSize;
+        CGFloat pw = ls.width + bs.width + 38, ph = 30;
+        _resumePill.frame = NSMakeRect(floor(NSMidX(b) - pw / 2), NSMaxY(b) - topInset - ph - 14, pw, ph);
+        _resumeLbl.frame = NSMakeRect(14, floor((ph - ls.height) / 2), ls.width + 2, ls.height);
+        _resumeStartOverBtn.frame = NSMakeRect(14 + ls.width + 12, floor((ph - bs.height) / 2), bs.width + 4, bs.height);
+    }
+
+    if (!_frameTextOverlay.hidden) {
+        CGFloat ow = MIN(520, MAX(300, b.size.width - 80));
+        CGFloat oh = MIN(320, MAX(170, b.size.height - 200));
+        _frameTextOverlay.frame = NSMakeRect(floor(NSMidX(b) - ow / 2), floor(NSMidY(b) - oh / 2 + 20), ow, oh);
+        _frameTextHdr.frame = NSMakeRect(16, oh - 34, ow - 140, 20);
+        _frameTextCopyBtn.frame = NSMakeRect(ow - 114, oh - 36, 74, 24);
+        _frameTextCloseBtn.frame = NSMakeRect(ow - 34, oh - 35, 22, 22);
+        _frameTextScroll.frame = NSMakeRect(10, 12, ow - 20, oh - 54);
+    }
 
     if (!_audioCard.hidden) {
         CGFloat cw = MIN(420, b.size.width - 40), ch = 340;
@@ -6212,11 +6776,47 @@ LP_DIRECT_MEMBERS
             else if ([it.commonKey isEqualToString:AVMetadataCommonKeyArtwork] && it.dataValue.length) art = [[NSImage alloc] initWithData:it.dataValue];
         }
     }
+    if (!art) art = ExtractFLACCoverArt(path);
     _artView.image = art ?: RenderAudioGlyphImage(path.pathExtension);
     _audioTitle.stringValue = title;
     if (artist.length && album.length) _audioSub.stringValue = [NSString stringWithFormat:@"%@  ·  %@", artist, album];
     else _audioSub.stringValue = artist.length ? artist : (album.length ? album : LPS("Audio"));
-    _audioMeta.stringValue = _engine.audioSummary ?: path.pathExtension.uppercaseString;
+    _audioMeta.stringValue = _engine.audioSummary ?: FormatAudioAssetMeta(path, asset);
+
+    if (art) {
+        uint64_t gen = _openGen;
+        __weak LPVideoHostView *weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSImage *bg = RenderAmbientArtworkBackdrop(art);
+            if (!bg) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LPVideoHostView *s = weakSelf;
+                if (!s || s->_openGen != gen || !s->_audioOnly) return;
+                s->_ambientBg.image = bg;
+                s->_ambientBg.hidden = NO;
+                s->_ambientBg.alphaValue = 0.0;
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                    ctx.duration = 0.35;
+                    s->_ambientBg.animator.alphaValue = 0.34;
+                } completionHandler:nil];
+            });
+        });
+    } else {
+        _ambientBg.image = nil;
+        _ambientBg.hidden = YES;
+    }
+
+    if (!_compactMode && !LPIsStreamURL(path)) {
+        uint64_t gen = _openGen;
+        BOOL demux = LPIsDemuxedPath(path);
+        __weak LPVideoHostView *weakSelf = self;
+        ComputeAudioWaveformAsync(path, demux, ^(NSData *peaks) {
+            LPVideoHostView *s = weakSelf;
+            if (!s || s->_openGen != gen || !s->_audioOnly) return;
+            s->_scrubber.waveform = peaks;
+            s->_scrubber.needsDisplay = YES;
+        });
+    }
     self.needsLayout = YES;
 }
 
@@ -6771,6 +7371,13 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     [_hold2xTimer invalidate]; _hold2xTimer = nil;
     [_badgeTimer invalidate]; _badgeTimer = nil;
     [_subSyncTimer invalidate]; _subSyncTimer = nil;
+    [_resumeTimer invalidate]; _resumeTimer = nil;
+    _resumePill.hidden = YES;
+    [self dismissFrameTextOverlay];
+    [self setCinemaChromeVisible:YES];
+    _ambientBg.image = nil;
+    _ambientBg.hidden = YES;
+    _scrubber.waveform = nil;
     [_avPreviewGen cancelAllCGImageGeneration]; _avPreviewGen = nil;
     [_mkvPreviewGen invalidate]; _mkvPreviewGen = nil;
     if (_engine) { [_engine close]; [_engine.displayLayer removeFromSuperlayer]; _engine = nil; }
@@ -6880,9 +7487,15 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     _audioOnly = LPIsAudioPath(path);
     _chapters = @[];
     _scrubber.chapters = @[];
+    _scrubber.waveform = nil;
     _scrubber.abStart = -1.0; _scrubber.abEnd = -1.0;
     _scrubber.trimMode = NO;
     _trimMode = NO;
+    [self hideResumePill];
+    [self dismissFrameTextOverlay];
+    [self setCinemaChromeVisible:YES];
+    _ambientBg.image = nil;
+    _ambientBg.hidden = YES;
     _externalSubs = nil;
     _externalSubName = nil;
     _externalSubLang = nil;
@@ -6961,7 +7574,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
             _routePicker.player = nil;
             if (resumeSec > 5.0 && _engine.duration > 60.0 && resumeSec < _engine.duration * 0.95) {
                 [_engine seekToSeconds:resumeSec];
-                LPToast([LPS("Resumed at ") stringByAppendingString:LPFormatDuration(resumeSec)]);
+                [self showResumePillAtSeconds:resumeSec];
             }
             [_engine play];
             [self setSleepPrevented:YES];
@@ -7020,7 +7633,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
             if (resumeSec > 5.0 && isfinite(dur) && dur > 60.0 && resumeSec < dur * 0.95) {
                 [s->_avPlayer seekToTime:CMTimeMakeWithSeconds(resumeSec, 600)
                          toleranceBefore:CMTimeMake(1, 2) toleranceAfter:CMTimeMake(1, 2)];
-                LPToast([LPS("Resumed at ") stringByAppendingString:LPFormatDuration(resumeSec)]);
+                [s showResumePillAtSeconds:resumeSec];
             }
             s->_wantsPlay = YES;
             [s->_avPlayer play];
@@ -7065,7 +7678,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     if (!_compactMode && _path.length) SaveResumePosition(_path, 0, [self durationSeconds]);
     [self setSleepPrevented:NO];
     [self syncNowPlayingInfo];
-    if (!_compactMode && [NSUserDefaults.standardUserDefaults boolForKey:LPS("autoPlayNext")]) {
+    if (!_compactMode && (_audioOnly || [NSUserDefaults.standardUserDefaults boolForKey:LPS("autoPlayNext")])) {
         LPHost *owner = [self ownerHost];
         if (owner) [owner dispatch:LPS("next") value:@"" number:0];
     }
@@ -7110,6 +7723,13 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     [_hold2xTimer invalidate]; _hold2xTimer = nil;
     [_badgeTimer invalidate]; _badgeTimer = nil;
     [_subSyncTimer invalidate]; _subSyncTimer = nil;
+    [_resumeTimer invalidate]; _resumeTimer = nil;
+    _resumePill.hidden = YES;
+    [self dismissFrameTextOverlay];
+    [self setCinemaChromeVisible:YES];
+    _ambientBg.image = nil;
+    _ambientBg.hidden = YES;
+    _scrubber.waveform = nil;
     _holding2x = NO;
     _panDragging = NO; _panMoved = NO;
     _zoom = 1.0; _panX = 0; _panY = 0;
@@ -7255,6 +7875,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         if (_engine) [_engine pause]; else [_avPlayer pause];
         if (_path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
     } else {
+        [self dismissFrameTextOverlay];
         _wantsPlay = YES;
         _tvStallSince = 0;
         _tvRecoveryAttempts = 0;
@@ -7281,6 +7902,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 }
 
 - (void)seekTo:(double)seconds tolerant:(BOOL)tolerant {
+    [self dismissFrameTextOverlay];
     double dur = [self durationSeconds];
     double target = dur > 0 ? MAX(0, MIN(dur, seconds)) : MAX(0, seconds);
     if (_engine) [_engine seekToSeconds:target];
@@ -7894,16 +8516,17 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 - (void)scheduleHudHideAfter:(NSTimeInterval)delay {
     [_hideHudTimer invalidate];
     _hideHudTimer = nil;
-    if (_audioOnly || _trimMode || _cursorInHud || _scrubber.dragging) return;
+    if (_audioOnly || _trimMode || _cursorInHud || _scrubber.dragging || !_frameTextOverlay.hidden) return;
     __weak LPVideoHostView *weakSelf = self;
     _hideHudTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *t) {
         LPVideoHostView *s = weakSelf;
-        if (!s || s->_audioOnly || s->_trimMode || s->_cursorInHud || s->_scrubber.dragging) return;
+        if (!s || s->_audioOnly || s->_trimMode || s->_cursorInHud || s->_scrubber.dragging || !s->_frameTextOverlay.hidden) return;
         if (!s->_compactMode && ![s isCurrentlyPlaying] && s->_cursorInView) return;
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.14;
             s->_hud.animator.alphaValue = 0.0;
         } completionHandler:nil];
+        [s setCinemaChromeVisible:NO];
         s->_previewCard.hidden = YES;
         if (!s->_subLabel.hidden) s.needsLayout = YES;
         if (!s->_compactMode && s.window && (s.window.styleMask & NSWindowStyleMaskFullScreen) && NSApp.isActive) {
@@ -7913,6 +8536,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 }
 
 - (void)showHudTemporarily {
+    [self setCinemaChromeVisible:YES];
     if (_hud.alphaValue < 0.99) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.09;
@@ -8081,7 +8705,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
     unsigned short kc = event.keyCode;
 
-    // Inline Trim shortcuts: Esc cancels, Return saves. Esc also resets video zoom first.
+    // Inline Trim shortcuts: Esc cancels, Return saves. Esc also closes Live Text overlay or resets video zoom first.
+    if (!_frameTextOverlay.hidden && !flags && kc == 53) { [self dismissFrameTextOverlay]; return YES; }
     if (_trimMode && !flags) {
         if (kc == 53) { [self cancelTrim:nil]; return YES; }
         if (kc == 36 || kc == 76) { [self saveTrim:nil]; return YES; }
@@ -8229,8 +8854,12 @@ void LPGrabVideoFrame(LPHost *target, NSString *path) {
                 ok = CGImageDestinationFinalize(dest);
                 CFRelease(dest);
             }
-            LPToastOnHost(target, ok ? [LPS("Saved ") stringByAppendingString:panel.URL.lastPathComponent] : LPS("Couldn’t save frame"));
-            if (ok) [target dispatch:LPS("changed") value:@"" number:0];
+            if (ok) {
+                LPShowExportResultChip(target, panel.URL, [LPS("Saved ") stringByAppendingString:panel.URL.lastPathComponent]);
+                [target dispatch:LPS("changed") value:@"" number:0];
+            } else {
+                LPToastOnHost(target, LPS("Couldn’t save frame"));
+            }
         }
         CGImageRelease(cg);
     }];

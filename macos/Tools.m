@@ -3,6 +3,9 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 
+static NSString *FormatByteSize(uint64_t bytes);
+static uint64_t FileSizeOnDisk(NSString *path);
+
 static NSURL *UniqueOutURL(NSURL *dir, NSString *filename) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *candidate = [dir URLByAppendingPathComponent:filename];
@@ -238,6 +241,27 @@ static BOOL WriteCGImageToURL(CGImageRef cg, NSURL *dstURL, NSString *uti, doubl
 }
 
 #pragma mark - Vision OCR & Subject Cutout
+
+void LPPickScreenColor(LPHost *target) {
+    NSColorSampler *sampler = [NSColorSampler new];
+    [sampler showSamplerWithSelectionHandler:^(NSColor *selectedColor) {
+        if (!selectedColor) return;
+        NSColor *srgb = [selectedColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        if (!srgb) return;
+        int r = (int)llround(MAX(0.0, MIN(1.0, srgb.redComponent)) * 255.0);
+        int g = (int)llround(MAX(0.0, MIN(1.0, srgb.greenComponent)) * 255.0);
+        int b = (int)llround(MAX(0.0, MIN(1.0, srgb.blueComponent)) * 255.0);
+        NSString *hex = [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        [pb setString:hex forType:NSPasteboardTypeString];
+        LPHaptic(NSHapticFeedbackPatternGeneric);
+        LPRunOnHost(target ?: host, ^BOOL {
+            LPToastColor(srgb, [NSString stringWithFormat:@"%@  ·  rgb(%d, %d, %d)  ·  Copied", hex, r, g, b]);
+            return YES;
+        });
+    }];
+}
 
 void LPOcrImage(LPHost *target, NSString *path) {
     if (!path.length || LPIsVideoPath(path)) return;
@@ -806,8 +830,12 @@ LP_DIRECT_MEMBERS
         BOOL ok = NO;
         if (resp == NSModalResponseOK && panel.URL) {
             ok = WriteCGImageToURL(cropped, panel.URL, uti, 0.94, nil, NO);
-            LPToastOnHost(target, ok ? [@"Saved " stringByAppendingString:panel.URL.lastPathComponent] : LPS("Couldn’t save crop"));
-            if (ok) [target dispatch:@"changed" value:@"" number:0];
+            if (ok) {
+                [target dispatch:@"changed" value:@"" number:0];
+                LPShowExportResultChip(target, panel.URL, [@"Saved " stringByAppendingString:panel.URL.lastPathComponent]);
+            } else {
+                LPToastCOnHost(target, "Couldn’t save crop");
+            }
         }
         CGImageRelease(cropped);
         if (resp == NSModalResponseOK && self->_onFinish) self->_onFinish(ok);
@@ -1363,10 +1391,24 @@ static NSView *MakeTileControlPill(id target, NSInteger idx) {
     if (_dragMode == LPSplitDragNone) { [super mouseDragged:event]; return; }
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     NSRect b = self.bounds;
-    if ((_dragMode == LPSplitDragX || _dragMode == LPSplitDragBoth) && b.size.width > 100)
-        _splitX = MAX(0.18, MIN(0.82, pt.x / b.size.width));
-    if ((_dragMode == LPSplitDragY || _dragMode == LPSplitDragBoth) && b.size.height > 100)
-        _splitY = MAX(0.18, MIN(0.82, pt.y / b.size.height));
+    if ((_dragMode == LPSplitDragX || _dragMode == LPSplitDragBoth) && b.size.width > 100) {
+        CGFloat rawX = MAX(0.18, MIN(0.82, pt.x / b.size.width));
+        BOOL wasCenter = fabs(_splitX - 0.5) < 0.001;
+        if (fabs(rawX - 0.5) < 0.015) {
+            rawX = 0.5;
+            if (!wasCenter) LPHaptic(NSHapticFeedbackPatternAlignment);
+        }
+        _splitX = rawX;
+    }
+    if ((_dragMode == LPSplitDragY || _dragMode == LPSplitDragBoth) && b.size.height > 100) {
+        CGFloat rawY = MAX(0.18, MIN(0.82, pt.y / b.size.height));
+        BOOL wasCenter = fabs(_splitY - 0.5) < 0.001;
+        if (fabs(rawY - 0.5) < 0.015) {
+            rawY = 0.5;
+            if (!wasCenter) LPHaptic(NSHapticFeedbackPatternAlignment);
+        }
+        _splitY = rawY;
+    }
     self.needsLayout = YES;
 }
 
@@ -1670,8 +1712,12 @@ static NSString *MissingEncoderHint(NSString *uti) {
                   : [NSString stringWithFormat:@"Converting %lu items…", (unsigned long)items.count]);
 
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    LPSetDockProgress(0.05);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         __block atomic_int okCount = 0;
+        __block atomic_int doneCount = 0;
+        __block NSURL *singleOutURL = nil;
+        NSUInteger totalCount = MAX((NSUInteger)1, items.count);
         NSUInteger workers = MAX((NSUInteger)2, MIN((NSUInteger)8, NSProcessInfo.processInfo.activeProcessorCount));
         dispatch_semaphore_t sem = dispatch_semaphore_create((long)workers);
         dispatch_group_t grp = dispatch_group_create();
@@ -1698,21 +1744,33 @@ static NSString *MissingEncoderHint(NSString *uti) {
                                 ? [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"]]
                                 : [NSURL fileURLWithPath:p.stringByDeletingLastPathComponent]);
                             NSURL *dst = UniqueOutURL(dir, [NSString stringWithFormat:@"%@.%@", stem, ext]);
-                            if (WriteCGImageToURL(work, dst, uti, quality, props, strip))
+                            if (WriteCGImageToURL(work, dst, uti, quality, props, strip)) {
                                 atomic_fetch_add(&okCount, 1);
+                                if (items.count == 1) singleOutURL = dst;
+                            }
                             CGImageRelease(work);
                         }
                     }
+                    int done = atomic_fetch_add(&doneCount, 1) + 1;
+                    LPSetDockProgress((double)done / (double)totalCount);
                 }
                 dispatch_semaphore_signal(sem);
             });
         }
         dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        LPSetDockProgress(-1.0);
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         int n = atomic_load(&okCount);
-        LPToastAndChangeOnHostMain(target, n > 0
-            ? [NSString stringWithFormat:@"Converted %d %@ in %.1fs", n, n == 1 ? @"image" : @"images", elapsed]
-            : LPS("Couldn’t convert selected items"), n > 0);
+        if (n == 1 && singleOutURL) {
+            NSString *sum = [NSString stringWithFormat:@"%@ · %@ (%.1fs)",
+                             singleOutURL.lastPathComponent, FormatByteSize(FileSizeOnDisk(singleOutURL.path)), elapsed];
+            LPShowExportResultChip(target, singleOutURL, sum);
+            dispatch_async(dispatch_get_main_queue(), ^{ [target dispatch:@"changed" value:@"" number:0]; });
+        } else {
+            LPToastAndChangeOnHostMain(target, n > 0
+                ? [NSString stringWithFormat:@"Converted %d %@ in %.1fs", n, n == 1 ? @"image" : @"images", elapsed]
+                : LPS("Couldn’t convert selected items"), n > 0);
+        }
     });
 }
 
@@ -1752,10 +1810,17 @@ static NSString *MissingEncoderHint(NSString *uti) {
                 for (int i = 0; i < frames; i++) {
                     CGImageRef cg = [gen copyCGImageAtTime:CMTimeMakeWithSeconds((double)i / fps, 600) actualTime:NULL error:nil];
                     if (cg) { CGImageDestinationAddImage(dest, cg, (__bridge CFDictionaryRef)frameProps); CGImageRelease(cg); }
+                    LPSetDockProgress((double)(i + 1) / (double)MAX(1, frames));
                 }
                 BOOL ok = CGImageDestinationFinalize(dest);
                 CFRelease(dest);
-                LPToastAndChangeOnHostMain(target, ok ? [@"Exported " stringByAppendingString:dst.lastPathComponent] : LPS("Couldn’t export GIF"), ok);
+                LPSetDockProgress(-1.0);
+                if (ok) {
+                    LPShowExportResultChip(target, dst, [@"Exported " stringByAppendingString:dst.lastPathComponent]);
+                    dispatch_async(dispatch_get_main_queue(), ^{ [target dispatch:@"changed" value:@"" number:0]; });
+                } else {
+                    LPToastAndChangeOnHostMain(target, LPS("Couldn’t export GIF"), NO);
+                }
             }
         });
         return;
@@ -1770,9 +1835,16 @@ static NSString *MissingEncoderHint(NSString *uti) {
     exp.outputURL = dst;
     exp.outputFileType = ftype;
     LPToastCOnHost(target, "Exporting video…");
+    LPSetDockProgress(0.25);
     [exp exportAsynchronouslyWithCompletionHandler:^{
+        LPSetDockProgress(-1.0);
         BOOL ok = (exp.status == AVAssetExportSessionStatusCompleted);
-        LPToastAndChangeOnHostMain(target, ok ? [@"Exported " stringByAppendingString:dst.lastPathComponent] : LPS("Couldn’t export video"), ok);
+        if (ok) {
+            LPShowExportResultChip(target, dst, [@"Exported " stringByAppendingString:dst.lastPathComponent]);
+            dispatch_async(dispatch_get_main_queue(), ^{ [target dispatch:@"changed" value:@"" number:0]; });
+        } else {
+            LPToastAndChangeOnHostMain(target, LPS("Couldn’t export video"), NO);
+        }
     }];
 }
 @end
@@ -2644,11 +2716,15 @@ enum { kCmpMixFmtCount = (int)(sizeof(kCmpMixFmts) / sizeof(kCmpMixFmts[0])) };
         : [NSString stringWithFormat:@"Compressing %lu items under %@…", (unsigned long)items.count, FormatByteSize(targetBytes)]);
 
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    LPSetDockProgress(0.05);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         __block atomic_int okCount = 0;
+        __block atomic_int doneCount = 0;
         __block uint64_t totalSrc = 0;
         __block uint64_t totalDst = 0;
         __block NSString *singleOutName = nil;
+        __block NSURL *singleOutURL = nil;
+        NSUInteger totalWork = MAX((NSUInteger)1, items.count);
 
         BOOL muteAudio = (anyVid && !anyImg) ? optOn : NO;
         BOOL stripMeta = (!anyVid || anyImg) ? optOn : NO;
@@ -2683,9 +2759,11 @@ enum { kCmpMixFmtCount = (int)(sizeof(kCmpMixFmts) / sizeof(kCmpMixFmts[0])) };
                             [statLock lock];
                             totalSrc += FileSizeOnDisk(p);
                             totalDst += finalBytes;
-                            if (items.count == 1) singleOutName = dst.lastPathComponent;
+                            if (items.count == 1) { singleOutName = dst.lastPathComponent; singleOutURL = dst; }
                             [statLock unlock];
                         }
+                        int done = atomic_fetch_add(&doneCount, 1) + 1;
+                        LPSetDockProgress((double)done / (double)totalWork);
                     }
                     dispatch_semaphore_signal(sem);
                 });
@@ -2703,8 +2781,11 @@ enum { kCmpMixFmtCount = (int)(sizeof(kCmpMixFmts) / sizeof(kCmpMixFmts[0])) };
                     : [NSURL fileURLWithPath:p.stringByDeletingLastPathComponent]);
                 NSURL *dst = UniqueOutURL(dir, [NSString stringWithFormat:@"%@-%@.mp4", stem, tag]);
                 uint64_t finalBytes = 0;
+                double baseFrac = (double)(imgs.count + vi) / (double)totalWork;
+                double spanFrac = 1.0 / (double)totalWork;
                 void (^prog)(double) = ^(double frac) {
                     int pct = (int)llround(frac * 100.0);
+                    LPSetDockProgress(baseFrac + frac * spanFrac);
                     LPToastOnHostMain(target, vids.count == 1
                         ? [NSString stringWithFormat:@"Compressing video… %d%%", pct]
                         : [NSString stringWithFormat:@"Compressing video %lu/%lu… %d%%",
@@ -2714,22 +2795,28 @@ enum { kCmpMixFmtCount = (int)(sizeof(kCmpMixFmts) / sizeof(kCmpMixFmts[0])) };
                     atomic_fetch_add(&okCount, 1);
                     totalSrc += FileSizeOnDisk(p);
                     totalDst += finalBytes;
-                    if (items.count == 1) singleOutName = dst.lastPathComponent;
+                    if (items.count == 1) { singleOutName = dst.lastPathComponent; singleOutURL = dst; }
                 }
             }
         }
 
+        LPSetDockProgress(-1.0);
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         int n = atomic_load(&okCount);
         NSString *msg = nil;
         if (n > 0) {
             if (n == 1 && totalDst > 0) {
                 NSString *delta = (totalSrc > totalDst)
-                    ? [NSString stringWithFormat:@" (from %@, %d%% smaller)", FormatByteSize(totalSrc),
+                    ? [NSString stringWithFormat:@" (%d%% smaller)",
                        (int)llround((1.0 - (double)totalDst / (double)totalSrc) * 100.0)]
                     : @"";
-                msg = [NSString stringWithFormat:@"Saved %@ · %@%@ in %.1fs",
+                msg = [NSString stringWithFormat:@"%@ · %@%@ · %.1fs",
                        singleOutName ?: @"file", FormatByteSize(totalDst), delta, elapsed];
+                if (singleOutURL) {
+                    LPShowExportResultChip(target, singleOutURL, msg);
+                    dispatch_async(dispatch_get_main_queue(), ^{ [target dispatch:@"changed" value:@"" number:0]; });
+                    return;
+                }
             } else {
                 msg = [NSString stringWithFormat:@"Compressed %d items (%@ total) in %.1fs",
                        n, FormatByteSize(totalDst), elapsed];

@@ -8,6 +8,7 @@
 #include "Video.m"
 #include "Canvas.m"
 #include "Tools.m"
+#include "Updater.m"
 #include "Menus.m"
 #include "Window.m"
 #include "App.m"

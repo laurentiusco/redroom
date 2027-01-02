@@ -53,7 +53,7 @@ clang -arch arm64 -mmacosx-version-min=15.0 \
   -framework CoreServices -framework QuartzCore -framework UniformTypeIdentifiers -framework Vision \
   -framework Photos -framework CoreLocation -framework AVFoundation -framework AVKit -framework CoreMedia \
   -framework VideoToolbox -framework AudioToolbox -framework MediaToolbox -framework MediaPlayer -framework IOKit \
-  -framework MediaAccessibility -framework CoreAudio \
+  -framework MediaAccessibility -framework CoreAudio -framework Security \
   -o build/Redroom
 strip -x build/Redroom
 strip build/Redroom
@@ -95,7 +95,42 @@ if [[ "$NOTARIZE" -eq 1 ]]; then
   rm -f "$ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
   echo "Notarized and packaged $ZIP"
-  shasum -a 256 "$ZIP"
+  SHA256=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+  echo "$SHA256  $ZIP"
+  BUILD_NUM=$(plutil -extract CFBundleVersion raw Support/Info.plist)
+  MIN_OS=$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")
+  ZIP_LEN=$(stat -f %z "$ZIP")
+  PUB_DATE=$(LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S +0000")
+  if [[ -n "${RELEASE_NOTES_FILE:-}" && -f "${RELEASE_NOTES_FILE}" ]]; then
+    NOTES=$(cat "$RELEASE_NOTES_FILE")
+  else
+    NOTES="Redroom ${VERSION} for macOS (Apple Silicon)."
+  fi
+  APPCAST="build/appcast.xml"
+  cat > "$APPCAST" <<APPCAST_EOF
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Redroom</title>
+    <link>https://github.com/laurentiusco/redroom</link>
+    <description>Most recent updates to Redroom</description>
+    <language>en</language>
+    <item>
+      <title>Version ${VERSION}</title>
+      <pubDate>${PUB_DATE}</pubDate>
+      <sparkle:version>${BUILD_NUM}</sparkle:version>
+      <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>${MIN_OS}</sparkle:minimumSystemVersion>
+      <description><![CDATA[${NOTES}]]></description>
+      <enclosure url="https://github.com/laurentiusco/redroom/releases/download/v${VERSION}/Redroom-${VERSION}-macos-arm64.zip"
+                 length="${ZIP_LEN}"
+                 type="application/octet-stream"
+                 sparkle:sha256="${SHA256}" />
+    </item>
+  </channel>
+</rss>
+APPCAST_EOF
+  echo "Generated $APPCAST"
 fi
 
 if [[ "$INSTALL" -eq 1 ]]; then

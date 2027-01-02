@@ -388,7 +388,8 @@ static void CheckWindow(NSURL *folder) {
     if ([NSFileManager.defaultManager fileExistsAtPath:mkvURL.path]) {
         NSURL *remuxed = [mediaDir URLByAppendingPathComponent:@"clip.mp4"];
         LPRemuxToMP4(host, mkvURL.path);
-        WAIT_FOR([NSFileManager.defaultManager fileExistsAtPath:remuxed.path] && [host.pane.toast.stringValue hasPrefix:@"Remuxed "]);
+        WAIT_FOR([NSFileManager.defaultManager fileExistsAtPath:remuxed.path] && host.pane.exportChipVisible);
+        [host.pane dismissExportChip];
         AVURLAsset *mp4Asset = [AVURLAsset URLAssetWithURL:remuxed options:nil];
         CHECK(CMTimeGetSeconds(mp4Asset.duration) > 0.5 && [mp4Asset tracksWithMediaType:AVMediaTypeVideo].count == 1);
 
@@ -498,6 +499,44 @@ static void CheckWindow(NSURL *folder) {
           !menuHas(roMenu, @"moveTo") && !menuHas(roMenu, @"trash"));
     [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:roDir.path error:nil];
     [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0644} ofItemAtPath:roImg.path error:nil];
+
+    // v1.14.0 craft checks: document proxy icon, shortcut sheet, export result chip, Sparkle appcast parser.
+    LPOpen(@[first]);
+    WAIT_FOR([host.window.title isEqual:@"photo2.jpg"]);
+    CHECK(host.window.representedURL != nil && [host.window.representedURL.path isEqual:first.path.stringByStandardizingPath]);
+
+    CHECK(!host.pane.shortcutSheetVisible);
+    [host.pane toggleShortcutSheet];
+    CHECK(host.pane.shortcutSheetVisible);
+    [host.pane dismissShortcutSheet];
+    CHECK(!host.pane.shortcutSheetVisible);
+
+    [host.pane showExportChipForURL:first summary:@"photo2.jpg · 42 KB"];
+    [host.pane layoutSubtreeIfNeeded];
+    [host.pane dismissExportChip];
+
+    // Sparkle RSS appcast parser check (standard Sparkle 2 XML format + HTML release notes stripping).
+    NSString *sampleAppcast =
+        @"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        @"<rss version=\"2.0\" xmlns:sparkle=\"http://www.andymatuschak.org/xml-namespaces/sparkle\">"
+        @"<channel><title>Redroom</title><item>"
+        @"<title>Version 1.15.0</title>"
+        @"<sparkle:version>21</sparkle:version>"
+        @"<sparkle:shortVersionString>1.15.0</sparkle:shortVersionString>"
+        @"<sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>"
+        @"<description><![CDATA[<ul><li>Faster startup</li><li>Crisper waveforms</li></ul>]]></description>"
+        @"<enclosure url=\"https://github.com/laurentiusco/redroom/releases/download/v1.15.0/Redroom-1.15.0-macos-arm64.zip\" "
+        @"length=\"432100\" type=\"application/octet-stream\" sparkle:sha256=\"deadbeef\" />"
+        @"</item></channel></rss>";
+    NSString *pVer = nil, *pBld = nil, *pMinOS = nil, *pUrl = nil, *pSha = nil, *pNotes = nil;
+    uint64_t pLen = 0;
+    CHECK(LPParseAppcastData([sampleAppcast dataUsingEncoding:NSUTF8StringEncoding],
+                             &pVer, &pBld, &pMinOS, &pUrl, &pSha, &pLen, &pNotes));
+    CHECK([pVer isEqualToString:@"1.15.0"] && [pBld isEqualToString:@"21"] && [pMinOS isEqualToString:@"15.0"]);
+    CHECK(pLen == 432100 && [pSha isEqualToString:@"deadbeef"]);
+    CHECK([pUrl containsString:@"Redroom-1.15.0-macos-arm64.zip"]);
+    CHECK([pNotes containsString:@"Faster startup"] && ![pNotes containsString:@"<li>"]);
+    CHECK(appDelegate.commands[@"checkUpdates"] != nil && appDelegate.commands[@"autoCheckUpdates"] != nil);
 }
 
 // Exercise the actual window controllers without registering Finder services,

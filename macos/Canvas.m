@@ -1,4 +1,5 @@
 #import "Window.h"
+#import <Vision/Vision.h>
 
 @interface LPCenteredClip : NSClipView
 @end
@@ -12,14 +13,41 @@
 }
 @end
 
+// Interactive Vision-backed Live Text overlay (select & copy specific text lines or open links directly on photos).
+LP_DIRECT_MEMBERS
+@interface LPLiveTextLine : NSObject
+@property (nonatomic) NSString *text;
+@property (nonatomic) CGRect normBox; // Vision normalized [0..1], bottom-left origin
+@property (nonatomic) NSURL *linkURL;
+@end
+@implementation LPLiveTextLine
+@end
+
 LP_DIRECT_MEMBERS
 @interface LPDocument : NSImageView
 @property (nonatomic, weak) LPCanvas *owner;
 @property (nonatomic) BOOL dragging;
+@property (nonatomic) NSArray<LPLiveTextLine *> *liveLines;
+@property (nonatomic) NSMutableIndexSet *selectedLines;
+@property (nonatomic) BOOL showAllLiveText;
 - (BOOL)canPan;
+- (NSString *)selectedLiveText;
+- (void)clearLiveText;
 @end
 
-@implementation LPDocument
+@implementation LPDocument {
+    BOOL _selectingText;
+    NSPoint _selStart;
+    NSPoint _selCur;
+    NSInteger _hoverLineIdx;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _selectedLines = [NSMutableIndexSet indexSet];
+        _hoverLineIdx = -1;
+    }
+    return self;
+}
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)canPan {
@@ -27,11 +55,126 @@ LP_DIRECT_MEMBERS
     double m = self.owner.magnification;
     return self.frame.size.width * m > size.width + 0.5 || self.frame.size.height * m > size.height + 0.5;
 }
+- (void)clearLiveText {
+    _liveLines = nil;
+    [_selectedLines removeAllIndexes];
+    _showAllLiveText = NO;
+    _selectingText = NO;
+    _hoverLineIdx = -1;
+    self.needsDisplay = YES;
+}
+- (NSRect)rectForNormBox:(CGRect)nb {
+    NSRect b = self.bounds;
+    return NSMakeRect(nb.origin.x * b.size.width, nb.origin.y * b.size.height,
+                      nb.size.width * b.size.width, nb.size.height * b.size.height);
+}
+- (NSInteger)lineIndexAtPoint:(NSPoint)pt {
+    for (NSUInteger i = 0; i < _liveLines.count; i++) {
+        NSRect r = NSInsetRect([self rectForNormBox:_liveLines[i].normBox], -4, -3);
+        if (NSPointInRect(pt, r)) return (NSInteger)i;
+    }
+    return -1;
+}
+- (NSString *)selectedLiveText {
+    if (!_selectedLines.count || !_liveLines.count) return nil;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    [_selectedLines enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        if (idx < self->_liveLines.count) [parts addObject:self->_liveLines[idx].text];
+    }];
+    return parts.count ? [parts componentsJoinedByString:LPS("\n")] : nil;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    if (!_liveLines.count) return;
+    if (_showAllLiveText) {
+        for (NSUInteger i = 0; i < _liveLines.count; i++) {
+            if ([_selectedLines containsIndex:i]) continue;
+            NSRect r = NSInsetRect([self rectForNormBox:_liveLines[i].normBox], -2, -1);
+            [[NSColor colorWithWhite:1 alpha:0.16] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:3 yRadius:3] fill];
+            [[NSColor colorWithWhite:1 alpha:0.42] setStroke];
+            NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:3 yRadius:3];
+            p.lineWidth = 1.0 / MAX(1.0, self.owner.magnification);
+            [p stroke];
+        }
+    }
+    if (_selectedLines.count) {
+        NSColor *selFill = [NSColor.controlAccentColor colorWithAlphaComponent:0.38];
+        NSColor *selBorder = [NSColor.controlAccentColor colorWithAlphaComponent:0.85];
+        [_selectedLines enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            if (idx >= self->_liveLines.count) return;
+            NSRect r = NSInsetRect([self rectForNormBox:self->_liveLines[idx].normBox], -2, -1);
+            [selFill setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:3 yRadius:3] fill];
+            [selBorder setStroke];
+            NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:3 yRadius:3];
+            p.lineWidth = 1.2 / MAX(1.0, self.owner.magnification);
+            [p stroke];
+        }];
+    }
+}
+- (void)mouseMoved:(NSEvent *)event {
+    if (!_liveLines.count) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger idx = [self lineIndexAtPoint:pt];
+    if (idx != _hoverLineIdx) {
+        _hoverLineIdx = idx;
+        if (idx >= 0) {
+            if (_liveLines[(NSUInteger)idx].linkURL) [NSCursor.pointingHandCursor set];
+            else [NSCursor.IBeamCursor set];
+        } else if (self.canPan) {
+            [NSCursor.openHandCursor set];
+        } else {
+            [NSCursor.arrowCursor set];
+        }
+    }
+}
 - (void)mouseDown:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger hit = [self lineIndexAtPoint:pt];
+    if (hit >= 0) {
+        LPLiveTextLine *ln = _liveLines[(NSUInteger)hit];
+        if (ln.linkURL && event.clickCount == 1 && (event.modifierFlags & NSEventModifierFlagCommand)) {
+            [NSWorkspace.sharedWorkspace openURL:ln.linkURL];
+            return;
+        }
+        _selectingText = YES;
+        _selStart = pt;
+        _selCur = pt;
+        [_selectedLines removeAllIndexes];
+        [_selectedLines addIndex:(NSUInteger)hit];
+        self.needsDisplay = YES;
+        if (event.clickCount == 2) {
+            // Double-click copies the tapped line immediately with haptic confirmation.
+            NSPasteboard *pb = NSPasteboard.generalPasteboard;
+            [pb clearContents];
+            [pb setString:ln.text forType:NSPasteboardTypeString];
+            LPHaptic(NSHapticFeedbackPatternGeneric);
+            LPToastC("Copied line");
+            _selectingText = NO;
+        }
+        return;
+    }
+    if (_selectedLines.count) {
+        [_selectedLines removeAllIndexes];
+        self.needsDisplay = YES;
+    }
     if (event.clickCount == 2) [_owner adjust:@"toggle" amount:0 event:event];
     else if (self.canPan) { self.dragging = YES; [NSCursor.closedHandCursor push]; }
 }
 - (void)mouseDragged:(NSEvent *)event {
+    if (_selectingText) {
+        _selCur = [self convertPoint:event.locationInWindow fromView:nil];
+        NSRect dragR = NSMakeRect(MIN(_selStart.x, _selCur.x), MIN(_selStart.y, _selCur.y),
+                                  MAX(4, fabs(_selCur.x - _selStart.x)), MAX(4, fabs(_selCur.y - _selStart.y)));
+        [_selectedLines removeAllIndexes];
+        for (NSUInteger i = 0; i < _liveLines.count; i++) {
+            NSRect lr = [self rectForNormBox:_liveLines[i].normBox];
+            if (NSIntersectsRect(dragR, lr)) [_selectedLines addIndex:i];
+        }
+        self.needsDisplay = YES;
+        return;
+    }
     if (!self.dragging) return;
     NSClipView *clip = _owner.contentView;
     NSRect r = clip.bounds;
@@ -41,6 +184,14 @@ LP_DIRECT_MEMBERS
     [_owner reflectScrolledClipView:clip];
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (_selectingText) {
+        _selectingText = NO;
+        NSString *sel = [self selectedLiveText];
+        if (sel.length && _selectedLines.count > 1) {
+            LPToastC("Press ⌘C to copy selected text");
+        }
+        return;
+    }
     if (self.dragging) { self.dragging = NO; [NSCursor pop]; }
 }
 - (void)resetCursorRects {
@@ -68,6 +219,10 @@ LP_DIRECT_MEMBERS
     AVPlayerLayer *_liveLayer;
     AVPlayer *_livePlayer;
     id _liveEndObs;
+    NSTimer *_liveTextTimer;
+    uint64_t _liveTextGen;
+    BOOL _wasFittedZoom;
+    BOOL _was100Zoom;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -124,6 +279,89 @@ LP_DIRECT_MEMBERS
 - (void)stopVideoPlayer {
     [_videoHost stop];
     _videoHost.hidden = YES;
+    LPSetWindowCinemaChrome(self.window, YES);
+}
+
+- (void)scheduleLiveTextScanForImage:(NSImage *)img path:(NSString *)path {
+    [_liveTextTimer invalidate];
+    _liveTextTimer = nil;
+    _liveTextGen++;
+    LPDocument *doc = (LPDocument *)_photo;
+    [doc clearLiveText];
+    LPHost *owner = [self.window.delegate isKindOfClass:LPHost.class] ? (LPHost *)self.window.delegate : host;
+    [owner.pane setLiveTextBadgeAvailable:NO active:NO];
+    if (!img || !path.length) return;
+    uint64_t gen = _liveTextGen;
+    __weak LPCanvas *weakSelf = self;
+    _liveTextTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *t) {
+        LPCanvas *s = weakSelf;
+        if (!s || s->_liveTextGen != gen || ![s->_path isEqual:path] || s->_videoHost.playingVideo) return;
+        CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!cg) return;
+        CGImageRetain(cg);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
+            req.recognitionLevel = VNRequestTextRecognitionLevelFast;
+            req.usesLanguageCorrection = YES;
+            VNImageRequestHandler *h = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+            [h performRequests:@[req] error:nil];
+            CGImageRelease(cg);
+            NSMutableArray<LPLiveTextLine *> *lines = [NSMutableArray array];
+            NSDataDetector *det = [NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink error:nil];
+            for (VNRecognizedTextObservation *obs in req.results) {
+                VNRecognizedText *top = [obs topCandidates:1].firstObject;
+                if (!top.string.length) continue;
+                LPLiveTextLine *ln = [LPLiveTextLine new];
+                ln.text = top.string;
+                ln.normBox = obs.boundingBox;
+                NSTextCheckingResult *m = [det firstMatchInString:top.string options:0 range:NSMakeRange(0, top.string.length)];
+                if (m.URL) ln.linkURL = m.URL;
+                [lines addObject:ln];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LPCanvas *s2 = weakSelf;
+                if (!s2 || s2->_liveTextGen != gen || ![s2->_path isEqual:path]) return;
+                LPDocument *d2 = (LPDocument *)s2->_photo;
+                d2.liveLines = lines;
+                LPHost *ow = [s2.window.delegate isKindOfClass:LPHost.class] ? (LPHost *)s2.window.delegate : host;
+                [ow.pane setLiveTextBadgeAvailable:(lines.count > 0) active:d2.showAllLiveText];
+            });
+        });
+    }];
+}
+
+- (BOOL)copyLiveTextSelectionIfAny {
+    LPDocument *doc = (LPDocument *)_photo;
+    NSString *sel = [doc selectedLiveText];
+    if (!sel.length) return NO;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb setString:sel forType:NSPasteboardTypeString];
+    LPHaptic(NSHapticFeedbackPatternGeneric);
+    LPToastC("Copied selected text");
+    return YES;
+}
+
+- (void)toggleLiveTextHighlight {
+    if (_videoHost && _videoHost.playingVideo) {
+        [_videoHost toggleLiveTextOnPausedFrame];
+        return;
+    }
+    LPDocument *doc = (LPDocument *)_photo;
+    if (!doc.liveLines.count) {
+        LPToastC("No text detected in image");
+        return;
+    }
+    doc.showAllLiveText = !doc.showAllLiveText;
+    if (doc.showAllLiveText && !doc.selectedLines.count) {
+        [doc.selectedLines addIndexesInRange:NSMakeRange(0, doc.liveLines.count)];
+    } else if (!doc.showAllLiveText) {
+        [doc.selectedLines removeAllIndexes];
+    }
+    doc.needsDisplay = YES;
+    LPHost *ow = [self.window.delegate isKindOfClass:LPHost.class] ? (LPHost *)self.window.delegate : host;
+    [ow.pane setLiveTextBadgeAvailable:YES active:doc.showAllLiveText];
+    if (doc.showAllLiveText) LPToastC("Live Text active — drag to select or ⌘C to copy");
 }
 
 - (void)stopMedia {
@@ -224,7 +462,13 @@ LP_DIRECT_MEMBERS
     }
     _path = path;
     _photo.image = image.image;
-    if (!image) { LPZoomLabel(@"Fit"); return; }
+    LPSetWindowCinemaChrome(self.window, YES);
+    if (!image) {
+        [self scheduleLiveTextScanForImage:nil path:nil];
+        LPZoomLabel(@"Fit");
+        return;
+    }
+    if (reset || pathChanged) [self scheduleLiveTextScanForImage:image.image path:path];
     if (keepPhotoCast && image.image) {
         [_videoHost castPhotoImage:image.image path:path openPicker:NO];
     }
@@ -265,6 +509,18 @@ LP_DIRECT_MEMBERS
                    self.window.backingScaleFactor ?: 2, self.magnification, 0, 0, 0, _fitted};
     redroom_zoom(&lens, UTF8(action), amount);
     if (lens.minimum <= 0 || lens.target <= 0) return;
+    if ([action isEqual:@"live"]) {
+        BOOL nowFit = (BOOL)lens.fitted;
+        BOOL now100 = (lens.percent >= 98 && lens.percent <= 102);
+        if ((nowFit && !_wasFittedZoom) || (now100 && !_was100Zoom)) {
+            LPHaptic(NSHapticFeedbackPatternAlignment);
+        }
+        _wasFittedZoom = nowFit;
+        _was100Zoom = now100;
+    } else {
+        _wasFittedZoom = (BOOL)lens.fitted;
+        _was100Zoom = (lens.percent == 100);
+    }
     _fitted = lens.fitted;
     self.minMagnification = lens.minimum;
     NSRect visible = self.contentView.bounds;
@@ -337,6 +593,9 @@ LP_DIRECT_MEMBERS
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event { return LPContextMenu(_path); }
 - (void)mouseEntered:(NSEvent *)event { LPHover(YES); }
-- (void)mouseMoved:(NSEvent *)event { LPHover(YES); }
+- (void)mouseMoved:(NSEvent *)event {
+    LPHover(YES);
+    [(LPDocument *)_photo mouseMoved:event];
+}
 - (void)mouseExited:(NSEvent *)event { LPHover(NO); }
 @end
