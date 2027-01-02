@@ -1562,7 +1562,11 @@ static void FormatVttMs(int64_t ms, char *out, size_t cap) {
 
 static NSData *BuildWebVttData(NSArray<LPSubCue *> *cues, int64_t segStartMs, int64_t segEndMs, double delaySec, int64_t mpegTsBase90) {
     NSMutableString *vtt = [NSMutableString stringWithCapacity:512];
-    [vtt appendFormat:LPS("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:%lld\n\n"), (long long)MAX((int64_t)0, mpegTsBase90)];
+    if (mpegTsBase90 >= 0) {
+        [vtt appendFormat:LPS("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:%lld\n\n"), (long long)mpegTsBase90];
+    } else {
+        [vtt appendString:LPS("WEBVTT\n\n")];
+    }
     int64_t delayMs = (int64_t)llround(delaySec * 1000.0);
     char sBuf[32], eBuf[32];
     for (LPSubCue *c in cues) {
@@ -1773,6 +1777,10 @@ static BOOL EncodePhotoToH264StillFMP4(CGImageRef cg, NSString *title, NSData **
 LP_DIRECT_MEMBERS
 @interface LPHlsServer : NSObject
 @property (nonatomic, readonly) NSURL *playlistURL;
+@property (nonatomic, readonly) NSURL *mediaURL;
+@property (nonatomic, readonly) NSURL *artworkURL;
+@property (nonatomic, readonly) NSString *mediaContentType;
+@property (nonatomic, readonly) BOOL isHlsMode;
 @property (nonatomic, readonly) NSString *rejectReason;
 @property (nonatomic, readonly) NSString *lanIP;
 @property (nonatomic, readonly) BOOL isLocalhostOnly;
@@ -1791,6 +1799,16 @@ LP_DIRECT_MEMBERS
            initialSec:(double)initialSec
              chapters:(NSArray<LPChapter *> *)chapters
           artworkJPEG:(NSData *)artworkJPEG;
+- (BOOL)startDirectFileWithPath:(NSString *)path
+                       mimeType:(NSString *)mimeType
+                   externalSubs:(NSArray<LPSubCue *> *)extSubs
+                externalSubName:(NSString *)extName
+                externalSubLang:(NSString *)extLang
+            externalSubsEnabled:(BOOL)extEnabled
+                    subDelaySec:(double)subDelay
+                    artworkJPEG:(NSData *)artworkJPEG;
+- (BOOL)startCastPhotoJPEG:(NSData *)jpeg title:(NSString *)title;
+- (NSURL *)updateCastPhotoJPEG:(NSData *)jpeg title:(NSString *)title;
 - (BOOL)startWithPhotoCGImage:(CGImageRef)cg title:(NSString *)title;
 - (NSURL *)updatePhotoCGImage:(CGImageRef)cg title:(NSString *)title;
 - (NSURL *)updateExternalSubs:(NSArray<LPSubCue *> *)extSubs
@@ -1799,11 +1817,14 @@ LP_DIRECT_MEMBERS
                       enabled:(BOOL)extEnabled
                      delaySec:(double)delay;
 - (NSURL *)updateSubDelaySec:(double)delay;
+- (NSArray<NSDictionary *> *)castSubtitleTracks;
+- (NSArray<NSNumber *> *)defaultCastSubtitleTrackIDs;
 - (void)stop;
 - (NSData *)buildSegmentAtIndex:(NSUInteger)idx;
 - (NSData *)buildAudioSegmentAtIndex:(NSUInteger)idx trackIndex:(NSUInteger)aIdx;
 - (NSData *)buildIFrameAtIndex:(NSUInteger)idx;
 - (NSData *)buildVttForTrack:(NSUInteger)tIdx segment:(NSUInteger)segIdx;
+- (NSData *)buildFullVttForTrack:(NSUInteger)tIdx;
 - (void)prefetchSegmentAtIndex:(NSUInteger)idx;
 - (void)prefetchAudioSegmentAtIndex:(NSUInteger)idx trackIndex:(NSUInteger)aIdx;
 - (void)handleClient:(int)cfd;
@@ -1823,6 +1844,14 @@ LP_DIRECT_MEMBERS
     CMAudioFormatDescriptionRef _aFmt;
     CMAudioFormatDescriptionRef _srcAudioFmt;
     BOOL _transcodeAudio;
+
+    // Direct file HTTP Range mode & Chromecast JPEG photo mode
+    BOOL _directFileMode;
+    int _directFd;
+    uint64_t _directFileSize;
+    NSString *_directMimeType;
+    BOOL _castPhotoMode;
+    NSData *_castPhotoJPEG;
 
     // Multi-track demuxed HLS audio (used when file has >1 audio tracks)
     BOOL _demuxedAudio;
@@ -1893,6 +1922,7 @@ LP_DIRECT_MEMBERS
 - (instancetype)init {
     if ((self = [super init])) {
         _fd = -1;
+        _directFd = -1;
         _listenFd = -1;
         _scratchCap = 2 * 1024 * 1024;
         _scratch = malloc(_scratchCap);
@@ -1926,7 +1956,86 @@ LP_DIRECT_MEMBERS
 - (NSUInteger)subtitleTrackCount { return _subTracks.count; }
 - (NSUInteger)audioTrackCount { return _demuxedAudio ? _audioTracks.count : (_aFmt ? 1 : 0); }
 - (BOOL)hasTrickPlay { return _iframesM3U8.length > 0; }
-- (BOOL)isPhotoMode { return _photoMode; }
+- (BOOL)isPhotoMode { return _photoMode || _castPhotoMode; }
+- (BOOL)isHlsMode { return !_directFileMode && !_castPhotoMode; }
+- (NSString *)mediaContentType {
+    if (_castPhotoMode) return LPS("image/jpeg");
+    if (_directFileMode) return _directMimeType.length ? _directMimeType : LPS("video/mp4");
+    return LPS("application/x-mpegurl");
+}
+- (NSURL *)mediaURL {
+    if (!_token.length || !_lanIP.length) return _playlistURL;
+    if (_castPhotoMode) return [NSURL URLWithString:LPFmt("http://%@:%u/%@/photo.jpg?p=%llu", _lanIP, _port, _token, _photoRev)];
+    if (_directFileMode) return [NSURL URLWithString:LPFmt("http://%@:%u/%@/media", _lanIP, _port, _token)];
+    return _playlistURL;
+}
+- (NSURL *)artworkURL {
+    if (!_artworkJPEG.length || !_token.length || !_lanIP.length) return nil;
+    return [NSURL URLWithString:LPFmt("http://%@:%u/%@/art.jpg", _lanIP, _port, _token)];
+}
+
+- (NSArray<NSDictionary *> *)castSubtitleTracks {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    LPRunSync(_muxThread, ^{
+        if (!self->_token.length || !self->_lanIP.length) return;
+        for (NSUInteger k = 0; k < self->_subTracks.count; k++) {
+            LPHlsSubTrack *st = self->_subTracks[k];
+            NSString *url = LPFmt("http://%@:%u/%@/sub_%lu_full.vtt?v=%llu",
+                                  self->_lanIP, self->_port, self->_token, (unsigned long)k, self->_subRev);
+            [out addObject:@{
+                LPS("trackId"): @((NSInteger)(k + 1)),
+                LPS("type"): LPS("TEXT"),
+                LPS("subtype"): LPS("SUBTITLES"),
+                LPS("trackContentId"): url,
+                LPS("trackContentType"): LPS("text/vtt"),
+                LPS("name"): st.name.length ? st.name : LPS("Subtitles"),
+                LPS("language"): st.lang.length ? st.lang : LPS("en"),
+            }];
+        }
+    });
+    return out;
+}
+
+- (NSArray<NSNumber *> *)defaultCastSubtitleTrackIDs {
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    LPRunSync(_muxThread, ^{
+        for (NSUInteger k = 0; k < self->_subTracks.count; k++) {
+            if (self->_subTracks[k].isDefault) { [ids addObject:@((NSInteger)(k + 1))]; break; }
+        }
+    });
+    return ids;
+}
+
+- (NSData *)buildFullVttForTrack:(NSUInteger)tIdx {
+    if (tIdx >= _subTracks.count) return nil;
+    __block NSData *result = nil;
+    LPRunSync(_muxThread, ^{
+        if (atomic_load(&self->_stopped)) return;
+        LPHlsSubTrack *st = self->_subTracks[tIdx];
+        if (!st.isExternal && !st.cues.count && self->_bytes && self->_demux) {
+            NSMutableArray<LPSubCue *> *all = [NSMutableArray array];
+            uint64_t demux = self->_demux;
+            redroom_media_seek(demux, self->_bytes, self->_fileLen, 0);
+            LPMkvPacket pkt;
+            while (redroom_media_next(demux, self->_bytes, self->_fileLen, &pkt, self->_scratch, self->_scratchCap)) {
+                if (pkt.track_num != st.trackNum || !pkt.length) continue;
+                const uint8_t *p = PacketPtr(&pkt, self->_bytes, self->_fileLen, self->_scratch, self->_scratchCap);
+                if (!p) continue;
+                NSString *txt = CleanSubtitleBytes(p, (size_t)pkt.length, st.isAss);
+                if (!txt.length) continue;
+                int64_t sMs = MAX((int64_t)0, pkt.pts_ns / 1000000LL);
+                int64_t dMs = pkt.duration_ns > 0 ? (pkt.duration_ns / 1000000LL) : 3000LL;
+                LPSubCue *cue = [LPSubCue new];
+                cue.startMs = sMs; cue.endMs = sMs + dMs; cue.text = txt;
+                [all addObject:cue];
+            }
+            st.cues = all;
+        }
+        int64_t endMs = MAX((int64_t)86400000LL, (self->_durNs / 1000000LL) + 60000LL);
+        result = BuildWebVttData(st.cues ?: @[], 0, endMs, self->_subDelaySec, -1);
+    });
+    return result;
+}
 
 - (void)rebuildMasterAndSubPlaylistsLocked {
     [_subPlaylists removeAllObjects];
@@ -2817,8 +2926,23 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
         size_t reqLen = (size_t)(hdrEnd - req) + 4;
         *hdrEnd = '\0'; // terminate headers cleanly for parsing
 
+        BOOL isOpt  = (strncmp(req, "OPTIONS ", 8) == 0);
         BOOL isHead = (strncmp(req, "HEAD ", 5) == 0);
         BOOL isGet  = (strncmp(req, "GET ", 4) == 0);
+        if (isOpt) {
+            const char *r =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Range, Content-Type, Origin, Accept\r\n"
+                "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+                "Access-Control-Max-Age: 86400\r\n"
+                "Content-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+            if (!SendAllBytes(cfd, r, strlen(r))) break;
+            if (buffered > reqLen) { memmove(req, req + reqLen, buffered - reqLen); buffered -= reqLen; }
+            else buffered = 0;
+            continue;
+        }
         if (!isGet && !isHead) {
             const char *r = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             SendAllBytes(cfd, r, strlen(r));
@@ -2840,10 +2964,25 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
         NSString *prefix = LPFmt("/%@/", _token);
         __block NSData *body = nil;
         const char *ctype = "application/octet-stream";
+        BOOL streamDirectFile = NO;
 
         if ([urlPath hasPrefix:prefix]) {
             NSString *rel = [urlPath substringFromIndex:prefix.length];
-            if ([rel isEqualToString:LPS("master.m3u8")]) {
+            if ([rel isEqualToString:LPS("media")] && _directFileMode && _directFd >= 0) {
+                streamDirectFile = YES;
+                ctype = _directMimeType.length ? _directMimeType.UTF8String : "video/mp4";
+            } else if ([rel isEqualToString:LPS("art.jpg")] && _artworkJPEG.length) {
+                body = _artworkJPEG; ctype = "image/jpeg";
+            } else if ([rel isEqualToString:LPS("photo.jpg")] && _castPhotoMode) {
+                LPRunSync(_muxThread, ^{ body = self->_castPhotoJPEG; });
+                ctype = "image/jpeg";
+            } else if ([rel hasPrefix:LPS("sub_")] && [rel hasSuffix:LPS("_full.vtt")]) {
+                NSInteger tIdx = [[rel substringWithRange:NSMakeRange(4, rel.length - 13)] integerValue];
+                if (tIdx >= 0 && (NSUInteger)tIdx < _subTracks.count) {
+                    body = [self buildFullVttForTrack:(NSUInteger)tIdx];
+                    ctype = "text/vtt; charset=utf-8";
+                }
+            } else if ([rel isEqualToString:LPS("master.m3u8")]) {
                 __block NSData *m = nil;
                 LPRunSync(_muxThread, ^{ m = self->_masterM3U8; });
                 body = m; ctype = "application/vnd.apple.mpegurl";
@@ -2930,10 +3069,57 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
         }
 
         const char *connHdr = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64" : "Connection: close";
+        const char *corsHdr = "Access-Control-Allow-Origin: *\r\n"
+                              "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                              "Access-Control-Allow-Headers: Range, Content-Type\r\n"
+                              "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges";
         BOOL okSend = YES;
-        if (!body) {
-            char r[256];
-            int rlen = snprintf(r, sizeof(r), "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n%s\r\n\r\n", connHdr);
+        if (streamDirectFile) {
+            uint64_t total = _directFileSize;
+            uint64_t rStart = 0, rEnd = total > 0 ? (total - 1) : 0;
+            BOOL partial = NO;
+            const char *rng = strcasestr(req, "\r\nRange: bytes=");
+            if (rng && total > 0) {
+                rng += 15;
+                char *dash = NULL;
+                unsigned long long s = strtoull(rng, &dash, 10);
+                if (dash && *dash == '-') {
+                    unsigned long long e = (dash[1] >= '0' && dash[1] <= '9') ? strtoull(dash + 1, NULL, 10) : (total - 1);
+                    if (s < total) {
+                        rStart = s;
+                        rEnd = MIN(total - 1, MAX(s, e));
+                        partial = YES;
+                    }
+                }
+            }
+            uint64_t sendLen = total > 0 ? (rEnd - rStart + 1) : 0;
+            char hdr[768];
+            int hlen = partial
+                ? snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+                    "Content-Range: bytes %llu-%llu/%llu\r\nContent-Length: %llu\r\n%s\r\n%s\r\n\r\n",
+                    ctype, rStart, rEnd, total, sendLen, corsHdr, connHdr)
+                : snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+                    "Content-Length: %llu\r\n%s\r\n%s\r\n\r\n",
+                    ctype, sendLen, corsHdr, connHdr);
+            okSend = SendAllBytes(cfd, hdr, (size_t)hlen);
+            if (okSend && !isHead && sendLen > 0) {
+                uint8_t *ioBuf = malloc(262144);
+                uint64_t pos = rStart, rem = sendLen;
+                while (rem > 0 && !atomic_load(&_stopped)) {
+                    size_t chunk = (size_t)MIN((uint64_t)262144, rem);
+                    ssize_t nr = pread(_directFd, ioBuf, chunk, (off_t)pos);
+                    if (nr <= 0) { okSend = NO; break; }
+                    if (!SendAllBytes(cfd, ioBuf, (size_t)nr)) { okSend = NO; break; }
+                    pos += (uint64_t)nr;
+                    rem -= (uint64_t)nr;
+                }
+                free(ioBuf);
+            }
+        } else if (!body) {
+            char r[512];
+            int rlen = snprintf(r, sizeof(r), "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n%s\r\n%s\r\n\r\n", corsHdr, connHdr);
             okSend = SendAllBytes(cfd, r, (size_t)rlen);
         } else {
             size_t total = body.length;
@@ -2955,19 +3141,18 @@ static BOOL SampleBufferIsSync(CMSampleBufferRef sb) {
             }
 
             size_t sendLen = total > 0 ? (rEnd - rStart + 1) : 0;
-            char hdr[512];
+            char hdr[768];
             int hlen;
             if (partial) {
                 hlen = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
-                    "Content-Range: bytes %zu-%zu/%zu\r\nContent-Length: %zu\r\n"
-                    "Access-Control-Allow-Origin: *\r\n%s\r\n\r\n",
-                    ctype, rStart, rEnd, total, sendLen, connHdr);
+                    "Content-Range: bytes %zu-%zu/%zu\r\nContent-Length: %zu\r\n%s\r\n%s\r\n\r\n",
+                    ctype, rStart, rEnd, total, sendLen, corsHdr, connHdr);
             } else {
                 hlen = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
-                    "Content-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\n%s\r\n\r\n",
-                    ctype, sendLen, connHdr);
+                    "Content-Length: %zu\r\n%s\r\n%s\r\n\r\n",
+                    ctype, sendLen, corsHdr, connHdr);
             }
             okSend = SendAllBytes(cfd, hdr, (size_t)hlen);
             if (okSend && !isHead && sendLen > 0)
@@ -3031,6 +3216,62 @@ static NSString *EscapeM3U8Attr(NSString *s) {
         }
     });
     return YES;
+}
+
+- (BOOL)startDirectFileWithPath:(NSString *)path
+                       mimeType:(NSString *)mimeType
+                   externalSubs:(NSArray<LPSubCue *> *)extSubs
+                externalSubName:(NSString *)extName
+                externalSubLang:(NSString *)extLang
+            externalSubsEnabled:(BOOL)extEnabled
+                    subDelaySec:(double)subDelay
+                    artworkJPEG:(NSData *)artworkJPEG {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return NO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return NO; }
+    _directFileMode = YES;
+    _directFd = fd;
+    _directFileSize = (uint64_t)st.st_size;
+    _directMimeType = mimeType.length ? mimeType : LPS("video/mp4");
+    _subDelaySec = subDelay;
+    _artworkJPEG = artworkJPEG;
+    _title = path.lastPathComponent.stringByDeletingPathExtension;
+    if (extSubs.count > 0) {
+        LPHlsSubTrack *ext = [LPHlsSubTrack new];
+        ext.isExternal = YES;
+        ext.isDefault = extEnabled;
+        ext.name = extName.length ? extName : LPS("External Subtitles");
+        ext.lang = extLang.length ? extLang : LPS("en");
+        ext.cues = extSubs;
+        [_subTracks addObject:ext];
+    }
+    if (![self bindAndStartHttpListener]) { [self stop]; return NO; }
+    return YES;
+}
+
+- (BOOL)startCastPhotoJPEG:(NSData *)jpeg title:(NSString *)title {
+    if (!jpeg.length) return NO;
+    _castPhotoMode = YES;
+    _photoRev = 1;
+    _castPhotoJPEG = jpeg;
+    _title = title.length ? title : LPS("Photo");
+    if (![self bindAndStartHttpListener]) { [self stop]; return NO; }
+    return YES;
+}
+
+- (NSURL *)updateCastPhotoJPEG:(NSData *)jpeg title:(NSString *)title {
+    if (!_castPhotoMode || !jpeg.length || atomic_load(&_stopped) || !_token.length) return nil;
+    __block NSURL *out = nil;
+    LPRunSync(_muxThread, ^{
+        if (atomic_load(&self->_stopped)) return;
+        self->_photoRev++;
+        self->_castPhotoJPEG = jpeg;
+        self->_title = title.length ? title : LPS("Photo");
+        out = [NSURL URLWithString:LPFmt("http://%@:%u/%@/photo.jpg?p=%llu",
+                                         self->_lanIP, self->_port, self->_token, self->_photoRev)];
+    });
+    return out;
 }
 
 - (BOOL)startWithPhotoCGImage:(CGImageRef)cg title:(NSString *)title {
@@ -3465,6 +3706,8 @@ static NSString *FormatIsoDateOffset(double sec) {
         if (self->_srcAudioFmt) { CFRelease(self->_srcAudioFmt); self->_srcAudioFmt = NULL; }
         if (self->_bytes) { munmap((void *)self->_bytes, self->_fileLen); self->_bytes = NULL; self->_fileLen = 0; }
         if (self->_fd >= 0) { close(self->_fd); self->_fd = -1; }
+        if (self->_directFd >= 0) { close(self->_directFd); self->_directFd = -1; }
+        self->_castPhotoJPEG = nil;
     });
     [_muxThread stop];
 }
@@ -5523,6 +5766,7 @@ LP_DIRECT_MEMBERS
 - (void)showResumePillAtSeconds:(double)sec;
 - (void)hideResumePill;
 - (void)dismissFrameTextOverlay;
+- (void)startChromecastToDevice:(LPCastDevice *)device;
 @end
 
 @implementation LPVideoHostView {
@@ -5541,9 +5785,16 @@ LP_DIRECT_MEMBERS
     id _avStallObs;
     id _avFailObs;
     id _routeDetObs;
+    id _castDevObs;
     AVRouteDetector *_routeDetector;
     LPMediaEngine *_engine;
     LPHlsServer *_hlsServer;
+    LPCastSession *_castSession;
+    LPHlsServer *_castServer;
+    NSArray<NSDictionary *> *_castTracks;
+    double _castKnownDuration;
+    BOOL _castPhotoMode;
+    BOOL _castPreparing;
     AVPictureInPictureController *_pip;
     NSString *_remuxTempPath;
     BOOL _airplayPreparing;
@@ -5637,6 +5888,7 @@ LP_DIRECT_MEMBERS
     LPVolumeBar *_volBar;
     AVRoutePickerView *_routePicker;
     LPHudButton *_airplayBtn;
+    LPHudButton *_castBtn;
     LPHudButton *_fsBtn;
 
     // Inline Trim row controls
@@ -5973,13 +6225,13 @@ LP_DIRECT_MEMBERS
         _scrubber.onSeek = ^(double sec, BOOL dragging) {
             LPVideoHostView *s = weakSelf;
             if (!s) return;
-            BOOL casting = (s->_hlsServer != nil || [s isAirPlayCasting]);
+            BOOL casting = (s->_hlsServer != nil || [s isAirPlayCasting] || [s isChromecastCasting]);
             if (casting && dragging) {
                 s->_scrubber.currentTime = sec;
                 s->_scrubber.needsDisplay = YES;
                 s->_elapsedLabel.stringValue = LPFormatDuration(sec);
                 CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                if (now - s->_lastCastSeekAt >= 0.20) {
+                if (now - s->_lastCastSeekAt >= 0.25) {
                     s->_lastCastSeekAt = now;
                     [s seekTo:sec tolerant:YES];
                 }
@@ -6068,6 +6320,24 @@ LP_DIRECT_MEMBERS
         _airplayBtn = mkBtn("airplayvideo", 14.0, "AirPlay / Cast", @selector(hitCastRemux:));
         _airplayBtn.hidden = YES;
 
+        _castBtn = [[LPHudButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 30)];
+        _castBtn.image = LPCastGlyphImage(NO);
+        _castBtn.contentTintColor = NSColor.whiteColor;
+        _castBtn.target = self;
+        _castBtn.action = @selector(hitChromecastBtn:);
+        _castBtn.toolTip = LPS("Cast to Chromecast / Google TV");
+        [_castBtn setAccessibilityLabel:_castBtn.toolTip];
+        _castBtn.hidden = ![[LPCastManager shared] hasDevices];
+        [_hud addSubview:_castBtn];
+
+        _castDevObs = [NSNotificationCenter.defaultCenter addObserverForName:LPCastDevicesDidChangeNotification
+                                                                      object:nil queue:NSOperationQueue.mainQueue
+                                                                  usingBlock:^(NSNotification *n) {
+            LPVideoHostView *s = weakSelf;
+            if (!s) return;
+            s.needsLayout = YES;
+        }];
+
         _fsBtn = mkBtn("arrow.up.left.and.arrow.down.right", 13.5, "Full Screen (F)", @selector(toggleFullScreenBtn:));
 
         // Inline Trim controls (shown in bottom row when _trimMode == YES)
@@ -6103,20 +6373,23 @@ LP_DIRECT_MEMBERS
 
 - (void)dealloc {
     if (_routeDetObs) { [NSNotificationCenter.defaultCenter removeObserver:_routeDetObs]; _routeDetObs = nil; }
+    if (_castDevObs) { [NSNotificationCenter.defaultCenter removeObserver:_castDevObs]; _castDevObs = nil; }
     _routeDetector.routeDetectionEnabled = NO;
     [self stop];
 }
 
-- (BOOL)playingVideo { return _path.length > 0 && !self.hidden && !_photoCasting; }
+- (BOOL)playingVideo { return _path.length > 0 && !self.hidden && !_photoCasting && !_castPhotoMode; }
 - (BOOL)isAudioOnly { return _audioOnly; }
 - (NSString *)currentPath { return _path; }
 - (BOOL)isAirPlayCasting { return (_avPlayer != nil && _avPlayer.isExternalPlaybackActive); }
+- (BOOL)isChromecastCasting { return (_castSession != nil && _castSession.isConnected); }
 - (BOOL)hasAirPlayRoutes { return (_routeDetector && _routeDetector.multipleRoutesDetected); }
-- (BOOL)hasActiveHlsOrAirPlay { return (_hlsServer != nil || [self isAirPlayCasting]); }
+- (BOOL)hasActiveHlsOrAirPlay { return (_hlsServer != nil || [self isAirPlayCasting] || [self isChromecastCasting]); }
 - (BOOL)isLooping { return _loop; }
 - (float)currentSpeed { return _speed; }
 - (void)setPlaybackSpeed:(float)speed { [self applySpeed:speed announce:YES]; }
 - (BOOL)isBuffering {
+    if ([self isChromecastCasting]) return _castSession.isBuffering;
     return (!_engine && _avPlayer != nil &&
             _avPlayer.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate);
 }
@@ -6127,7 +6400,8 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)setSleepPrevented:(BOOL)prevent {
-    NSInteger wantKind = (prevent && !_audioOnly) ? ([self isAirPlayCasting] ? 2 : 1) : 0;
+    BOOL remoteCast = [self isAirPlayCasting] || [self isChromecastCasting];
+    NSInteger wantKind = (prevent && (!_audioOnly || remoteCast)) ? (remoteCast ? 2 : 1) : 0;
     if (wantKind == _sleepAssertionKind) return;
     if (_sleepAssertionKind != 0) {
         IOPMAssertionRelease(_sleepAssertion);
@@ -6391,7 +6665,9 @@ LP_DIRECT_MEMBERS
     if (!self.playingVideo) return;
     if (playing) [self dismissFrameTextOverlay];
     _wantsPlay = playing;
-    if (playing) {
+    if ([self isChromecastCasting]) {
+        if (playing) [_castSession play]; else [_castSession pause];
+    } else if (playing) {
         if (_engine) [_engine play];
         else {
             [_avPlayer play];
@@ -6534,6 +6810,13 @@ LP_DIRECT_MEMBERS
     BOOL useDemuxCastBtn = [self needsHlsForAirPlay];
     _routePicker.hidden = trimming || compact || useDemuxCastBtn;
     _airplayBtn.hidden = trimming || compact || !useDemuxCastBtn;
+    BOOL showCast = !trimming && !compact && ([[LPCastManager shared] hasDevices] || [self isChromecastCasting]);
+    _castBtn.hidden = !showCast;
+    if (showCast) {
+        BOOL activeCast = [self isChromecastCasting];
+        _castBtn.image = LPCastGlyphImage(activeCast);
+        _castBtn.contentTintColor = activeCast ? NSColor.controlAccentColor : NSColor.whiteColor;
+    }
     _fsBtn.hidden = trimming || _compactMode || _audioOnly;
     _trimInfoLabel.hidden = !trimming;
     _trimCancelBtn.hidden = !trimming;
@@ -6564,12 +6847,16 @@ LP_DIRECT_MEMBERS
         _back10Btn.frame = NSMakeRect(cx - 60, 7, 34, 28);
         _fwd10Btn.frame = NSMakeRect(cx + 26, 7, 34, 28);
 
-        // Right cluster: Audio/Subtitles + AirPlay + Full Screen
+        // Right cluster: Audio/Subtitles + Chromecast (when present) + AirPlay + Full Screen
         CGFloat rx = hw - 12;
         if (!_fsBtn.hidden) { rx -= 32; _fsBtn.frame = NSMakeRect(rx, 7, 32, 28); rx -= 4; }
         rx -= 30;
         _routePicker.frame = NSMakeRect(rx, 7, 28, 28);
         _airplayBtn.frame = NSMakeRect(rx - 2, 7, 32, 28);
+        if (!_castBtn.hidden) {
+            rx -= 34;
+            _castBtn.frame = NSMakeRect(rx, 7, 32, 28);
+        }
         rx -= 6;
         rx -= 32; _tracksBtn.frame = NSMakeRect(rx, 7, 32, 28);
     }
@@ -7037,6 +7324,16 @@ LP_DIRECT_MEMBERS
 }
 
 - (NSString *)activeSubtitleDisplayName {
+    if ([self isChromecastCasting]) {
+        NSArray<NSNumber *> *aids = _castSession.activeTrackIDs;
+        if (aids.count) {
+            NSInteger tid = aids.firstObject.integerValue;
+            for (NSDictionary *tr in _castTracks) {
+                if ([tr[LPS("trackId")] integerValue] == tid) return tr[LPS("name")];
+            }
+        }
+        return nil;
+    }
     if (_avPlayer.currentItem) {
         AVMediaSelectionGroup *g = [_avPlayer.currentItem.asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible];
         if (g) {
@@ -7050,8 +7347,9 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)updateAirPlayCard {
-    BOOL casting = [self isAirPlayCasting] && !_audioOnly;
-    if (!casting) {
+    BOOL gcast = [self isChromecastCasting] && !_castPhotoMode;
+    BOOL air = [self isAirPlayCasting] && !_audioOnly;
+    if (!gcast && !air) {
         if (!_airplayCard.hidden) {
             _airplayCard.hidden = YES;
             _airplayRetryBtn.hidden = YES;
@@ -7059,6 +7357,28 @@ LP_DIRECT_MEMBERS
         }
         return;
     }
+    if (gcast) {
+        NSString *devName = _castSession.device.name.length ? _castSession.device.name : LPS("Chromecast");
+        _airplayIcon.image = LPCastGlyphImage(YES);
+        _airplayTitle.stringValue = _audioOnly && _audioTitle.stringValue.length
+            ? _audioTitle.stringValue
+            : (_path.length ? _path.lastPathComponent.stringByDeletingPathExtension : LPS("Media"));
+        BOOL waiting = _castSession.isBuffering || !_castSession.isReadyForMedia;
+        BOOL playing = _castSession.isPlaying;
+        NSString *base = waiting ? LPFmt("Buffering on %@…", devName)
+                       : (playing ? LPFmt("Playing on %@", devName) : LPFmt("Paused on %@", devName));
+        NSString *sub = [self activeSubtitleDisplayName];
+        _airplayStatus.stringValue = sub.length ? LPFmt("%@  ·  CC: %@", base, sub) : base;
+        _airplayStatus.textColor = waiting ? [NSColor colorWithRed:1.0 green:0.78 blue:0.35 alpha:0.95]
+                                           : [NSColor colorWithWhite:1 alpha:0.78];
+        BOOL layoutChanged = (_airplayCard.hidden || !_airplayRetryBtn.hidden);
+        _airplayCard.hidden = NO;
+        _airplayRetryBtn.hidden = YES;
+        if (layoutChanged) self.needsLayout = YES;
+        return;
+    }
+    _airplayIcon.image = [LPSymbol(LPS("airplayvideo")) imageWithSymbolConfiguration:
+                          [NSImageSymbolConfiguration configurationWithPointSize:40 weight:NSFontWeightLight]];
     _airplayTitle.stringValue = _path.length ? _path.lastPathComponent.stringByDeletingPathExtension : LPS("Video");
     BOOL waiting = [self isBuffering];
     BOOL playing = (_avPlayer.timeControlStatus == AVPlayerTimeControlStatusPlaying);
@@ -7111,6 +7431,10 @@ LP_DIRECT_MEMBERS
 }
 
 - (void)stopAirPlayCasting:(id)sender {
+    if ([self isChromecastCasting]) {
+        [self stopChromecastCasting];
+        return;
+    }
     if (!_avPlayer) return;
     _avPlayer.allowsExternalPlayback = NO;
     [self updateAirPlayCard];
@@ -7121,6 +7445,334 @@ LP_DIRECT_MEMBERS
         LPVideoHostView *s = weakSelf;
         if (s && s->_avPlayer) s->_avPlayer.allowsExternalPlayback = YES;
     });
+}
+
+#pragma mark - Comprehensive Google Cast (Chromecast / Google TV)
+
+static NSString *CastMimeTypeForPath(NSString *path, BOOL *outUseHls) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    if (outUseHls) *outUseHls = NO;
+    if ([ext isEqualToString:LPS("webm")]) return LPS("video/webm");
+    if ([ext isEqualToString:LPS("mp4")] || [ext isEqualToString:LPS("m4v")]) return LPS("video/mp4");
+    if ([ext isEqualToString:LPS("mp3")]) return LPS("audio/mpeg");
+    if ([ext isEqualToString:LPS("m4a")] || [ext isEqualToString:LPS("aac")]) return LPS("audio/mp4");
+    if ([ext isEqualToString:LPS("flac")]) return LPS("audio/flac");
+    if ([ext isEqualToString:LPS("wav")]) return LPS("audio/wav");
+    if ([ext isEqualToString:LPS("ogg")] || [ext isEqualToString:LPS("opus")] || [ext isEqualToString:LPS("oga")]) return LPS("audio/ogg");
+    if (outUseHls) *outUseHls = YES;
+    return LPS("application/x-mpegurl");
+}
+
+- (void)hitChromecastBtn:(id)sender {
+    [self presentChromecastPickerFromView:sender];
+}
+
+- (void)presentChromecastPickerFromView:(NSView *)anchor {
+    [[LPCastManager shared] startDiscovery];
+    NSArray<LPCastDevice *> *devs = [[LPCastManager shared] devices];
+    NSMenu *menu = [NSMenu new];
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:LPS("Chromecast / Google TV") action:NULL keyEquivalent:LPS("")];
+    hdr.enabled = NO;
+    [menu addItem:hdr];
+
+    if (devs.count == 0) {
+        NSMenuItem *none = [[NSMenuItem alloc] initWithTitle:LPS("Searching for Chromecast devices…") action:NULL keyEquivalent:LPS("")];
+        none.enabled = NO;
+        [menu addItem:none];
+        NSMenuItem *ref = [[NSMenuItem alloc] initWithTitle:LPS("Refresh Devices") action:@selector(hitRefreshCastDevices:) keyEquivalent:LPS("")];
+        ref.target = self;
+        [menu addItem:ref];
+    } else {
+        for (LPCastDevice *d in devs) {
+            if (!d.supportsVideo && !_audioOnly && self.playingVideo) continue;
+            NSString *title = d.model.length && ![d.model isEqualToString:d.name]
+                ? LPFmt("%@  (%@)", d.name, d.model) : d.name;
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:@selector(pickChromecastDevice:) keyEquivalent:LPS("")];
+            it.target = self;
+            it.representedObject = d;
+            it.image = LPSymbol(d.supportsVideo ? LPS("tv") : LPS("hifispeaker"));
+            if ([self isChromecastCasting] && [_castSession.device.deviceID isEqualToString:d.deviceID]) {
+                it.state = NSControlStateValueOn;
+            }
+            [menu addItem:it];
+        }
+    }
+    if ([self isChromecastCasting]) {
+        [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *disc = [[NSMenuItem alloc] initWithTitle:LPS("Stop Casting (Play on Mac)") action:@selector(hitStopChromecast:) keyEquivalent:LPS("")];
+        disc.target = self;
+        disc.image = LPSymbol(LPS("laptopcomputer"));
+        [menu addItem:disc];
+    }
+    NSView *v = anchor ?: self;
+    NSPoint loc = [v isKindOfClass:LPHudButton.class] ? NSMakePoint(0, v.bounds.size.height + 6) : NSMakePoint(0, 0);
+    [menu popUpMenuPositioningItem:nil atLocation:loc inView:v];
+}
+
+- (void)hitRefreshCastDevices:(id)sender {
+    [[LPCastManager shared] stopDiscovery];
+    [[LPCastManager shared] startDiscovery];
+    LPToastCOnHost([self ownerHost], "Searching for Chromecast / Google TV…");
+}
+
+- (void)hitStopChromecast:(id)sender { [self stopChromecastCasting]; }
+
+- (void)pickChromecastDevice:(NSMenuItem *)item {
+    LPCastDevice *dev = item.representedObject;
+    if (![dev isKindOfClass:LPCastDevice.class]) return;
+    if ([self isChromecastCasting] && [_castSession.device.deviceID isEqualToString:dev.deviceID]) {
+        [self stopChromecastCasting];
+        return;
+    }
+    LPHost *owner = [self ownerHost];
+    if (self.playingVideo && _path.length) {
+        [self startChromecastToDevice:dev];
+    } else if (owner.pane.canvas.photo.image) {
+        [self castPhotoToChromecast:owner.pane.canvas.photo.image path:owner.current device:dev];
+    }
+}
+
+- (void)wireCastSessionCallbacks:(LPCastSession *)sess {
+    __weak LPVideoHostView *weakSelf = self;
+    sess.onStatusUpdate = ^{
+        LPVideoHostView *s = weakSelf;
+        if (!s || s->_castSession != sess) return;
+        [s updateAirPlayCard];
+        [s updateUI];
+        [s syncNowPlayingInfo];
+        LPUpdateToolbarForContext([s ownerHost]);
+    };
+    sess.onMediaFinished = ^{
+        LPVideoHostView *s = weakSelf;
+        if (!s || s->_castSession != sess || s->_castPhotoMode) return;
+        [s handlePlaybackEnded];
+    };
+    sess.onError = ^(NSString *msg) {
+        LPVideoHostView *s = weakSelf;
+        if (!s || s->_castSession != sess) return;
+        LPToastOnHost([s ownerHost], msg ?: LPS("Chromecast error"));
+    };
+    sess.onDisconnect = ^(NSString *reason) {
+        LPVideoHostView *s = weakSelf;
+        if (!s || s->_castSession != sess) return;
+        s->_castSession = nil;
+        LPHlsServer *old = s->_castServer;
+        s->_castServer = nil;
+        StopHlsServerGracefully(old);
+        s->_castTracks = nil;
+        s->_castPhotoMode = NO;
+        [s updateAirPlayCard];
+        [s updateUI];
+        s.needsLayout = YES;
+        LPUpdateToolbarForContext([s ownerHost]);
+        if (reason.length) LPToastOnHost([s ownerHost], reason);
+    };
+}
+
+- (void)startChromecastToDevice:(LPCastDevice *)device {
+    if (!device || !_path.length || _castPreparing) return;
+    _castPreparing = YES;
+    uint64_t gen = ++_airplayGen;
+    NSString *srcPath = _path;
+    BOOL isAudio = _audioOnly;
+    BOOL isStream = LPIsStreamURL(srcPath);
+    double cur = (_pendingInitialSeekSec >= 0.0) ? _pendingInitialSeekSec : [self currentSeconds];
+    double knownDur = [self durationSeconds];
+    BOOL wasPlaying = _wantsPlay || [self isCurrentlyPlaying];
+    float curRate = _speed;
+    uint64_t prefAudio = _engine ? _engine.activeAudioTrack : _savedAudioTrack;
+    uint64_t activeSub = _engine ? _engine.activeSubtitleTrack : _savedSubTrack;
+    _savedAudioTrack = prefAudio;
+    _savedSubTrack = activeSub;
+    NSArray<LPSubCue *> *extSubs = _externalSubs;
+    NSString *extName = _externalSubName;
+    NSString *extLang = _externalSubLang;
+    BOOL extEnabled = _externalSubsEnabled;
+    double subDelay = _subDelaySec;
+    NSArray<LPChapter *> *chaps = _chapters;
+    NSData *artJpg = isAudio ? JPEGDataFromNSImage(_artView.image) : _videoArtworkJPEG;
+    NSString *title = (isAudio && _audioTitle.stringValue.length) ? _audioTitle.stringValue
+                    : (isStream ? srcPath : srcPath.lastPathComponent.stringByDeletingPathExtension);
+    NSString *subtitle = isAudio ? _audioSub.stringValue : nil;
+
+    // Pause local player immediately while TV connects
+    if (_engine) [_engine pause];
+    if (_avPlayer) { _avPlayer.allowsExternalPlayback = NO; [_avPlayer pause]; }
+
+    BOOL reuseSess = (_castSession != nil && _castSession.isConnected &&
+                      [_castSession.device.deviceID isEqualToString:device.deviceID]);
+    if (!reuseSess) {
+        [_castSession disconnectAndStopApp:NO];
+        _castSession = [LPCastSession new];
+        [self wireCastSessionCallbacks:_castSession];
+        [_castSession connectToDevice:device];
+    }
+    _castPhotoMode = NO;
+    _castKnownDuration = knownDur;
+    _pendingInitialSeekSec = -1.0;
+    LPToastOnHost([self ownerHost], LPFmt("Casting to %@…", device.name));
+    [self updateAirPlayCard];
+    self.needsLayout = YES;
+
+    if (isStream) {
+        _castPreparing = NO;
+        NSURL *u = [NSURL URLWithString:srcPath];
+        BOOL hls = [srcPath.lowercaseString containsString:LPS(".m3u8")];
+        [_castSession loadMediaURL:u contentType:hls ? LPS("application/x-mpegurl") : LPS("video/mp4")
+                             isHls:hls isPhoto:NO isAudio:isAudio title:title subtitle:subtitle
+                        artworkURL:nil duration:knownDur startTime:cur autoplay:wasPlaying
+                      playbackRate:curRate tracks:nil activeTrackIDs:nil];
+        return;
+    }
+
+    __weak LPVideoHostView *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL useHls = NO;
+        NSString *mime = CastMimeTypeForPath(srcPath, &useHls);
+        LPHlsServer *srv = [LPHlsServer new];
+        BOOL ok = NO;
+        if (useHls && !isAudio) {
+            ok = [srv startWithPath:srcPath
+                preferredAudioTrack:prefAudio
+                     activeSubTrack:activeSub
+                       externalSubs:extSubs
+                    externalSubName:extName
+                    externalSubLang:extLang
+                externalSubsEnabled:extEnabled
+                        subDelaySec:subDelay
+                         initialSec:cur
+                           chapters:chaps
+                        artworkJPEG:artJpg];
+        } else {
+            ok = [srv startDirectFileWithPath:srcPath
+                                     mimeType:mime
+                                 externalSubs:extSubs
+                              externalSubName:extName
+                              externalSubLang:extLang
+                          externalSubsEnabled:extEnabled
+                                  subDelaySec:subDelay
+                                  artworkJPEG:artJpg];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPVideoHostView *s = weakSelf;
+            if (!s || s->_airplayGen != gen || ![s->_path isEqual:srcPath] || !s->_castSession) {
+                if (s) s->_castPreparing = NO;
+                [srv stop];
+                return;
+            }
+            s->_castPreparing = NO;
+            if (!ok || !srv.mediaURL) {
+                [srv stop];
+                LPToastOnHost([s ownerHost], srv.rejectReason ?: LPS("Couldn’t stream this format to Chromecast"));
+                return;
+            }
+            if (srv.isLocalhostOnly) {
+                LPToastCOnHost([s ownerHost], "Connect Mac to Wi-Fi or Ethernet to Cast");
+            }
+            // Release local AVPlayer/LPMediaEngine decode resources while TV plays
+            LPCastSession *keptCast = s->_castSession;
+            LPHlsServer *oldCastSrv = s->_castServer;
+            s->_castSession = nil;
+            s->_castServer = nil;
+            [s teardownPlayers];
+            s->_castSession = keptCast;
+            s->_castServer = srv;
+            StopHlsServerGracefully(oldCastSrv);
+
+            NSArray<NSDictionary *> *tracks = [srv castSubtitleTracks];
+            NSArray<NSNumber *> *activeIDs = [srv defaultCastSubtitleTrackIDs];
+            s->_castTracks = tracks;
+            s->_wantsPlay = wasPlaying;
+            [keptCast loadMediaURL:srv.mediaURL
+                       contentType:srv.mediaContentType
+                             isHls:srv.isHlsMode
+                           isPhoto:NO
+                           isAudio:isAudio
+                             title:title
+                          subtitle:subtitle
+                        artworkURL:srv.artworkURL
+                          duration:knownDur
+                         startTime:cur
+                          autoplay:wasPlaying
+                      playbackRate:curRate
+                            tracks:tracks
+                    activeTrackIDs:activeIDs];
+            [s setSleepPrevented:YES];
+            [s updateAirPlayCard];
+            [s updateUI];
+            s.needsLayout = YES;
+            LPUpdateToolbarForContext([s ownerHost]);
+        });
+    });
+}
+
+- (void)castPhotoToChromecast:(NSImage *)image path:(NSString *)path device:(id)deviceObj {
+    if (!image) return;
+    LPCastDevice *dev = [deviceObj isKindOfClass:LPCastDevice.class] ? (LPCastDevice *)deviceObj : _castSession.device;
+    if (!dev) return;
+    NSData *jpeg = JPEGDataFromNSImage(image);
+    if (!jpeg.length) return;
+
+    _castPhotoMode = YES;
+    _photoCasting = NO;
+    _audioOnly = NO;
+    _path = path;
+    NSString *title = path.length ? path.lastPathComponent.stringByDeletingPathExtension : LPS("Photo");
+
+    BOOL reuseSess = (_castSession != nil && _castSession.isConnected &&
+                      [_castSession.device.deviceID isEqualToString:dev.deviceID]);
+    if (!reuseSess) {
+        [_castSession disconnectAndStopApp:NO];
+        _castSession = [LPCastSession new];
+        [self wireCastSessionCallbacks:_castSession];
+        [_castSession connectToDevice:dev];
+        LPToastOnHost([self ownerHost], LPFmt("Casting photos to %@…", dev.name));
+    }
+
+    NSURL *url = nil;
+    if (_castServer && _castServer.isPhotoMode && !_castServer.isHlsMode) {
+        url = [_castServer updateCastPhotoJPEG:jpeg title:title];
+    } else {
+        LPHlsServer *srv = [LPHlsServer new];
+        if ([srv startCastPhotoJPEG:jpeg title:title]) {
+            LPHlsServer *old = _castServer;
+            _castServer = srv;
+            StopHlsServerGracefully(old);
+            url = srv.mediaURL;
+        }
+    }
+    if (!url) return;
+    [_castSession loadMediaURL:url contentType:LPS("image/jpeg") isHls:NO isPhoto:YES isAudio:NO
+                         title:title subtitle:nil artworkURL:nil duration:0 startTime:0
+                      autoplay:YES playbackRate:1.0f tracks:nil activeTrackIDs:nil];
+    LPUpdateToolbarForContext([self ownerHost]);
+}
+
+- (void)stopChromecastCasting {
+    if (!_castSession && !_castServer) return;
+    double cur = _castSession ? _castSession.currentTime : 0.0;
+    BOOL wasPhoto = _castPhotoMode;
+    NSString *resumePath = _path;
+    LPCastSession *oldSess = _castSession;
+    LPHlsServer *oldSrv = _castServer;
+    _castSession = nil;
+    _castServer = nil;
+    _castTracks = nil;
+    _castPhotoMode = NO;
+    _castPreparing = NO;
+    [oldSess disconnectAndStopApp:YES];
+    StopHlsServerGracefully(oldSrv);
+    [self updateAirPlayCard];
+    self.needsLayout = YES;
+    LPUpdateToolbarForContext([self ownerHost]);
+
+    if (!wasPhoto && resumePath.length && !self.hidden) {
+        LPToastCOnHost([self ownerHost], "Switched playback back to Mac");
+        [self openPath:resumePath];
+        if (cur > 1.0) [self seekTo:cur];
+    } else if (wasPhoto) {
+        LPToastCOnHost([self ownerHost], "Stopped casting to Chromecast");
+    }
 }
 
 - (void)swapHlsItemURL:(NSURL *)url seekTo:(double)sec wantPlay:(BOOL)wantPlay openPickerOnReady:(BOOL)openPicker {
@@ -7460,8 +8112,12 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 }
 
 - (void)openPath:(NSString *)path {
-    // Stay continuously connected to Apple TV across episodes / next video in folder!
+    // Stay continuously connected to Apple TV or Chromecast / Google TV across episodes and tracks!
     BOOL keepAirPlay = (!_compactMode && _avPlayer != nil && _avPlayer.isExternalPlaybackActive);
+    BOOL keepCast = (!_compactMode && !keepAirPlay && _castSession != nil && _castSession.isConnected);
+    LPCastDevice *keptCastDev = keepCast ? _castSession.device : nil;
+    LPCastSession *keptCastSess = keepCast ? _castSession : nil;
+    LPHlsServer *keptCastSrv = keepCast ? _castServer : nil;
     AVPlayer *keptPlayer = keepAirPlay ? _avPlayer : nil;
     AVPlayerLayer *keptLayer = keepAirPlay ? _avLayer : nil;
     AVPictureInPictureController *keptPip = keepAirPlay ? _pip : nil;
@@ -7471,6 +8127,9 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         if (_avEndObs) { [NSNotificationCenter.defaultCenter removeObserver:_avEndObs]; _avEndObs = nil; }
         _avPlayer = nil; _avLayer = nil; _pip = nil; _hlsServer = nil;
     }
+    if (keepCast) {
+        _castSession = nil; _castServer = nil;
+    }
     [self stop];
     if (keepAirPlay) {
         _avPlayer = keptPlayer;
@@ -7478,7 +8137,12 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         _pip = keptPip;
         _routePicker.player = _avPlayer;
     }
+    if (keepCast) {
+        _castSession = keptCastSess;
+        _castServer = keptCastSrv;
+    }
     _photoCasting = NO;
+    _castPhotoMode = NO;
     _openGen++;
     _path = path;
     _routeDetector.routeDetectionEnabled = !_compactMode;
@@ -7521,7 +8185,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     _speedBtn.title = LPS("1×");
     _subLabel.hidden = YES;
     _audioCard.hidden = YES;
-    _airplayCard.hidden = !keepAirPlay;
+    _airplayCard.hidden = !(keepAirPlay || keepCast);
     _airplayRetryBtn.hidden = YES;
     _previewCard.hidden = YES;
     _lastPreviewThumb = nil;
@@ -7532,7 +8196,14 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 
     double resumeSec = _compactMode ? 0.0 : LoadResumePosition(path);
 
-    if (keepAirPlay && !_audioOnly && (_isDemuxed || (_externalSubsEnabled && _externalSubs.count > 0 && !LPIsPhotoURI(path) && !LPIsStreamURL(path)))) {
+    if (keepCast && keptCastDev) {
+        // Continuous Chromecast / Google TV casting across episodes or audio tracks on the same session!
+        if (_audioOnly) [self setupAudioCardForPath:path asset:LPIsDemuxedPath(path) ? nil : [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil]];
+        else if (LPIsDemuxedPath(path)) _mkvPreviewGen = [[LPMkvPreviewGen alloc] initWithPath:path];
+        if (resumeSec > 5.0) _pendingInitialSeekSec = resumeSec;
+        [self captureVideoArtworkForPath:path asset:nil];
+        [self startChromecastToDevice:keptCastDev];
+    } else if (keepAirPlay && !_audioOnly && (_isDemuxed || (_externalSubsEnabled && _externalSubs.count > 0 && !LPIsPhotoURI(path) && !LPIsStreamURL(path)))) {
         // Continuous AirPlay across MKV/TS/FLV or MP4+subs episodes on the exact same Apple TV session!
         _hlsServer = keptOldSrv;
         _isDemuxed = NO;
@@ -7704,6 +8375,11 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     if (_avLayer) { [_avLayer removeFromSuperlayer]; _avLayer = nil; }
     if (_engine) { [_engine close]; [_engine.displayLayer removeFromSuperlayer]; _engine = nil; }
     if (_hlsServer) { [_hlsServer stop]; _hlsServer = nil; }
+    if (_castSession) { [_castSession disconnectAndStopApp:NO]; _castSession = nil; }
+    if (_castServer) { [_castServer stop]; _castServer = nil; }
+    _castTracks = nil;
+    _castPhotoMode = NO;
+    _castPreparing = NO;
     if (_remuxTempPath) { [NSFileManager.defaultManager removeItemAtPath:_remuxTempPath error:nil]; _remuxTempPath = nil; }
     _airplayCard.hidden = YES;
     _airplayRetryBtn.hidden = YES;
@@ -7755,6 +8431,10 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 }
 
 - (double)durationSeconds {
+    if ([self isChromecastCasting]) {
+        double d = _castSession.duration;
+        return d > 0 ? d : _castKnownDuration;
+    }
     if (_engine) return _engine.duration;
     CMTime d = _avPlayer.currentItem.duration;
     double sec = CMTIME_IS_NUMERIC(d) ? CMTimeGetSeconds(d) : 0.0;
@@ -7762,6 +8442,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 }
 
 - (double)currentSeconds {
+    if ([self isChromecastCasting]) return _castSession.currentTime;
     if (_engine) return [_engine currentTime];
     CMTime t = _avPlayer.currentTime;
     double sec = CMTIME_IS_NUMERIC(t) ? CMTimeGetSeconds(t) : 0.0;
@@ -7769,6 +8450,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 }
 
 - (BOOL)isCurrentlyPlaying {
+    if ([self isChromecastCasting]) return _castSession.isPlaying || (_castSession.isBuffering && _wantsPlay);
     if (_engine) return [_engine isPlaying];
     if (!_avPlayer) return NO;
     AVPlayerTimeControlStatus st = _avPlayer.timeControlStatus;
@@ -7835,8 +8517,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     static int npTick = 0;
     if ((++npTick % 20) == 0 && activeMediaHost == self) [self syncNowPlayingInfo];
 
-    // Local subtitle overlay (suppressed during AirPlay or when AVPlayer renders native WebVTT/tx3g subs)
-    BOOL hideLocalSub = casting || [self hasActiveAVLegibleTrack];
+    // Local subtitle overlay (suppressed during AirPlay, Chromecast, or native AVPlayer legible subs)
+    BOOL hideLocalSub = casting || [self isChromecastCasting] || [self hasActiveAVLegibleTrack];
     int64_t ms = (int64_t)((cur - _subDelaySec) * 1000.0);
     NSString *subText = @"";
     if (!hideLocalSub) {
@@ -7872,7 +8554,9 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     if (wasPlaying) {
         _wantsPlay = NO;
         _tvStallSince = 0;
-        if (_engine) [_engine pause]; else [_avPlayer pause];
+        if ([self isChromecastCasting]) [_castSession pause];
+        else if (_engine) [_engine pause];
+        else [_avPlayer pause];
         if (_path.length) SaveResumePosition(_path, [self currentSeconds], [self durationSeconds]);
     } else {
         [self dismissFrameTextOverlay];
@@ -7881,7 +8565,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         _tvRecoveryAttempts = 0;
         double cur = [self currentSeconds], dur = [self durationSeconds];
         if (dur > 0 && cur >= dur - 0.15) [self seekTo:0];
-        if (_engine) [_engine play];
+        if ([self isChromecastCasting]) [_castSession play];
+        else if (_engine) [_engine play];
         else {
             [_avPlayer play];
             if (fabsf(_speed - 1.0f) > 0.01f) _avPlayer.rate = _speed;
@@ -7905,7 +8590,9 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     [self dismissFrameTextOverlay];
     double dur = [self durationSeconds];
     double target = dur > 0 ? MAX(0, MIN(dur, seconds)) : MAX(0, seconds);
-    if (_engine) [_engine seekToSeconds:target];
+    if ([self isChromecastCasting]) {
+        [_castSession seekTo:target];
+    } else if (_engine) [_engine seekToSeconds:target];
     else if (_avPlayer) {
         CMTime tol = tolerant ? CMTimeMake(1, 2) : kCMTimeZero;
         [_avPlayer seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:tol toleranceAfter:tol];
@@ -7936,6 +8623,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     _volBar.value = _volume;
     _volBar.needsDisplay = YES;
     if (_muted && _volume > 0) _muted = NO;
+    if ([self isChromecastCasting]) [_castSession setVolume:MIN(1.0f, _volume) muted:_muted];
     if (_engine) { _engine.muted = _muted; _engine.volume = _volume; }
     if (_avPlayer) {
         _avPlayer.muted = _muted;
@@ -7960,7 +8648,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     _speedBtn.title = (fabsf(_speed - roundf(_speed)) < 0.01f)
         ? LPFmt("%.0f×", _speed)
         : LPFmt("%.2g×", _speed);
-    if (_engine) _engine.rate = _speed;
+    if ([self isChromecastCasting]) [_castSession setPlaybackRate:_speed];
+    else if (_engine) _engine.rate = _speed;
     else if (_avPlayer.rate > 0) _avPlayer.rate = _speed;
     [self syncNowPlayingInfo];
     if (announce) [self flashCenterBadge:LPFmt("Speed %@", _speedBtn.title) persistent:NO];
@@ -7984,7 +8673,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 
 - (void)toggleMute:(id)sender {
     _muted = !_muted;
-    if (_engine) _engine.muted = _muted;
+    if ([self isChromecastCasting]) [_castSession setVolume:MIN(1.0f, _volume) muted:_muted];
+    else if (_engine) _engine.muted = _muted;
     else _avPlayer.muted = _muted;
     _muteBtn.image = LPSymbol(_muted ? LPS("speaker.slash.fill") : LPS("speaker.wave.2.fill"));
     [self flashCenterBadge:_muted ? LPS("Muted") : LPS("Unmuted") persistent:NO];
@@ -8198,6 +8888,31 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 
 - (void)reloadAirPlaySubtitlesIfNeeded {
     if (_audioOnly || !_path.length || LPIsPhotoURI(_path) || LPIsStreamURL(_path)) return;
+    if ([self isChromecastCasting] && _castServer && !_castPhotoMode) {
+        [_castServer updateExternalSubs:_externalSubs
+                                   name:_externalSubName
+                                   lang:_externalSubLang
+                                enabled:_externalSubsEnabled
+                               delaySec:_subDelaySec];
+        NSArray<NSDictionary *> *tracks = [_castServer castSubtitleTracks];
+        NSArray<NSNumber *> *activeIDs = _externalSubsEnabled ? [_castServer defaultCastSubtitleTrackIDs] : @[];
+        _castTracks = tracks;
+        [_castSession loadMediaURL:_castServer.mediaURL
+                       contentType:_castServer.mediaContentType
+                             isHls:_castServer.isHlsMode
+                           isPhoto:NO
+                           isAudio:NO
+                             title:_path.lastPathComponent.stringByDeletingPathExtension
+                          subtitle:nil
+                        artworkURL:_castServer.artworkURL
+                          duration:[self durationSeconds]
+                         startTime:[self currentSeconds]
+                          autoplay:_wantsPlay || [self isCurrentlyPlaying]
+                      playbackRate:_speed
+                            tracks:tracks
+                    activeTrackIDs:activeIDs];
+        return;
+    }
     if (_hlsServer != nil && !_hlsServer.isPhotoMode && _avPlayer) {
         // Update WebVTT tracks IN-PLACE on the exact same HTTP port (zero AirPlay disconnect!).
         NSURL *u = [_hlsServer updateExternalSubs:_externalSubs
@@ -8284,8 +8999,33 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     if (_path.length && !_compactMode) SaveSubDelay(_path, _subDelaySec);
     LPToast(LPFmt("Subtitle sync · %+.2fs", _subDelaySec));
     [self updateUI];
-    // Live-refresh Apple TV WebVTT segments after 0.45s debounce on the same HTTP port!
-    if (_hlsServer && !_hlsServer.isPhotoMode && _avPlayer) {
+    // Live-refresh Apple TV or Chromecast WebVTT segments after 0.45s debounce on the same HTTP port!
+    if ([self isChromecastCasting] && _castServer && !_castPhotoMode) {
+        [_subSyncTimer invalidate];
+        __weak LPVideoHostView *weakSelf = self;
+        _subSyncTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
+            LPVideoHostView *s = weakSelf;
+            if (!s || ![s isChromecastCasting] || !s->_castServer) return;
+            [s->_castServer updateSubDelaySec:s->_subDelaySec];
+            NSArray<NSDictionary *> *tracks = [s->_castServer castSubtitleTracks];
+            NSArray<NSNumber *> *activeIDs = s->_castSession.activeTrackIDs;
+            s->_castTracks = tracks;
+            [s->_castSession loadMediaURL:s->_castServer.mediaURL
+                              contentType:s->_castServer.mediaContentType
+                                    isHls:s->_castServer.isHlsMode
+                                  isPhoto:NO
+                                  isAudio:NO
+                                    title:s->_path.lastPathComponent.stringByDeletingPathExtension
+                                 subtitle:nil
+                               artworkURL:s->_castServer.artworkURL
+                                 duration:[s durationSeconds]
+                                startTime:[s currentSeconds]
+                                 autoplay:s->_wantsPlay || [s isCurrentlyPlaying]
+                             playbackRate:s->_speed
+                                   tracks:tracks
+                           activeTrackIDs:activeIDs];
+        }];
+    } else if (_hlsServer && !_hlsServer.isPhotoMode && _avPlayer) {
         [_subSyncTimer invalidate];
         __weak LPVideoHostView *weakSelf = self;
         _subSyncTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
@@ -8334,7 +9074,23 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
 - (void)showTracksMenu:(NSButton *)sender {
     NSMenu *menu = [NSMenu new];
     BOOL addedSubHeader = NO;
-    if (_engine) {
+    if ([self isChromecastCasting] && _castTracks.count > 0) {
+        NSMenuItem *sh = [[NSMenuItem alloc] initWithTitle:LPS("Subtitles") action:NULL keyEquivalent:LPS("")];
+        sh.enabled = NO; [menu addItem:sh];
+        addedSubHeader = YES;
+        NSInteger activeTid = _castSession.activeTrackIDs.count ? _castSession.activeTrackIDs.firstObject.integerValue : 0;
+        NSMenuItem *off = [[NSMenuItem alloc] initWithTitle:LPS("Off") action:@selector(pickCastSub:) keyEquivalent:LPS("")];
+        off.target = self; off.representedObject = @0;
+        off.state = (activeTid == 0) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:off];
+        for (NSDictionary *tr in _castTracks) {
+            NSNumber *tid = tr[LPS("trackId")];
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:tr[LPS("name")] ?: LPS("Subtitles") action:@selector(pickCastSub:) keyEquivalent:LPS("")];
+            it.target = self; it.representedObject = tid;
+            it.state = (activeTid == tid.integerValue) ? NSControlStateValueOn : NSControlStateValueOff;
+            [menu addItem:it];
+        }
+    } else if (_engine) {
         if (_engine.audioTracks.count) {
             NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:LPS("Audio Tracks") action:NULL keyEquivalent:LPS("")];
             h.enabled = NO; [menu addItem:h];
@@ -8396,7 +9152,7 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         NSMenuItem *sh = [[NSMenuItem alloc] initWithTitle:LPS("Subtitles") action:NULL keyEquivalent:LPS("")];
         sh.enabled = NO; [menu addItem:sh];
     }
-    if (_externalSubs.count && !_hlsServer) {
+    if (_externalSubs.count && !_hlsServer && ![self isChromecastCasting]) {
         NSString *lbl = _externalSubName.length ? LPFmt("%@ (External)", _externalSubName) : LPS("External Subtitles");
         NSMenuItem *ext = [[NSMenuItem alloc] initWithTitle:lbl action:@selector(toggleExtSubs:) keyEquivalent:LPS("")];
         ext.target = self; ext.state = _externalSubsEnabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -8443,6 +9199,8 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
         [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *cast = [[NSMenuItem alloc] initWithTitle:LPS("AirPlay to TV…") action:@selector(hitCastRemux:) keyEquivalent:LPS("")];
         cast.target = self; [menu addItem:cast];
+        NSMenuItem *gcast = [[NSMenuItem alloc] initWithTitle:LPS("Cast to Chromecast / Google TV…") action:@selector(hitChromecastBtn:) keyEquivalent:LPS("")];
+        gcast.target = self; [menu addItem:gcast];
         if ([self hasActiveHlsOrAirPlay]) {
             NSMenuItem *rec = [[NSMenuItem alloc] initWithTitle:LPS("Reconnect AirPlay") action:@selector(hitResetAirPlay:) keyEquivalent:LPS("")];
             rec.target = self; [menu addItem:rec];
@@ -8451,6 +9209,12 @@ static void StopHlsServerGracefully(LPHlsServer *srv) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 6) inView:sender];
 }
 
+- (void)pickCastSub:(NSMenuItem *)it {
+    NSInteger tid = [it.representedObject integerValue];
+    if (![self isChromecastCasting]) return;
+    [_castSession setActiveTrackIDs:tid > 0 ? @[@(tid)] : @[]];
+    [self updateAirPlayCard];
+}
 - (void)pickAudio:(NSMenuItem *)it {
     uint64_t num = [it.representedObject unsignedLongLongValue];
     [_engine selectAudioTrack:num];

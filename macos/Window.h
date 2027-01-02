@@ -202,6 +202,76 @@ void LPToastOnHostMain(LPHost *target, NSString *text);
 void LPToastCOnHostMain(LPHost *target, const char *text);
 void LPToastAndChangeOnHostMain(LPHost *target, NSString *text, BOOL changed);
 void LPUpdateToolbarForContext(LPHost *target);
+extern NSNotificationName const LPCastDevicesDidChangeNotification;
+
+LP_DIRECT_MEMBERS
+@interface LPCastDevice : NSObject
+@property (nonatomic) NSString *deviceID;
+@property (nonatomic) NSString *name;
+@property (nonatomic) NSString *model;
+@property (nonatomic) NSString *host;
+@property (nonatomic) uint16_t port;
+@property (nonatomic) BOOL supportsVideo;
+@end
+
+LP_DIRECT_MEMBERS
+@interface LPCastManager : NSObject
++ (instancetype)shared;
+- (void)startDiscovery;
+- (void)stopDiscovery;
+- (NSArray<LPCastDevice *> *)devices;
+- (BOOL)hasDevices;
+@end
+
+LP_DIRECT_MEMBERS
+@interface LPCastSession : NSObject
+@property (nonatomic, readonly) LPCastDevice *device;
+@property (nonatomic, readonly) BOOL isConnected;
+@property (nonatomic, readonly) BOOL isReadyForMedia;
+@property (nonatomic, readonly) NSString *playerState;
+@property (nonatomic, readonly) BOOL isPlaying;
+@property (nonatomic, readonly) BOOL isBuffering;
+@property (nonatomic, readonly) double currentTime;
+@property (nonatomic, readonly) double duration;
+@property (nonatomic, readonly) float volumeLevel;
+@property (nonatomic, readonly) BOOL isMuted;
+@property (nonatomic, readonly) NSArray<NSNumber *> *activeTrackIDs;
+@property (nonatomic, copy) void (^onReady)(void);
+@property (nonatomic, copy) void (^onStatusUpdate)(void);
+@property (nonatomic, copy) void (^onMediaFinished)(void);
+@property (nonatomic, copy) void (^onError)(NSString *message);
+@property (nonatomic, copy) void (^onDisconnect)(NSString *reason);
+- (void)connectToDevice:(LPCastDevice *)device;
+- (void)loadMediaURL:(NSURL *)url
+         contentType:(NSString *)contentType
+               isHls:(BOOL)isHls
+             isPhoto:(BOOL)isPhoto
+             isAudio:(BOOL)isAudio
+               title:(NSString *)title
+            subtitle:(NSString *)subtitle
+          artworkURL:(NSURL *)artworkURL
+            duration:(double)duration
+           startTime:(double)startTime
+            autoplay:(BOOL)autoplay
+        playbackRate:(float)rate
+              tracks:(NSArray<NSDictionary *> *)tracks
+      activeTrackIDs:(NSArray<NSNumber *> *)activeTrackIDs;
+- (void)play;
+- (void)pause;
+- (void)seekTo:(double)seconds;
+- (void)setPlaybackRate:(float)rate;
+- (void)setVolume:(float)level muted:(BOOL)muted;
+- (void)setActiveTrackIDs:(NSArray<NSNumber *> *)trackIDs;
+- (void)stopMedia;
+- (void)disconnectAndStopApp:(BOOL)stopApp;
+@end
+
+NSImage *LPCastGlyphImage(BOOL active);
+NSData *LPCastEncodeMessage(NSString *sourceId, NSString *destId, NSString *ns, NSString *jsonPayload);
+BOOL LPCastDecodeMessage(const uint8_t *bytes, size_t len,
+                         NSString **outSource, NSString **outDest,
+                         NSString **outNs, NSString **outPayload);
+
 void LPGrabVideoFrame(LPHost *target, NSString *path);
 void LPRemuxToMP4(LPHost *target, NSString *path);
 void LPPresentOpenURLSheet(LPHost *target);

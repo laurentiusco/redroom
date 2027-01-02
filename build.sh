@@ -53,7 +53,7 @@ clang -arch arm64 -mmacosx-version-min=15.0 \
   -framework CoreServices -framework QuartzCore -framework UniformTypeIdentifiers -framework Vision \
   -framework Photos -framework CoreLocation -framework AVFoundation -framework AVKit -framework CoreMedia \
   -framework VideoToolbox -framework AudioToolbox -framework MediaToolbox -framework MediaPlayer -framework IOKit \
-  -framework MediaAccessibility -framework CoreAudio -framework Security \
+  -framework MediaAccessibility -framework CoreAudio -framework Security -framework Network \
   -o build/Redroom
 strip -x build/Redroom
 strip build/Redroom

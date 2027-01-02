@@ -110,16 +110,17 @@ void LPUpdateToolbarForContext(LPHost *target) {
     BOOL isMedia = isVideo || isAudio;
 
     LPVideoHostView *vh = target.pane.canvas.videoHost;
-    BOOL casting = vh.isAirPlayCasting;
+    BOOL casting = vh.isAirPlayCasting || vh.isChromecastCasting;
+    BOOL hasCastDevs = [[LPCastManager shared] hasDevices];
     BOOL zoomedVideo = isVideo && !isAudio && vh && vh.zoomScale > 1.005;
 
     BOOL showGrid     = hasPhoto && count > 1;
     BOOL showZoomBtns = hasPhoto && !isMedia;
     BOOL showZoomPill = hasPhoto && ((!isMedia) || grid || zoomedVideo);
     BOOL showPiP      = isVideo && !isAudio && !grid;
-    // On video, AirPlay lives directly in the bottom video HUD (no duplicate toolbar icon);
-    // on audio, keep AirPlay in the toolbar; on photos, show it only when actively casting or AirPlay TV detected.
-    BOOL showAirPlay  = hasPhoto && !grid && (isAudio || (!isVideo && vh && (casting || vh.hasAirPlayRoutes)));
+    // On video, AirPlay/Cast live directly in the bottom video HUD (no duplicate toolbar icon);
+    // on audio, keep Cast in the toolbar; on photos, show it when actively casting or a TV is detected.
+    BOOL showAirPlay  = hasPhoto && !grid && (isAudio || (!isVideo && (casting || (vh && vh.hasAirPlayRoutes) || hasCastDevs)));
     BOOL showCompress = hasPhoto && !isMedia && !isStream && !grid;
     BOOL showPlay     = hasPhoto && !isMedia && !grid && count > 1;
     BOOL showShare    = hasPhoto && !isStream;
@@ -142,11 +143,13 @@ void LPUpdateToolbarForContext(LPHost *target) {
     }
     NSButton *airBtn = target.buttons[LPS("airplayCast")];
     if (airBtn) {
-        airBtn.image = LPSymbol(LPS(isAudio ? "airplayaudio" : "airplayvideo"));
+        BOOL gcast = vh && vh.isChromecastCasting;
+        airBtn.image = gcast ? LPCastGlyphImage(YES) : LPSymbol(LPS(isAudio ? "airplayaudio" : "airplayvideo"));
         airBtn.contentTintColor = casting ? NSColor.controlAccentColor : nil;
-        airBtn.alphaValue = (casting || !vh || vh.hasAirPlayRoutes) ? 1.0 : 0.6;
-        NSString *airTip = LPS(casting ? "AirPlay active — click to switch or disconnect"
-                               : (isMedia ? "AirPlay / Cast" : "AirPlay Photo / Slideshow to TV"));
+        airBtn.alphaValue = (casting || !vh || vh.hasAirPlayRoutes || hasCastDevs) ? 1.0 : 0.6;
+        NSString *airTip = LPS(gcast ? "Chromecast active — click to switch or disconnect"
+                               : (casting ? "AirPlay active — click to switch or disconnect"
+                               : (isMedia ? "AirPlay / Cast" : "Cast Photo / Slideshow to TV")));
         if (![airBtn.toolTip isEqualToString:airTip]) {
             airBtn.toolTip = airTip;
             target.toolbarItems[LPS("airplayCast")].toolTip = airTip;
@@ -447,6 +450,7 @@ NSMenu *LPContextMenu(NSString *path) {
             if (isVideo) AddItemC(menu, target, path, "Picture in Picture", "togglePiP", "pip.enter");
         }
         AddItemC(menu, target, path, "AirPlay / Cast…", "airplayCast", "airplayvideo");
+        AddItemC(menu, target, path, "Cast to Chromecast / Google TV…", "castChromecast", "tv");
         if (vh && vh.playingVideo && !isAudio && [vh hasActiveHlsOrAirPlay]) {
             AddItemC(menu, target, path, "Reconnect AirPlay", "resetAirPlay", "arrow.clockwise");
         }
@@ -463,6 +467,7 @@ NSMenu *LPContextMenu(NSString *path) {
     if (canModify) AddItemC(menu, target, path, "Move to Folder…", "moveTo", "folder.badge.gearshape");
     if (!isMedia) {
         AddItemC(menu, target, path, "AirPlay Photo to TV…", "airplayCast", "airplayvideo");
+        AddItemC(menu, target, path, "Cast Photo to Chromecast / Google TV…", "castChromecast", "tv");
     }
     if (!isMedia && !isSVG) AddItemC(menu, target, path, "Set as Wallpaper", "wallpaper", "desktopcomputer");
 
@@ -606,7 +611,9 @@ void redroom_action(TEXT(action), TEXT(file)) {
         if (vh.playingVideo) [vh onOnlineSubtitlesToggled:next];
     } else if (CMD("searchSubtitles")) [vh presentOnlineSubtitleSearch];
     else if (CMD("airplayCast")) {
-        if (vh.playingVideo) {
+        if (vh.isChromecastCasting) {
+            [vh presentChromecastPickerFromView:target.buttons[LPS("airplayCast")] ?: target.pane];
+        } else if (vh.playingVideo) {
             [vh triggerAirPlayOrRemux];
         } else if (target.pane.canvas.photo.image) {
             if (!target.pane.canvas.videoHost) {
@@ -616,8 +623,23 @@ void redroom_action(TEXT(action), TEXT(file)) {
                 [target.pane.canvas addSubview:v];
                 target.pane.canvas.videoHost = v;
             }
-            [target.pane.canvas.videoHost castPhotoImage:target.pane.canvas.photo.image path:target.current openPicker:YES];
+            if (!target.pane.canvas.videoHost.hasAirPlayRoutes && [[LPCastManager shared] hasDevices]) {
+                [target.pane.canvas.videoHost presentChromecastPickerFromView:target.buttons[LPS("airplayCast")] ?: target.pane];
+            } else {
+                [target.pane.canvas.videoHost castPhotoImage:target.pane.canvas.photo.image path:target.current openPicker:YES];
+            }
         }
+    }
+    else if (CMD("castChromecast")) {
+        if (!target.pane.canvas.videoHost) {
+            LPVideoHostView *v = [[LPVideoHostView alloc] initWithFrame:target.pane.canvas.bounds];
+            v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            v.hidden = YES;
+            [target.pane.canvas addSubview:v];
+            target.pane.canvas.videoHost = v;
+        }
+        NSView *anchor = target.buttons[LPS("airplayCast")] ?: target.pane;
+        [target.pane.canvas.videoHost presentChromecastPickerFromView:anchor];
     }
     else if (CMD("pickColor")) LPPickScreenColor(target);
     else if (CMD("liveText")) [target.pane.canvas toggleLiveTextHighlight];

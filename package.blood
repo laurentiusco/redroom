@@ -12,7 +12,7 @@ Package {
                 "CoreServices", "QuartzCore", "UniformTypeIdentifiers", "Vision",
                 "Photos", "CoreLocation", "AVFoundation", "AVKit", "CoreMedia",
                 "VideoToolbox", "AudioToolbox", "MediaToolbox", "MediaPlayer", "IOKit",
-                "MediaAccessibility", "CoreAudio", "Security",
+                "MediaAccessibility", "CoreAudio", "Security", "Network",
             ]
         }
     }

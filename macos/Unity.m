@@ -5,6 +5,7 @@
 #include "Photos.m"
 #include "Sidebar.m"
 #include "Grid.m"
+#include "Cast.m"
 #include "Video.m"
 #include "Canvas.m"
 #include "Tools.m"

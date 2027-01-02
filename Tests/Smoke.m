@@ -537,6 +537,21 @@ static void CheckWindow(NSURL *folder) {
     CHECK([pUrl containsString:@"Redroom-1.15.0-macos-arm64.zip"]);
     CHECK([pNotes containsString:@"Faster startup"] && ![pNotes containsString:@"<li>"]);
     CHECK(appDelegate.commands[@"checkUpdates"] != nil && appDelegate.commands[@"autoCheckUpdates"] != nil);
+
+    // CastV2 protobuf wire encode/decode round-trip + menu/icon checks
+    NSString *castJson = @"{\"type\":\"LOAD\",\"requestId\":42,\"media\":{\"hlsSegmentFormat\":\"fmp4\"}}";
+    NSData *castFrame = LPCastEncodeMessage(@"sender-redroom", @"web-1", @"urn:x-cast:com.google.cast.media", castJson);
+    CHECK(castFrame.length > 4);
+    const uint8_t *cf = (const uint8_t *)castFrame.bytes;
+    uint32_t flen = ((uint32_t)cf[0] << 24) | ((uint32_t)cf[1] << 16) | ((uint32_t)cf[2] << 8) | cf[3];
+    CHECK(flen == castFrame.length - 4);
+    NSString *dSrc = nil, *dDst = nil, *dNs = nil, *dPay = nil;
+    CHECK(LPCastDecodeMessage(cf + 4, flen, &dSrc, &dDst, &dNs, &dPay));
+    CHECK([dSrc isEqualToString:@"sender-redroom"] && [dDst isEqualToString:@"web-1"]);
+    CHECK([dNs isEqualToString:@"urn:x-cast:com.google.cast.media"] && [dPay isEqualToString:castJson]);
+    CHECK(LPCastGlyphImage(NO).isValid && LPCastGlyphImage(YES).isValid);
+    CHECK(appDelegate.commands[@"castChromecast"] != nil);
+    CHECK(LPCastManager.shared != nil);
 }
 
 // Exercise the actual window controllers without registering Finder services,

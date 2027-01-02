@@ -397,6 +397,12 @@ static BOOL LPHandleCustomURL(LPApp *app, NSURL *url) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!primary.window.attachedSheet) LPCheckForUpdates(primary, NO);
     });
+    [[LPCastManager shared] startDiscovery];
+    [NSNotificationCenter.defaultCenter addObserverForName:LPCastDevicesDidChangeNotification object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification *n) {
+        for (LPHost *w in appDelegate.windows) LPUpdateToolbarForContext(w);
+    }];
 
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         LPHost *winHost = [event.window.delegate isKindOfClass:LPHost.class] ? (LPHost *)event.window.delegate : nil;
@@ -439,7 +445,11 @@ static BOOL LPHandleCustomURL(LPApp *app, NSURL *url) {
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (void)applicationWillTerminate:(NSNotification *)note {
-    for (LPHost *w in [self.windows copy]) [w stopWatch];
+    [[LPCastManager shared] stopDiscovery];
+    for (LPHost *w in [self.windows copy]) {
+        [w.pane.canvas.videoHost stopChromecastCasting];
+        [w stopWatch];
+    }
 }
 - (void)openInRedroom:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
     OpenURLsSmart(self, Files(pb), NO);
@@ -528,7 +538,7 @@ static __attribute__((noinline)) BOOL CmdIn(const char *cmd, const char *pipeLis
         return !isAudio && !LPIsStreamURL(cur);
     }
     if (strcmp(cmd, "remuxMP4") == 0) return !bulk && LPCanReadDiskFile(cur) && isVideo && LPIsDemuxedPath(cur);
-    if (strcmp(cmd, "airplayCast") == 0) return (hasPhoto || playingVid) && !inGrid;
+    if (strcmp(cmd, "airplayCast") == 0 || strcmp(cmd, "castChromecast") == 0) return (hasPhoto || playingVid) && !inGrid;
     if (strcmp(cmd, "resetAirPlay") == 0) return playingVid && !vh.isAudioOnly && !inGrid && [vh hasActiveHlsOrAirPlay];
     if (strcmp(cmd, "toggleLoop") == 0) {
         item.state = (playingVid && [vh isLooping]) ? NSControlStateValueOn : NSControlStateValueOff;

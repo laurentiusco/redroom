@@ -434,7 +434,9 @@ LP_DIRECT_MEMBERS
     BOOL pathChanged = ![_path isEqual:path];
     BOOL reset = pathChanged || !NSEqualSizes(_photo.frame.size, image.pixels);
     [self stopFrameAnimation];
-    BOOL keepPhotoCast = (_videoHost && _videoHost.isAirPlayCasting);
+    BOOL keepAirPlayPhoto = (_videoHost && _videoHost.isAirPlayCasting);
+    BOOL keepCastPhoto = (_videoHost && _videoHost.isChromecastCasting);
+    BOOL keepPhotoCast = keepAirPlayPhoto || keepCastPhoto;
     if (pathChanged) {
         [self stopLivePlayer];
         if (keepPhotoCast) {
@@ -469,8 +471,10 @@ LP_DIRECT_MEMBERS
         return;
     }
     if (reset || pathChanged) [self scheduleLiveTextScanForImage:image.image path:path];
-    if (keepPhotoCast && image.image) {
+    if (keepAirPlayPhoto && image.image) {
         [_videoHost castPhotoImage:image.image path:path openPicker:NO];
+    } else if (keepCastPhoto && image.image) {
+        [_videoHost castPhotoToChromecast:image.image path:path device:nil];
     }
     if (image.frames.count > 1 && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         _animFrames = image.frames;

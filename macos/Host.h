@@ -192,8 +192,12 @@ LP_DIRECT_MEMBERS
 - (void)presentOnlineSubtitleSearch;
 - (void)onOnlineSubtitlesToggled:(BOOL)enabled;
 - (BOOL)isAirPlayCasting;
+- (BOOL)isChromecastCasting;
 - (BOOL)hasAirPlayRoutes;
 - (void)castPhotoImage:(NSImage *)image path:(NSString *)path openPicker:(BOOL)openPicker;
+- (void)castPhotoToChromecast:(NSImage *)image path:(NSString *)path device:(id)device;
+- (void)presentChromecastPickerFromView:(NSView *)anchor;
+- (void)stopChromecastCasting;
 - (void)detachLocalVideoKeepingAirPlay;
 - (void)adjustZoom:(NSString *)command amount:(double)amount;
 - (void)setPlaybackPlaying:(BOOL)playing;
